@@ -10,9 +10,10 @@ Single Cargo package `savecoins`: one library and four binaries.
 | `src/core/merkle.rs` | Merkle roots/paths for the piece infohash |
 | `src/core/tx.rs` | Account transactions, canonical bytes, P-256 signing/verification, addresses |
 | `src/core/chain.rs` | Blocks, genesis, difficulty, account replay, storage, manifest/pieces, mining template |
-| `src/net/protocol.rs` | NDJSON frames, signed peer records, gossip/DHT/mempool messages, base64 pieces |
+| `src/net/protocol.rs` | NDJSON frames, signed onion/clearnet peer records, gossip/DHT/mempool messages, base64 pieces |
+| `src/net/endpoint.rs` | Shared onion/clearnet endpoint parsing and validation |
 | `src/net/identity.rs` | Persistent P-256 node key used to sign directory records |
-| `src/net/dht.rs` | Distributed peer directory keyed by XOR distance to onion identities |
+| `src/net/dht.rs` | Distributed peer directory keyed by XOR distance to peer endpoints |
 | `src/net/seeds.rs` | I2P-style default seed roster plus user-maintained `seeds.txt` |
 | `src/net/peers.rs` | Peer store, persistence, gossip merge |
 | `src/net/arti.rs` | Embedded Arti client, onion service lifecycle, inbound/outbound streams |
@@ -27,24 +28,34 @@ Single Cargo package `savecoins`: one library and four binaries.
 
 1. `svc-node` loads `chain.jsonl` and **replays every block** to rebuild account
    state. A missing file creates the deterministic fresh genesis.
-2. `--premine N --miner <address>` adds blocks below height N (once only) and
-   persists them. The miner address is written into the node's signed record.
+2. `--premine N --premine-share <address>:<parts>` adds blocks below height N
+   (once only) in a deterministic weighted sequence and persists them. The
+   primary address is written into the node's signed record.
 3. A persistent P-256 node identity is loaded from `node-id.json`.
-4. Arti publishes a v3 onion service; its address is the node's network identity.
+4. Arti publishes a v3 onion service; its address is the node's primary network
+   identity unless clearnet-only mode is used. `--clearnet` optionally advertises
+   a validated TCP endpoint and `--clearnet-bind` selects its listener address.
 5. A signed `PeerRecord` is inserted into the local DHT keyed by SHA3 of the
-   onion endpoint. `seeds.default.txt`, `--bootstrap` and `seeds.txt` supply
-   first-contact hints; `--no-default-seeds` skips the bundled roster.
+   transport and endpoint. A dual-transport node publishes one signed record per
+   endpoint under the same identity. `seeds.default.txt`, `--bootstrap` and
+   `seeds.txt` accept onion or clearnet first-contact hints;
+   `--no-default-seeds` skips the bundled roster.
 6. Local RPC starts for the CLIs, the browser dashboard and the native GUI.
-7. Async loops accept onion streams and run 5-second maintenance: re-advertise
-   the signed record, share the full known peer roster, issue DHT lookups,
-   reconnect to known/nearby peers, ping.
+7. Async loops accept onion streams and configured clearnet TCP streams, then
+   run 5-second maintenance: re-advertise signed records, share the full known
+   peer roster, issue DHT lookups, reconnect to known/nearby peers, ping.
 
 ## Connection state machine
 
 ```
-Arti DataStream ── compat() ── tokio split ──┬── writer task (outbound queue)
-                                              └── reader loop (protocol decoder)
+Arti DataStream ── compat() ─┐
+                             ├─ tokio split ─┬─ writer task (outbound queue)
+Tokio TcpStream ─────────────┘                └─ reader loop (protocol decoder)
 ```
+
+Both transports carry the same NDJSON messages. Outbound onion endpoints are
+dialed through the embedded Arti client; clearnet endpoints are dialed with
+`TcpStream::connect`.
 
 Both sides send `Hello` with a signed record, the genesis hash and (if any) a
 full mempool snapshot. Receivers validate the signature, protocol version and
@@ -59,7 +70,7 @@ Unlike plain flooding, discovery has two layers:
 1. **Gossip** — `Peers` batches spread newly learned nodes through the connected
    mesh with a hop limit of 6. Records are only accepted when their self-signature
    verifies.
-2. **Distributed directory** — each node stores signed records for onions
+2. **Distributed directory** — each node stores signed records for endpoints
    closest to a given key under the XOR metric (`k = 20`). `DhtPut` propagates a
    published record toward the closest nodes; `DhtGet`/`DhtData` let a node ask
    neighbors for nodes near any key. Every 7 maintenance cycles a node queries a

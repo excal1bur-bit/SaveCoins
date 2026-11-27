@@ -29,9 +29,9 @@ async function refresh() {
       card('peers', status.peers), card('mempool', status.mempool),
       card('pieces', status.pieces), card('protocol', status.protocol),
     ].join('');
-    $('onion').textContent = status.onion || 'onion service still starting…';
+    $('endpoint').textContent = status.endpoint || 'endpoint still starting…';
     $('peers').innerHTML = peers.length
-      ? peers.map((p) => `<tr><td>${esc(`${p.onion}:${p.port}`)}</td><td>${p.height}</td><td>${esc(short(p.tip, 10))}</td><td>${new Date(p.last_seen * 1000).toLocaleTimeString()}</td></tr>`).join('')
+      ? peers.map((p) => `<tr><td>${esc(p.endpoint)}</td><td>${p.height}</td><td>${esc(short(p.tip, 10))}</td><td>${new Date(p.last_seen * 1000).toLocaleTimeString()}</td></tr>`).join('')
       : '<tr><td colspan="4" class="empty">No peers yet — add one above and it will gossip your address to the rest of the swarm.</td></tr>';
     $('blocks').innerHTML = blocks.map((b) => `<tr><td>${b.index}</td><td>${esc(b.hash)}</td><td>${b.txs}</td><td>${new Date(b.timestamp * 1000).toLocaleString()}</td></tr>`).join('');
     $('mempool').innerHTML = mempool.length

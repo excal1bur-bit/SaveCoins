@@ -1,8 +1,8 @@
-//! Newline-delimited JSON wire protocol carried over Arti onion-service streams.
+//! Newline-delimited JSON wire protocol carried over onion or clearnet streams.
 //!
-//! Every peer is an onion service. Peer records are gossiped from node to node
-//! (flooding with a hop limit), so discovery needs no tracker or DHT. The chain
-//! itself is seeded torrent-style: one block per piece, requested by index.
+//! Peer records are gossiped from node to node (flooding with a hop limit), so
+//! discovery needs no tracker. The chain itself is seeded torrent-style: one
+//! block per piece, requested by index.
 
 use std::fmt;
 
@@ -12,20 +12,24 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::core::chain::Manifest;
 use crate::core::tx::Transaction;
+pub use crate::net::endpoint::{PeerEndpoint, is_valid_onion};
 
-/// v3 adds pending-nonce/replace-by-fee rules, rounded-up minimum fees, an
-/// editable default seed roster and full peer-list gossip.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// v4 adds signed clearnet endpoints alongside Arti onion services.
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_GOSSIP_HOPS: u8 = 6;
 pub const MAX_DHT_HOPS: u8 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerRecord {
-    /// Full v3 onion address, e.g. `abcdef...xyz.onion`.
+    /// Full v3 onion address, e.g. `abcdef...xyz.onion`. Empty for clearnet peers.
+    #[serde(default)]
     pub onion: String,
-    /// Virtual onion-service port (usually 80).
+    /// Port of the onion service or clearnet listener.
     pub port: u16,
+    /// Clearnet host, IP or bracket-free IPv6 address. Empty for onion peers.
+    #[serde(default)]
+    pub host: String,
     pub height: u64,
     pub tip: String,
     pub last_seen: u64,
@@ -42,10 +46,15 @@ pub struct PeerRecord {
 }
 
 impl PeerRecord {
-    pub fn new(onion: String, port: u16, height: u64, tip: String) -> Self {
+    pub fn new(endpoint: PeerEndpoint, height: u64, tip: String) -> Self {
+        let (onion, host, port) = match endpoint {
+            PeerEndpoint::Onion { onion, port } => (onion, String::new(), port),
+            PeerEndpoint::Clearnet { host, port } => (String::new(), host, port),
+        };
         Self {
-            onion: onion.to_ascii_lowercase(),
+            onion,
             port,
+            host,
             height,
             tip,
             last_seen: now(),
@@ -61,11 +70,18 @@ impl PeerRecord {
         self.miner_address = address.into();
     }
 
-    /// Fields covered by the node signature.
+    /// Fields covered by the node signature. The transport marker prevents an
+    /// onion and a clearnet host with the same text from being confused.
     pub fn canonical(&self) -> Vec<u8> {
+        let (transport, endpoint) = if self.host.is_empty() {
+            ("onion", self.onion.as_str())
+        } else {
+            ("clearnet", self.host.as_str())
+        };
         format!(
-            "SVC-NODE-v1|{}|{}|{}|{}|{}|{}|{}|{}",
-            self.onion,
+            "SVC-NODE-v2|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            transport,
+            endpoint,
             self.port,
             self.height,
             self.tip,
@@ -80,6 +96,7 @@ impl PeerRecord {
     /// Refresh the timestamp and sign this record with the node identity.
     pub fn sign(&mut self, identity: &crate::net::identity::NodeIdentity) -> Result<()> {
         self.onion = self.onion.to_ascii_lowercase();
+        self.host = self.host.to_ascii_lowercase();
         self.version = PROTOCOL_VERSION;
         self.last_seen = now();
         self.public_key = identity.public_key_hex().to_string();
@@ -89,8 +106,8 @@ impl PeerRecord {
 
     /// Verify that the record was authored by the key it advertises.
     pub fn verify_identity(&self) -> Result<()> {
-        if !self.is_valid_onion() {
-            anyhow::bail!("invalid onion endpoint");
+        if !self.is_valid_endpoint() {
+            anyhow::bail!("invalid peer endpoint");
         }
         if self.public_key.is_empty() || self.signature.is_empty() {
             anyhow::bail!("peer record is unsigned");
@@ -103,30 +120,41 @@ impl PeerRecord {
     }
 
     pub fn endpoint(&self) -> String {
-        format!("{}:{}", self.onion, self.port)
+        crate::net::endpoint::format_endpoint(self.endpoint_host(), self.port)
     }
 
-    /// Accept v3 onion addresses only (56 base32 characters + `.onion`).
+    pub fn endpoint_host(&self) -> &str {
+        if self.host.is_empty() {
+            &self.onion
+        } else {
+            &self.host
+        }
+    }
+
+    pub fn endpoint_parsed(&self) -> Result<PeerEndpoint> {
+        if self.host.is_empty() {
+            PeerEndpoint::onion(&self.onion, self.port)
+        } else {
+            PeerEndpoint::clearnet(&self.host, self.port)
+        }
+    }
+
+    pub fn transport(&self) -> &'static str {
+        if self.host.is_empty() {
+            "onion"
+        } else {
+            "clearnet"
+        }
+    }
+
+    pub fn is_valid_endpoint(&self) -> bool {
+        self.endpoint_parsed().is_ok()
+    }
+
+    /// Backwards-compatible check used by older call sites.
     pub fn is_valid_onion(&self) -> bool {
-        let Some(name) = self.onion.strip_suffix(".onion") else {
-            return false;
-        };
-        name.len() == 56
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
-            && self.port != 0
+        self.host.is_empty() && is_valid_onion(&self.onion) && self.port != 0
     }
-}
-
-pub fn is_valid_onion(address: &str) -> bool {
-    let Some(name) = address.strip_suffix(".onion") else {
-        return false;
-    };
-    name.len() == 56
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
 }
 
 pub fn now() -> u64 {
@@ -284,8 +312,8 @@ mod tests {
     #[tokio::test]
     async fn frame_round_trip() {
         let (mut a, mut b) = duplex(64 * 1024);
-        let onion = format!("{}.onion", "a".repeat(56));
-        let mut peer = PeerRecord::new(onion, 80, 7, "00".repeat(32));
+        let onion = PeerEndpoint::onion(format!("{}.onion", "a".repeat(56)), 80).unwrap();
+        let mut peer = PeerRecord::new(onion, 7, "00".repeat(32));
         let identity = crate::net::identity::NodeIdentity::generate().unwrap();
         peer.sign(&identity).unwrap();
         write_message(&mut a, &Message::hello(peer.clone(), "11".repeat(32)))
@@ -298,6 +326,17 @@ mod tests {
         assert!(peer.is_valid_onion());
         assert!(peer.verify_identity().is_ok());
         assert!(!is_valid_onion("not-an-onion"));
+    }
+
+    #[test]
+    fn clearnet_records_are_signed_and_validated() {
+        let identity = crate::net::identity::NodeIdentity::generate().unwrap();
+        let endpoint = PeerEndpoint::parse("127.0.0.1:9401").unwrap();
+        let mut peer = PeerRecord::new(endpoint, 3, "ab".repeat(32));
+        assert!(peer.sign(&identity).is_ok());
+        assert_eq!(peer.transport(), "clearnet");
+        assert_eq!(peer.endpoint(), "127.0.0.1:9401");
+        assert!(peer.verify_identity().is_ok());
     }
 
     #[tokio::test]

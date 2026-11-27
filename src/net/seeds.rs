@@ -10,9 +10,9 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
-use crate::net::protocol::is_valid_onion;
+use crate::net::endpoint::PeerEndpoint;
 
 pub const SEEDS_FILE: &str = "seeds.txt";
 /// Bundled, editable first-contact roster copied into each data directory.
@@ -24,26 +24,15 @@ pub fn default_file() -> &'static str {
 }
 
 pub fn example_file() -> &'static str {
-    "# One onion endpoint per line. Comments and blank lines are ignored.\n\
-     # Add any peer you trust as a first contact; no seed is bundled with the software.\n\
-     # Discovery after first contact is decentralized via the signed DHT and gossip.\n\
-     # abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz234567.onion:80\n"
+    "# One onion or clearnet endpoint per line. Comments and blanks are ignored.\n\
+     # Add any peer you trust as a first contact; no seed has authority.\n\
+     # Onion: abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz234567.onion:80\n\
+     # Clearnet: 203.0.113.7:9401 or [2001:db8::1]:9401 or node.example.org:9401\n"
 }
 
-/// Parse `onion:port` without any DNS or HTTP dependency.
-pub fn parse_endpoint(endpoint: &str) -> Result<(String, u16)> {
-    let (onion, port) = endpoint
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow::anyhow!("seed must be onion:port"))?;
-    let onion = onion.trim().to_ascii_lowercase();
-    if !is_valid_onion(&onion) {
-        bail!("not a valid v3 .onion address");
-    }
-    let port: u16 = port.trim().parse()?;
-    if port == 0 {
-        bail!("invalid port");
-    }
-    Ok((onion, port))
+/// Parse a seed endpoint without DNS, HTTP or any network dependency.
+pub fn parse_endpoint(endpoint: &str) -> Result<PeerEndpoint> {
+    PeerEndpoint::parse(endpoint)
 }
 
 pub fn load(path: &Path) -> Result<Vec<String>> {
@@ -57,9 +46,9 @@ pub fn load(path: &Path) -> Result<Vec<String>> {
         if line.is_empty() {
             continue;
         }
-        parse_endpoint(line)?;
-        if !seeds.iter().any(|seed| seed == line) {
-            seeds.push(line.to_string());
+        let canonical = parse_endpoint(line)?.endpoint();
+        if !seeds.contains(&canonical) {
+            seeds.push(canonical);
         }
     }
     Ok(seeds)
@@ -67,8 +56,7 @@ pub fn load(path: &Path) -> Result<Vec<String>> {
 
 /// Add an endpoint to the roster. Returns true if it was new.
 pub fn append(path: &Path, endpoint: &str) -> Result<bool> {
-    let (onion, port) = parse_endpoint(endpoint)?;
-    let canonical = format!("{onion}:{port}");
+    let canonical = parse_endpoint(endpoint)?.endpoint();
     let mut seeds = load(path)?;
     if seeds.contains(&canonical) {
         return Ok(false);
@@ -100,5 +88,22 @@ mod tests {
             count += 1;
         }
         assert!(count > 0, "bundled roster must contain a first contact");
+    }
+
+    #[test]
+    fn accepts_onion_and_clearnet_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SEEDS_FILE);
+        fs::write(
+            &path,
+            format!(
+                "{}.onion:80\n127.0.0.1:9401 # local\n[::1]:9402\n",
+                "a".repeat(56)
+            ),
+        )
+        .unwrap();
+        assert_eq!(load(&path).unwrap().len(), 3);
+        assert!(append(&path, "node.example.org:9403").unwrap());
+        assert!(!append(&path, "node.example.org:9403").unwrap());
     }
 }

@@ -57,9 +57,10 @@ been an independent audit. There is nothing to speculate on yet.
 - Separate network ids/genesis checksums so test and future live chains cannot
   be mixed; add signed checkpoints or weak subjectivity for fast join.
 - Decide and freeze the emission schedule, supply cap, fee rules, and what
-  happens to the existing 29-block premine (disclose, burn, or keep as
-  explicitly testnet-only). v3 pays fees to the confirming miner and every GUI
-  auto-mines; if fees should instead be split across all connected peers, add
+  happens to the current 36-block 2:1 premine (disclose, burn, or keep as
+  explicitly testnet-only). v4 pays fees to the confirming miner and the GUI has
+  a Miner tab for auto-mining and bounded batches; if fees should instead be
+  split across all connected peers, add
   Sybil-resistant identity or staking first, otherwise one operator can join
   with many identities and capture a larger share.
 - Add light-client verification (headers + Merkle proofs) and chain pruning so

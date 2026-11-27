@@ -1,5 +1,6 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
+use savecoins::core::tx::is_valid_address;
 use savecoins::node::rpc::{DEFAULT_RPC, call};
 use savecoins::node::service::{self, NodeConfig};
 use std::path::PathBuf;
@@ -19,10 +20,16 @@ struct Args {
     /// Virtual onion-service port exposed to peers
     #[arg(long, default_value_t = 80)]
     onion_port: u16,
+    /// Clearnet endpoint advertised to peers, e.g. 203.0.113.7:9401
+    #[arg(long)]
+    clearnet: Option<String>,
+    /// Bind address when different from --clearnet, e.g. 0.0.0.0:9401
+    #[arg(long)]
+    clearnet_bind: Option<String>,
     /// Onion service nickname (identity is derived from the data directory)
     #[arg(long, default_value = "savecoins")]
     nickname: String,
-    /// Bootstrap peer as onion:port (repeatable)
+    /// Bootstrap peer as onion:port or host:port (repeatable)
     #[arg(long)]
     bootstrap: Vec<String>,
     /// Skip the bundled editable first-contact roster
@@ -36,6 +43,9 @@ struct Args {
     /// Mine the first N blocks on first start (0 disables; never rewrites existing blocks)
     #[arg(long, default_value_t = 0)]
     premine: u64,
+    /// Premine recipient as ADDRESS:PARTS (repeatable; parts are block weights)
+    #[arg(long, value_name = "ADDRESS:PARTS")]
+    premine_share: Vec<String>,
     /// Disable Tor (RPC/mining only; useful for local tests)
     #[arg(long)]
     no_tor: bool,
@@ -66,16 +76,34 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let mut premine_shares = Vec::new();
+    for share in &args.premine_share {
+        let Some((address, parts)) = share.rsplit_once(':') else {
+            bail!("premine share must be ADDRESS:PARTS, got '{share}'");
+        };
+        let parts = parts.parse::<u64>()?;
+        if parts == 0 {
+            bail!("premine share parts must be positive, got '{share}'");
+        }
+        if !is_valid_address(address) {
+            bail!("invalid premine address '{address}'");
+        }
+        premine_shares.push((address.to_string(), parts));
+    }
+
     let config = NodeConfig {
         data_dir: args.data_dir,
         rpc: args.rpc,
         onion_port: args.onion_port,
+        clearnet: args.clearnet,
+        clearnet_bind: args.clearnet_bind,
         nickname: args.nickname,
         bootstrap: args.bootstrap,
         no_default_seeds: args.no_default_seeds,
         max_peers: args.max_peers,
         miner_address: args.miner,
         premine_blocks: args.premine,
+        premine_shares,
         no_tor: args.no_tor,
     };
     service::run(config).await

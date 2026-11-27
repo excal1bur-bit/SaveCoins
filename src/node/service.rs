@@ -8,9 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rand::RngCore;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use crate::core::chain::{Block, Chain, Manifest};
@@ -19,6 +21,7 @@ use crate::core::tx::{Transaction, check_transfer};
 use crate::miner::mine;
 use crate::net::arti::ArtiNetwork;
 use crate::net::dht::{self, Dht};
+use crate::net::endpoint::PeerEndpoint;
 use crate::net::identity::NodeIdentity;
 use crate::net::peers::{PeerStore, merge_gossip};
 use crate::net::protocol::{
@@ -36,6 +39,10 @@ pub struct NodeConfig {
     pub rpc: String,
     /// Virtual port of the onion service (usually 80).
     pub onion_port: u16,
+    /// Clearnet endpoint advertised to peers, e.g. `203.0.113.7:9401`.
+    pub clearnet: Option<String>,
+    /// Optional bind address when it differs from the advertised endpoint.
+    pub clearnet_bind: Option<String>,
     pub nickname: String,
     pub bootstrap: Vec<String>,
     /// Skip the bundled first-contact roster.
@@ -45,6 +52,9 @@ pub struct NodeConfig {
     pub miner_address: Option<String>,
     /// Mine up to this height on first start (0 disables premining).
     pub premine_blocks: u64,
+    /// Weighted premine recipients, e.g. `[("svc1…", 3), ("svc1…", 1)]`.
+    /// Empty falls back to `miner_address` with weight 1.
+    pub premine_shares: Vec<(String, u64)>,
     /// Run RPC/mining without Tor (useful for local tests).
     pub no_tor: bool,
 }
@@ -55,12 +65,15 @@ impl Default for NodeConfig {
             data_dir: PathBuf::from("data"),
             rpc: DEFAULT_RPC.into(),
             onion_port: 80,
+            clearnet: None,
+            clearnet_bind: None,
             nickname: "savecoins".into(),
             bootstrap: Vec::new(),
             no_default_seeds: false,
             max_peers: 24,
             miner_address: None,
             premine_blocks: 0,
+            premine_shares: Vec::new(),
             no_tor: false,
         }
     }
@@ -76,7 +89,10 @@ pub struct NodeState {
     pub network: Option<Arc<tokio::sync::Mutex<ArtiNetwork>>>,
     pub onion: String,
     pub onion_port: u16,
+    pub clearnet: Option<PeerEndpoint>,
     pub local_peer: Mutex<PeerRecord>,
+    /// Additional signed records we advertise (currently the clearnet endpoint).
+    pub local_extra_peers: Mutex<Vec<PeerRecord>>,
     pub connections: Mutex<HashMap<String, mpsc::UnboundedSender<Message>>>,
     /// Manifest advertised by each connected peer (keyed like `connections`).
     manifests: Mutex<HashMap<String, Manifest>>,
@@ -88,7 +104,19 @@ pub struct NodeState {
 
 impl NodeState {
     pub fn local_endpoint(&self) -> String {
-        format!("{}:{}", self.onion, self.onion_port)
+        self.local_peer.lock().unwrap().endpoint()
+    }
+
+    fn local_records(&self) -> Vec<PeerRecord> {
+        let mut records = vec![self.local_peer.lock().unwrap().clone()];
+        records.extend(self.local_extra_peers.lock().unwrap().iter().cloned());
+        records
+    }
+
+    fn is_local_endpoint(&self, endpoint: &str) -> bool {
+        self.local_records()
+            .iter()
+            .any(|record| record.endpoint() == endpoint)
     }
 
     fn note_height(&self, height: u64) {
@@ -99,14 +127,25 @@ impl NodeState {
         let chain = self.chain.lock().unwrap();
         let (height, tip) = (chain.height(), chain.tip().hash_hex());
         drop(chain);
-        let mut peer = self.local_peer.lock().unwrap();
-        peer.height = height;
-        peer.tip = tip;
-        peer.sign(&self.identity)
-            .expect("signing local peer record");
-        let signed = peer.clone();
-        drop(peer);
-        self.dht.lock().unwrap().insert(signed);
+        let mut records = self.local_records();
+        for peer in &mut records {
+            peer.height = height;
+            peer.tip = tip.clone();
+            peer.sign(&self.identity)
+                .expect("signing local peer record");
+        }
+        {
+            let mut local = self.local_peer.lock().unwrap();
+            *local = records[0].clone();
+        }
+        {
+            let mut extra = self.local_extra_peers.lock().unwrap();
+            *extra = records.into_iter().skip(1).collect();
+        }
+        let mut dht = self.dht.lock().unwrap();
+        for record in self.local_records() {
+            dht.insert(record);
+        }
     }
 }
 
@@ -132,13 +171,33 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         .miner_address
         .clone()
         .unwrap_or_else(|| chain.lock().unwrap().tip().miner.clone());
-    let premined = premine(&chain, &miner_address, config.premine_blocks)?;
+    let mut shares = config.premine_shares.clone();
+    if shares.is_empty() {
+        shares.push((miner_address.clone(), 1));
+    }
+    let premined = premine(&chain, &shares, config.premine_blocks)?;
     if premined > 0 {
+        let allocation = shares
+            .iter()
+            .map(|(address, weight)| format!("{weight}×{address}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         tracing::info!(
-            "premined {premined} blocks to {miner_address}; height is now {}",
+            "premined {premined} blocks ({allocation}); height is now {}",
             chain.lock().unwrap().height()
         );
     }
+
+    let clearnet = match (&config.clearnet, &config.clearnet_bind) {
+        (None, Some(_)) => bail!("--clearnet-bind requires --clearnet"),
+        (None, None) => None,
+        (Some(endpoint), _) => Some(PeerEndpoint::parse(endpoint)?),
+    };
+    let clearnet_bind = config
+        .clearnet_bind
+        .as_deref()
+        .map(PeerEndpoint::parse)
+        .transpose()?;
 
     let (network, onion) = if config.no_tor {
         (None, "offline.invalid".to_string())
@@ -168,11 +227,33 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         let chain = chain.lock().unwrap();
         (chain.height(), chain.tip().hash_hex())
     };
-    let mut local_peer = PeerRecord::new(onion.clone(), config.onion_port, start_height, start_tip);
-    local_peer.set_miner_address(miner_address);
+    let primary_endpoint = if network.is_some() {
+        PeerEndpoint::onion(&onion, config.onion_port)?
+    } else if let Some(endpoint) = &clearnet {
+        endpoint.clone()
+    } else {
+        PeerEndpoint::clearnet("offline.invalid", 1)?
+    };
+    let mut local_peer = PeerRecord::new(primary_endpoint.clone(), start_height, start_tip.clone());
+    local_peer.set_miner_address(miner_address.clone());
     local_peer.sign(&identity)?;
+    let mut local_extra_peers = Vec::new();
+    if let Some(endpoint) = &clearnet
+        && *endpoint != primary_endpoint
+    {
+        let mut record = PeerRecord::new(endpoint.clone(), start_height, start_tip);
+        record.set_miner_address(miner_address);
+        record.sign(&identity)?;
+        local_extra_peers.push(record);
+    }
     let self_key = dht::key(&local_peer);
-    dht.lock().unwrap().insert(local_peer.clone());
+    {
+        let mut dht = dht.lock().unwrap();
+        dht.insert(local_peer.clone());
+        for record in &local_extra_peers {
+            dht.insert(record.clone());
+        }
+    }
     let state = Arc::new(NodeState {
         chain: chain.clone(),
         peers: peers.clone(),
@@ -183,7 +264,9 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         network,
         onion,
         onion_port: config.onion_port,
+        clearnet,
         local_peer: Mutex::new(local_peer),
+        local_extra_peers: Mutex::new(local_extra_peers),
         connections: Mutex::new(HashMap::new()),
         manifests: Mutex::new(HashMap::new()),
         connecting: Mutex::new(HashSet::new()),
@@ -218,18 +301,18 @@ pub async fn run(config: NodeConfig) -> Result<()> {
     let mut seen = HashSet::new();
     for (endpoint, persist) in contacts {
         match seeds::parse_endpoint(&endpoint) {
-            Ok((contact, port)) => {
-                let canonical = format!("{contact}:{port}");
+            Ok(parsed) => {
+                let canonical = parsed.endpoint();
                 if !seen.insert(canonical.clone()) {
                     continue;
                 }
-                if contact == state.onion && port == config.onion_port {
+                if state.is_local_endpoint(&canonical) {
                     continue;
                 }
                 if persist {
                     let _ = seeds::append(&seeds_path, &canonical);
                 }
-                let record = PeerRecord::new(contact, port, 0, String::new());
+                let record = PeerRecord::new(parsed, 0, String::new());
                 state.peers.lock().unwrap().upsert(record);
             }
             Err(error) => tracing::warn!("ignoring first contact '{endpoint}': {error}"),
@@ -252,7 +335,11 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         state.onion_port,
         identity.public_key_hex().to_string(),
     )
-    .with_seeds(&seeds_path);
+    .with_seeds(&seeds_path)
+    .with_endpoint(state.local_endpoint());
+    if let Some(endpoint) = &state.clearnet {
+        context = context.with_clearnet(endpoint.endpoint());
+    }
     if !config.no_default_seeds {
         context = context.with_default_seeds(&default_seeds_path);
     }
@@ -295,13 +382,40 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         });
     }
 
+    // Accept inbound clearnet TCP streams when a listener was configured.
+    if let Some(bind) = clearnet_bind.or_else(|| state.clearnet.clone()) {
+        let listener = TcpListener::bind((bind.host(), bind.port())).await?;
+        tracing::info!("clearnet peer listener on {}", listener.local_addr()?);
+        let inbound_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, peer)) => {
+                        let state = inbound_state.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = handle_connection(state, stream, None).await {
+                                tracing::debug!("clearnet peer {peer} ended: {error:#}");
+                            }
+                        });
+                    }
+                    Err(error) => tracing::warn!("clearnet accept failed: {error}"),
+                }
+            }
+        });
+    }
+
     let maintenance_state = state.clone();
     tokio::spawn(maintenance(maintenance_state));
 
     println!(
-        "SVC node: onion={}:{} rpc={} height={}",
+        "SVC node: onion={}:{} clearnet={} rpc={} height={}",
         state.onion,
         state.onion_port,
+        state
+            .clearnet
+            .as_ref()
+            .map(PeerEndpoint::endpoint)
+            .unwrap_or_else(|| "off".into()),
         config.rpc,
         state.chain.lock().unwrap().height()
     );
@@ -311,9 +425,27 @@ pub async fn run(config: NodeConfig) -> Result<()> {
 
 /// Build the first blocks of a fresh chain before the node joins the swarm.
 /// Existing blocks are never rewritten, so restarting is cheap and safe.
-fn premine(chain: &Mutex<Chain>, miner: &str, target_height: u64) -> Result<u64> {
+/// Expand weighted recipients into a deterministic miner sequence. Each share
+/// contributes that many consecutive blocks per round, so `[A:2, B:1]` yields
+/// A, A, B, A, A, B, … and an exact 2:1 split over 36 blocks.
+fn premine_schedule(shares: &[(String, u64)]) -> Vec<String> {
+    let mut schedule = Vec::new();
+    for (address, weight) in shares {
+        for _ in 0..*weight {
+            schedule.push(address.clone());
+        }
+    }
+    schedule
+}
+
+fn premine(chain: &Mutex<Chain>, shares: &[(String, u64)], target_height: u64) -> Result<u64> {
+    let schedule = premine_schedule(shares);
+    if schedule.is_empty() {
+        bail!("premine requested without a recipient");
+    }
     let mut mined = 0u64;
     while chain.lock().unwrap().height() < target_height {
+        let miner = &schedule[(mined as usize) % schedule.len()];
         let template = {
             let chain = chain.lock().unwrap();
             chain.template(miner, &[], now())?
@@ -432,9 +564,8 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     hops: 0,
                 })?;
                 sender.send(Message::Manifest(state.chain.lock().unwrap().manifest()))?;
-                let me = state.local_peer.lock().unwrap().clone();
                 sender.send(Message::DhtPut {
-                    records: vec![me],
+                    records: state.local_records(),
                     hops: 0,
                 })?;
                 sender.send(Message::DhtGet {
@@ -634,13 +765,19 @@ fn accept_tx(state: &NodeState, tx: &Transaction) -> bool {
 fn on_new_block(state: &NodeState, block: &Block) {
     state.update_local_peer();
     state.note_height(block.index);
-    let me = state.local_peer.lock().unwrap().clone();
     broadcast(
         state,
         Message::Peers {
             peers: known_peer_gossip(state, 32),
             hops: 0,
         },
+        None,
+    );
+    // Send the new manifest before the announcement: receivers validate pieces
+    // against the sender's manifest, which would otherwise remain stale.
+    broadcast(
+        state,
+        Message::Manifest(state.chain.lock().unwrap().manifest()),
         None,
     );
     broadcast(
@@ -654,7 +791,7 @@ fn on_new_block(state: &NodeState, block: &Block) {
     broadcast(
         state,
         Message::DhtPut {
-            records: vec![me],
+            records: state.local_records(),
             hops: 0,
         },
         None,
@@ -691,7 +828,7 @@ fn ingest_dht(state: &NodeState, records: &[PeerRecord], hops: u8, exclude: Opti
             continue;
         }
         let key = dht::key(record);
-        if key == state.self_key
+        if state.is_local_endpoint(&record.endpoint())
             || !state
                 .dht
                 .lock()
@@ -718,25 +855,37 @@ fn ingest_dht(state: &NodeState, records: &[PeerRecord], hops: u8, exclude: Opti
 }
 
 async fn connect_outbound(state: &Arc<NodeState>, endpoint: &str) -> Result<()> {
-    if endpoint == state.local_endpoint() {
+    let parsed = PeerEndpoint::parse(endpoint)?;
+    let key = parsed.endpoint();
+    if state.is_local_endpoint(&key) {
         return Ok(());
     }
     {
         let mut connecting = state.connecting.lock().unwrap();
-        if state.connections.lock().unwrap().contains_key(endpoint)
-            || !connecting.insert(endpoint.to_string())
-        {
+        if state.connections.lock().unwrap().contains_key(&key) || !connecting.insert(key.clone()) {
             return Ok(());
         }
     }
-    let stream = match state.network.as_ref() {
-        Some(network) => network.lock().await.connect(endpoint).await?,
-        None => anyhow::bail!("Tor is disabled"),
+    let result = if parsed.is_onion() {
+        let Some(network) = state.network.as_ref() else {
+            bail!("Tor is disabled for onion peers");
+        };
+        let stream = network.lock().await.connect(&key).await?;
+        handle_connection(state.clone(), stream.compat(), Some(key.clone())).await
+    } else {
+        let stream = timeout(
+            Duration::from_secs(10),
+            TcpStream::connect((parsed.host(), parsed.port())),
+        )
+        .await
+        .context("clearnet connect timed out")??;
+        stream.set_nodelay(true)?;
+        handle_connection(state.clone(), stream, Some(key.clone())).await
     };
-    match handle_connection(state.clone(), stream.compat(), Some(endpoint.to_string())).await {
+    match result {
         Ok(()) => Ok(()),
         Err(error) => {
-            state.connecting.lock().unwrap().remove(endpoint);
+            state.connecting.lock().unwrap().remove(&key);
             Err(error)
         }
     }
@@ -756,7 +905,6 @@ async fn maintenance(state: Arc<NodeState>) {
             }
         }
         state.update_local_peer();
-        let me = state.local_peer.lock().unwrap().clone();
         // Share the whole known roster, not just our own record, so every
         // connected peer learns the creator hint and any peers we discovered.
         broadcast(
@@ -770,7 +918,7 @@ async fn maintenance(state: Arc<NodeState>) {
         broadcast(
             &state,
             Message::DhtPut {
-                records: vec![me],
+                records: state.local_records(),
                 hops: 0,
             },
             None,
@@ -811,9 +959,8 @@ async fn maintenance(state: Arc<NodeState>) {
         endpoints.extend(from_dht.into_iter().map(|peer| peer.endpoint()));
         endpoints.sort();
         endpoints.dedup();
-        let local = state.local_endpoint();
         for endpoint in endpoints {
-            if endpoint == local {
+            if state.is_local_endpoint(&endpoint) {
                 continue;
             }
             let state = state.clone();
@@ -845,10 +992,10 @@ mod tests {
 
     fn test_state(label: &str) -> Arc<NodeState> {
         let onion = format!("{}.onion", label.repeat(56));
+        let endpoint = PeerEndpoint::onion(&onion, 80).unwrap();
         let chain = Chain::new();
         let identity = Arc::new(NodeIdentity::generate().unwrap());
-        let mut local_peer =
-            PeerRecord::new(onion.clone(), 80, chain.height(), chain.tip().hash_hex());
+        let mut local_peer = PeerRecord::new(endpoint, chain.height(), chain.tip().hash_hex());
         local_peer.sign(&identity).unwrap();
         let self_key = dht::key(&local_peer);
         Arc::new(NodeState {
@@ -861,7 +1008,9 @@ mod tests {
             network: None,
             onion,
             onion_port: 80,
+            clearnet: None,
             local_peer: Mutex::new(local_peer),
+            local_extra_peers: Mutex::new(Vec::new()),
             connections: Mutex::new(HashMap::new()),
             manifests: Mutex::new(HashMap::new()),
             connecting: Mutex::new(HashSet::new()),
@@ -876,6 +1025,54 @@ mod tests {
         let config = NodeConfig::default();
         assert!(config.nickname.len() < 32);
         assert_eq!(config.onion_port, 80);
+    }
+
+    #[test]
+    fn premine_schedule_respects_weighted_shares() {
+        let shares = vec![("A".to_string(), 2), ("B".to_string(), 1)];
+        let schedule = premine_schedule(&shares);
+        assert_eq!(schedule.len(), 3);
+        assert_eq!(schedule, vec!["A", "A", "B"]);
+        let blocks: Vec<String> = (0..36).map(|i| schedule[i % 3].clone()).collect();
+        assert_eq!(blocks.iter().filter(|miner| *miner == "A").count(), 24);
+        assert_eq!(blocks.iter().filter(|miner| *miner == "B").count(), 12);
+    }
+
+    #[test]
+    fn new_block_broadcasts_updated_manifest() {
+        let state = test_state("a");
+        let template = {
+            let chain = state.chain.lock().unwrap();
+            chain
+                .template(&chain.tip().miner.clone(), &[], now())
+                .unwrap()
+        };
+        let outcome = mine(template, Arc::new(AtomicBool::new(false))).unwrap();
+        state
+            .chain
+            .lock()
+            .unwrap()
+            .push(outcome.block.clone(), now(), false)
+            .unwrap();
+
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        state
+            .connections
+            .lock()
+            .unwrap()
+            .insert("peer".into(), sender);
+        on_new_block(&state, &outcome.block);
+
+        let mut manifest = None;
+        while let Ok(message) = receiver.try_recv() {
+            if let Message::Manifest(advertised) = message {
+                manifest = Some(advertised);
+            }
+        }
+        assert_eq!(
+            manifest.expect("no manifest was broadcast").height,
+            outcome.block.index
+        );
     }
 
     #[tokio::test]

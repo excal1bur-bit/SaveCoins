@@ -5,11 +5,13 @@ backing; cryptography and consensus are unaudited. Do not store real value.
 
 SaveCoins is a Rust rewrite of an old C# cryptocurrency prototype. It is a
 small, self-contained blockchain whose peers communicate only over embedded
-Arti v3 onion services. There is no external Tor process, no SOCKS proxy, no
-central tracker. A new node starts from an editable I2P-style seed roster
+Arti v3 onion services, with optional signed clearnet TCP endpoints. There is
+no external Tor process, no SOCKS proxy, no central tracker. A new node starts
+from an editable I2P-style seed roster
 (`seeds.default.txt`), but those hints have no authority and can be disabled.
 Nodes find each other through a signed distributed peer directory and gossip,
-then download blocks torrent-style, one block per piece.
+then download blocks torrent-style, one block per piece. A full research paper
+with code samples is available at [`docs/WHITEPAPER.md`](docs/WHITEPAPER.md).
 
 ## Goals
 
@@ -57,15 +59,19 @@ A published node is running in this workspace:
 - Onion: `mup6lub7lvym4vjjcd64wuwgcq3kzrsp2eae6xao6v5sutynyhjckeqd.onion:80`
 - RPC: `127.0.0.1:9400`
 - Data: `data/node1` (chain, signed node identity, DHT, Arti state)
-- Wallet: `/home/user/home/miner.json`, address
-  `svc16cfb9fedefe30004f2647299aaded0f3aaf7ed47c98ddc9c0bb8e5fb96bc04f9`
-- Chain height at time of writing: 36 blocks.
+- Primary wallet: `/home/user/home/bitcoin.json`, address
+  `svc14f37a0cd9a951f302ebee735c10c2ec821c01d9b66ff649025b1e9a4b2b9a689`
+  (1200 SVC)
+- Secondary wallet: `/home/user/home/newcoin.json`, address
+  `svc11e1e7c404a8daabfdde5365e9f0d2d6768eda8c2c0de56934e073db0c995a8d3`
+  (600 SVC)
+- Chain height at time of writing: 36 blocks after genesis.
 
-**Premine disclosure:** the first 29 blocks were generated on first start into
-the address above, followed by several manually mined blocks and test
-transfers. This is testnet-only coin distribution with no value; any real
-launch must decide and disclose a different policy (see
-[`docs/PUBLISH.md`](docs/PUBLISH.md)).
+**Premine disclosure:** the chain was rebuilt with a deterministic 2:1 split:
+24 coinbase blocks to the primary wallet and 12 to the secondary wallet.
+Genesis keeps its fixed protocol address. This is testnet-only distribution
+with no value; any real launch must decide and disclose a different policy
+(see [`docs/PUBLISH.md`](docs/PUBLISH.md)).
 
 ## Quick start
 

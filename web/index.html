@@ -9,23 +9,23 @@
 <body>
   <header>
     <h1>SaveCoins <span>svc-tor-v1</span></h1>
-    <p class="sub">Fresh testnet &middot; Arti onion services &middot; torrent-style sync</p>
+    <p class="sub">Fresh testnet &middot; onion + clearnet peers &middot; torrent-style sync</p>
   </header>
   <main>
     <section id="stats" class="cards"></section>
     <section class="panel">
       <h2>Identity</h2>
-      <p>Your onion address (share this with other nodes):</p>
-      <code id="onion">connecting…</code>
+      <p>Your primary endpoint (share this with other nodes):</p>
+      <code id="endpoint">connecting…</code>
       <div class="row">
-        <input id="peer-input" placeholder="other-node.onion:80" spellcheck="false">
+        <input id="peer-input" placeholder="other-node.onion:80 or 203.0.113.7:9401" spellcheck="false">
         <button id="add-peer">Add peer</button>
       </div>
       <p id="notice" class="notice"></p>
     </section>
     <section class="panel">
       <h2>Peers <small>automatically exchanged</small></h2>
-      <table><thead><tr><th>Onion endpoint</th><th>Height</th><th>Tip</th><th>Seen</th></tr></thead>
+      <table><thead><tr><th>Endpoint</th><th>Height</th><th>Tip</th><th>Seen</th></tr></thead>
         <tbody id="peers"></tbody></table>
     </section>
     <section class="panel">

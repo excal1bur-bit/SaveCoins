@@ -13,8 +13,9 @@ use serde_json::{Value, json};
 use crate::core::chain::{Block, Chain};
 use crate::core::tx::{self, Transaction, check_transfer};
 use crate::net::dht::{self, Dht};
+use crate::net::endpoint::PeerEndpoint;
 use crate::net::peers::PeerStore;
-use crate::net::protocol::{PROTOCOL_VERSION, PeerRecord, is_valid_onion, now};
+use crate::net::protocol::{PROTOCOL_VERSION, PeerRecord, now};
 use crate::net::seeds;
 
 pub const DEFAULT_RPC: &str = "127.0.0.1:9400";
@@ -33,6 +34,8 @@ pub struct RpcContext {
     pub onion: String,
     pub onion_port: u16,
     pub identity_public: String,
+    pub endpoint: Option<String>,
+    pub clearnet: Option<String>,
     pub seeds_path: Option<PathBuf>,
     pub default_seeds_path: Option<PathBuf>,
     on_tx: NotifyTx,
@@ -58,6 +61,8 @@ impl RpcContext {
             onion,
             onion_port,
             identity_public,
+            endpoint: None,
+            clearnet: None,
             seeds_path: None,
             default_seeds_path: None,
             on_tx: Arc::new(|_| {}),
@@ -73,6 +78,16 @@ impl RpcContext {
 
     pub fn with_default_seeds(mut self, path: impl Into<PathBuf>) -> Self {
         self.default_seeds_path = Some(path.into());
+        self
+    }
+
+    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.endpoint = Some(endpoint.into());
+        self
+    }
+
+    pub fn with_clearnet(mut self, endpoint: impl Into<String>) -> Self {
+        self.clearnet = Some(endpoint.into());
         self
     }
 
@@ -184,7 +199,7 @@ fn route(
         ("GET", "/api/status") => status_json(context),
         ("GET", "/api/tip") => tip_json(context),
         ("GET", "/api/manifest") => Ok(json!(context.chain.lock().unwrap().manifest())),
-        ("GET", "/api/peers") => Ok(json!(context.peers.lock().unwrap().records())),
+        ("GET", "/api/peers") => peer_list_json(context.peers.lock().unwrap().records()),
         ("GET", "/api/identity") => identity_json(context),
         ("GET", "/api/dht") => dht_json(context),
         ("GET", "/api/seeds") => seeds_json(context),
@@ -210,8 +225,34 @@ fn route(
     }
 }
 
+fn self_record(context: &RpcContext) -> Result<PeerRecord> {
+    match &context.endpoint {
+        Some(endpoint) => Ok(PeerRecord::new(
+            seeds::parse_endpoint(endpoint)?,
+            0,
+            String::new(),
+        )),
+        None => Ok(PeerRecord::new(
+            PeerEndpoint::onion(&context.onion, context.onion_port)?,
+            0,
+            String::new(),
+        )),
+    }
+}
+
+fn peer_json(record: &PeerRecord) -> Result<Value> {
+    let mut value = serde_json::to_value(record)?;
+    value["endpoint"] = json!(record.endpoint());
+    value["transport"] = json!(record.transport());
+    Ok(value)
+}
+
+fn peer_list_json(records: Vec<PeerRecord>) -> Result<Value> {
+    records.iter().map(peer_json).collect()
+}
+
 fn status_json(context: &RpcContext) -> Result<Value> {
-    let self_record = PeerRecord::new(context.onion.clone(), context.onion_port, 0, String::new());
+    let self_record = self_record(context)?;
     let miner = context
         .dht
         .lock()
@@ -223,8 +264,10 @@ fn status_json(context: &RpcContext) -> Result<Value> {
     Ok(json!({
         "network": tx::NETWORK,
         "protocol": PROTOCOL_VERSION,
+        "endpoint": context.endpoint.clone().unwrap_or_else(|| self_record.endpoint()),
         "onion": context.onion,
         "onion_port": context.onion_port,
+        "clearnet": context.clearnet,
         "height": chain.height(),
         "tip": chain.tip().hash_hex(),
         "bits": chain.tip().bits,
@@ -243,11 +286,13 @@ fn status_json(context: &RpcContext) -> Result<Value> {
 }
 
 fn identity_json(context: &RpcContext) -> Result<Value> {
-    let record = PeerRecord::new(context.onion.clone(), context.onion_port, 0, String::new());
+    let record = self_record(context)?;
     Ok(json!({
         "onion": context.onion,
-        "port": context.onion_port,
+        "port": record.port,
         "endpoint": record.endpoint(),
+        "transport": record.transport(),
+        "clearnet": context.clearnet,
         "public_key": context.identity_public,
         "dht_key": hex::encode(dht::key(&record)),
     }))
@@ -257,6 +302,10 @@ fn dht_json(context: &RpcContext) -> Result<Value> {
     let dht = context.dht.lock().unwrap();
     let mut records: Vec<PeerRecord> = dht.records.values().cloned().collect();
     records.sort_by_key(|record| record.endpoint());
+    let records = records
+        .into_iter()
+        .map(|record| peer_json(&record))
+        .collect::<Result<Vec<_>>>()?;
     Ok(json!({ "k": dht.k(), "count": records.len(), "records": records }))
 }
 
@@ -501,31 +550,20 @@ fn add_peer(context: &RpcContext, body: &[u8]) -> Result<Value> {
         .get("endpoint")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("missing endpoint"))?;
-    let (onion, port) = parse_endpoint(endpoint)?;
+    let parsed = parse_endpoint(endpoint)?;
     if let Some(path) = &context.seeds_path {
         seeds::append(path, endpoint)?;
     }
     let chain = context.chain.lock().unwrap();
-    let record = PeerRecord::new(onion.clone(), port, chain.height(), chain.tip().hash_hex());
+    let record = PeerRecord::new(parsed, chain.height(), chain.tip().hash_hex());
     drop(chain);
     let is_new = context.peers.lock().unwrap().upsert(record.clone());
     (context.on_peer)(record);
     Ok(json!({ "ok": true, "message": if is_new { "peer added" } else { "peer already known" } }))
 }
 
-pub fn parse_endpoint(endpoint: &str) -> Result<(String, u16)> {
-    let (onion, port) = endpoint
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow!("endpoint must be onion:port"))?;
-    let onion = onion.trim().to_ascii_lowercase();
-    if !is_valid_onion(&onion) {
-        bail!("not a valid v3 .onion address");
-    }
-    let port: u16 = port.parse()?;
-    if port == 0 {
-        bail!("invalid port");
-    }
-    Ok((onion, port))
+pub fn parse_endpoint(endpoint: &str) -> Result<PeerEndpoint> {
+    seeds::parse_endpoint(endpoint)
 }
 
 fn help_json() -> Value {
@@ -536,7 +574,7 @@ fn help_json() -> Value {
             "GET /api/peers", "GET /api/identity", "GET /api/dht", "GET /api/seeds",
             "GET /api/mempool", "GET /api/balance?address=svc1… (balance, nonce, pending_nonce, fee_policy)",
             "GET /api/activity?address=svc1…,svc1…",
-            "POST /api/tx", "POST /api/block", "POST /api/peers {\"endpoint\":\"onion:80\"}"
+            "POST /api/tx", "POST /api/block", "POST /api/peers {\"endpoint\":\"onion:80 | host:port\"}"
         ]
     })
 }
@@ -582,10 +620,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn endpoint_parsing_validates_onion_addresses() {
-        let good = format!("{}.onion:80", "a".repeat(56));
-        assert!(parse_endpoint(&good).is_ok());
-        assert!(parse_endpoint("127.0.0.1:80").is_err());
+    fn endpoint_parsing_accepts_onion_and_clearnet() {
+        let onion = format!("{}.onion:80", "a".repeat(56));
+        assert!(parse_endpoint(&onion).unwrap().is_onion());
+        assert!(parse_endpoint("127.0.0.1:9401").unwrap().is_clearnet());
+        assert!(parse_endpoint("bad host:80").is_err());
     }
 
     #[test]

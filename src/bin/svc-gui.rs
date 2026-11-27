@@ -21,8 +21,8 @@ use savecoins::node::rpc::{DEFAULT_RPC, call};
 use savecoins::wallet::{Wallet, format_amount, parse_amount};
 use serde_json::{Value, json};
 
-const TABS: [&str; 4] = ["Overview", "Network", "Wallets", "Chain"];
-const AUTO_PREMINE: u64 = 29;
+const TABS: [&str; 5] = ["Overview", "Network", "Wallets", "Miner", "Chain"];
+const AUTO_PREMINE: u64 = 36;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -36,6 +36,12 @@ struct GuiArgs {
     /// Data directory used when the GUI has to start its own node
     #[arg(long, default_value = "data/node-gui")]
     data_dir: PathBuf,
+    /// Clearnet endpoint advertised by an auto-started node
+    #[arg(long)]
+    clearnet: Option<String>,
+    /// Clearnet bind address when different from --clearnet
+    #[arg(long)]
+    clearnet_bind: Option<String>,
     /// Wallet directory (defaults to ~/home when it exists)
     #[arg(long)]
     wallet_dir: Option<PathBuf>,
@@ -72,6 +78,8 @@ struct App {
     wallet_dir: PathBuf,
     data_dir: PathBuf,
     node_bin: PathBuf,
+    clearnet: Option<String>,
+    clearnet_bind: Option<String>,
     node_child: Option<Child>,
     node_pid: Option<u32>,
     auto_node: bool,
@@ -84,6 +92,8 @@ struct App {
     stop_mining: Arc<AtomicBool>,
     /// One-shot request to mine immediately (e.g. after a transfer).
     mine_now: Arc<AtomicBool>,
+    /// A bounded manual batch is running (auto-mining is paused meanwhile).
+    manual_mining: Arc<AtomicBool>,
     mine_interval: Duration,
     notice: Arc<Mutex<String>>,
     next_poll: Instant,
@@ -148,15 +158,48 @@ fn wallet_addresses(wallet_dir: &Path) -> Vec<(String, String, bool)> {
     entries
 }
 
-/// Pick the address of an existing wallet so an auto-started node can premine
-/// into it. Encrypted wallets are skipped (the GUI cannot read them silently).
-fn miner_address(wallet_dir: &Path) -> Option<String> {
+/// Plain wallets ordered for initial distribution. `bitcoin` is the primary
+/// allocation, `newcoin` the secondary; older `miner`/`bob` wallets are
+/// fallbacks. Encrypted wallets are skipped because they cannot be unlocked
+/// silently at startup.
+fn initial_wallets(wallet_dir: &Path) -> Vec<(String, String)> {
+    fn rank(name: &str) -> u8 {
+        match name {
+            "bitcoin" => 0,
+            "newcoin" => 1,
+            "miner" => 2,
+            "bob" => 3,
+            _ => 4,
+        }
+    }
     let mut entries = wallet_addresses(wallet_dir);
-    entries.sort_by_key(|(name, _, plain)| (name != "miner", !plain));
+    entries.sort_by_key(|(name, _, usable)| (!usable, rank(name), name.clone()));
     entries
         .into_iter()
-        .find(|(_, _, plain)| *plain)
-        .map(|(_, address, _)| address)
+        .filter(|(_, _, usable)| *usable)
+        .map(|(name, address, _)| (name, address))
+        .collect()
+}
+
+/// Reward address advertised by an auto-started node: the primary initial
+/// wallet, falling back to any usable wallet.
+fn miner_address(wallet_dir: &Path) -> Option<String> {
+    initial_wallets(wallet_dir)
+        .into_iter()
+        .next()
+        .map(|(_, address)| address)
+}
+
+/// Default initial distribution: primary wallet gets two parts, secondary one
+/// part. A single wallet receives the whole premine.
+fn premine_shares(wallet_dir: &Path) -> Vec<(String, u64)> {
+    match initial_wallets(wallet_dir).as_slice() {
+        [] => Vec::new(),
+        [only] => vec![(only.1.clone(), 1)],
+        [primary, secondary, ..] => {
+            vec![(primary.1.clone(), 2), (secondary.1.clone(), 1)]
+        }
+    }
 }
 
 /// If RPC is already up, connect to it. Otherwise launch `svc-node` locally and
@@ -166,6 +209,8 @@ fn ensure_node(
     data_dir: &PathBuf,
     node_bin: &PathBuf,
     wallet_dir: &Path,
+    clearnet: Option<&str>,
+    clearnet_bind: Option<&str>,
 ) -> Result<Option<Child>> {
     if call(rpc, "GET", "/api/status", None).is_ok() {
         return Ok(None);
@@ -180,12 +225,24 @@ fn ensure_node(
         .arg(data_dir)
         .arg("--rpc")
         .arg(rpc);
-    if let Some(address) = miner_address(wallet_dir) {
+    if let Some(endpoint) = clearnet {
+        command.arg("--clearnet").arg(endpoint);
+    }
+    if let Some(bind) = clearnet_bind {
+        command.arg("--clearnet-bind").arg(bind);
+    }
+    let shares = premine_shares(wallet_dir);
+    if let Some((primary, _)) = shares.first() {
         command
             .arg("--miner")
-            .arg(address)
+            .arg(primary)
             .arg("--premine")
             .arg(AUTO_PREMINE.to_string());
+        for (address, parts) in &shares {
+            command
+                .arg("--premine-share")
+                .arg(format!("{address}:{parts}"));
+        }
     }
     command
         .stdin(Stdio::null())
@@ -219,6 +276,8 @@ impl App {
     fn new(args: GuiArgs, node_child: Option<Child>) -> Self {
         let auto_node = !args.no_auto_node;
         let rpc = args.node;
+        let clearnet = args.clearnet.clone();
+        let clearnet_bind = args.clearnet_bind.clone();
         let wallet_dir = args.wallet_dir.unwrap_or_else(default_wallet_dir);
         let wallets = Wallet::list(&wallet_dir).unwrap_or_default();
         let pid = node_child.as_ref().map(|child| child.id());
@@ -229,6 +288,8 @@ impl App {
             node_bin: args.node_bin.unwrap_or_else(|| {
                 local_node_binary(None).unwrap_or_else(|_| PathBuf::from("svc-node"))
             }),
+            clearnet,
+            clearnet_bind,
             node_child,
             node_pid: pid,
             auto_node,
@@ -238,6 +299,7 @@ impl App {
             mining: Arc::new(AtomicBool::new(!args.no_auto_mine)),
             stop_mining: Arc::new(AtomicBool::new(args.no_auto_mine)),
             mine_now: Arc::new(AtomicBool::new(false)),
+            manual_mining: Arc::new(AtomicBool::new(false)),
             mine_interval: Duration::from_secs(args.mine_interval.max(1)),
             notice: Arc::new(Mutex::new(match pid {
                 Some(pid) => format!("Started local node (pid {pid}); connected to {rpc}"),
@@ -262,13 +324,37 @@ impl App {
         *self.notice.lock().unwrap() = message.into();
     }
 
+    /// Reward address reported by the connected node; local wallet fallback.
+    fn reward_address(&self) -> String {
+        let from_node = {
+            let snapshot = self.snapshot.lock().unwrap();
+            snapshot
+                .status
+                .as_ref()
+                .and_then(|status| status.get("miner"))
+                .and_then(Value::as_str)
+                .filter(|address| is_valid_address(address))
+                .map(str::to_string)
+        };
+        from_node
+            .or_else(|| miner_address(&self.wallet_dir))
+            .unwrap_or_else(genesis_address)
+    }
+
     fn start_node(&mut self) {
         if self.node_child.is_some() {
             self.notify("A local node is already running");
             return;
         }
         self.next_start = Instant::now() + Duration::from_secs(15);
-        match ensure_node(&self.rpc, &self.data_dir, &self.node_bin, &self.wallet_dir) {
+        match ensure_node(
+            &self.rpc,
+            &self.data_dir,
+            &self.node_bin,
+            &self.wallet_dir,
+            self.clearnet.as_deref(),
+            self.clearnet_bind.as_deref(),
+        ) {
             Ok(child) => {
                 self.node_pid = child.as_ref().map(|child| child.id());
                 self.node_child = child;
@@ -489,6 +575,62 @@ impl App {
         self.notify("Mining a block now; pending transfers will be confirmed");
     }
 
+    /// Mine a bounded batch from the Miner tab. Auto-mining is paused while the
+    /// batch runs and restored afterwards, so only one miner submits at a time.
+    fn mine_blocks(&mut self, count: u64) {
+        if self.manual_mining.load(Ordering::Relaxed) {
+            self.notify("A manual mining batch is already running");
+            return;
+        }
+        let was_enabled = self.mining.swap(false, Ordering::Relaxed);
+        self.stop_mining.store(true, Ordering::Relaxed);
+        self.manual_mining.store(true, Ordering::Relaxed);
+
+        let rpc = self.rpc.clone();
+        let address = self.reward_address();
+        let notice = self.notice.clone();
+        let manual = self.manual_mining.clone();
+        let mining = self.mining.clone();
+        let stop_mining = self.stop_mining.clone();
+        let mine_now = self.mine_now.clone();
+        *notice.lock().unwrap() = format!("Mining {count} block(s) to {address}…");
+
+        thread::spawn(move || {
+            let stop = Arc::new(AtomicBool::new(false));
+            let result = miner::run(&rpc, &address, Some(count), None, stop, |outcome, mined| {
+                let fees: u64 = outcome
+                    .block
+                    .transactions
+                    .iter()
+                    .skip(1)
+                    .map(|tx| tx.fee)
+                    .sum();
+                *notice.lock().unwrap() = format!(
+                    "Mined {mined}/{count}: block #{} ({:.0} hashes, {} tx fees)",
+                    outcome.block.index,
+                    outcome.hashes as f64,
+                    format_amount(fees)
+                );
+            });
+            match result {
+                Ok(mined) => {
+                    *notice.lock().unwrap() =
+                        format!("Manual batch finished: mined {mined} of {count} block(s)");
+                }
+                Err(error) => {
+                    *notice.lock().unwrap() = format!("Manual mining failed: {error}");
+                }
+            }
+            if was_enabled {
+                mining.store(true, Ordering::Relaxed);
+                stop_mining.store(false, Ordering::Relaxed);
+            }
+            mine_now.store(false, Ordering::Relaxed);
+            manual.store(false, Ordering::Relaxed);
+        });
+        self.next_poll = Instant::now();
+    }
+
     /// One background miner per GUI. It confirms pending transfers immediately
     /// and otherwise mines a block at most once per `mine_interval`, so every
     /// GUI participates without turning the testnet into a CPU burner.
@@ -607,7 +749,7 @@ impl eframe::App for App {
         egui::Frame::central_panel(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("SaveCoins");
-                ui.label("svc-tor-v1 · Tor-native testnet");
+                ui.label("svc-tor-v1 · onion + clearnet testnet");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     for (index, tab) in TABS.iter().enumerate() {
                         if ui.selectable_label(self.tab == index, *tab).clicked() {
@@ -638,6 +780,7 @@ impl eframe::App for App {
                 0 => self.overview(ui, &snapshot),
                 1 => self.network(ui, &snapshot),
                 2 => self.wallets(ui, &snapshot),
+                3 => self.miner_tab(ui, &snapshot),
                 _ => self.chain(ui, &snapshot),
             });
         });
@@ -674,7 +817,7 @@ impl App {
             }
         });
         ui.separator();
-        ui.heading("Your onion identity");
+        ui.heading("Your identity");
         if let Some(pid) = self.node_pid {
             ui.label(format!("Local node running as pid {pid}"));
         }
@@ -698,7 +841,7 @@ impl App {
                 ui.label("published miner");
                 ui.monospace(short(field(status, "miner"), 12));
             });
-            ui.label("Share the onion address out of band; peers exchange the rest automatically.");
+            ui.label("Share this endpoint out of band; peers exchange the rest automatically.");
         } else {
             ui.label("Identity unavailable");
         }
@@ -708,12 +851,12 @@ impl App {
         ui.heading("First contacts");
         ui.horizontal(|ui| {
             ui.text_edit_singleline(&mut self.peer_input);
-            if ui.button("Add onion peer").clicked() {
+            if ui.button("Add peer").clicked() {
                 self.add_peer();
             }
         });
         ui.label(
-            "A single invitation is enough to join; gossip and the DHT replace it afterwards.",
+            "Enter an onion:80 or clearnet host:port endpoint. One invitation is enough; gossip and the DHT replace it afterwards.",
         );
         let seeds = array(&snapshot.seeds);
         if !seeds.is_empty() {
@@ -730,13 +873,13 @@ impl App {
             array(&snapshot.peers).len()
         ));
         egui::Grid::new("peers-grid").striped(true).show(ui, |ui| {
-            ui.strong("onion endpoint");
+            ui.strong("endpoint");
             ui.strong("height");
             ui.strong("tip");
             ui.strong("seen");
             ui.end_row();
             for peer in array(&snapshot.peers) {
-                ui.monospace(field(peer, "onion"));
+                ui.monospace(field(peer, "endpoint"));
                 ui.label(number(peer, "height"));
                 ui.monospace(short(field(peer, "tip"), 8));
                 ui.label(number(peer, "last_seen"));
@@ -750,7 +893,7 @@ impl App {
             array(&snapshot.dht).len()
         ));
         ui.label(
-            "Signed records are stored by the nodes closest to each onion key (XOR distance).",
+            "Signed records are stored by the nodes closest to each endpoint key (XOR distance).",
         );
         egui::Grid::new("dht-grid").striped(true).show(ui, |ui| {
             ui.strong("endpoint");
@@ -758,7 +901,7 @@ impl App {
             ui.strong("signed");
             ui.end_row();
             for record in array(&snapshot.dht) {
-                ui.monospace(field(record, "onion"));
+                ui.monospace(field(record, "endpoint"));
                 ui.monospace(short(field(record, "public_key"), 10));
                 ui.label(if field(record, "signature").is_empty() {
                     "no"
@@ -961,23 +1104,90 @@ impl App {
             }
         });
         ui.separator();
+        ui.small("Mining controls, reward address and batch mining are in the Miner tab.");
+    }
 
-        ui.heading("Automatic mining");
-        let mining = self.mining.load(Ordering::Relaxed);
-        if ui
-            .button(if mining {
-                "Pause auto-mining"
+    fn miner_tab(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        ui.heading("Miner");
+        let address = self.reward_address();
+        ui.horizontal(|ui| {
+            ui.label("reward address");
+            ui.monospace(short(&address, 18));
+            if ui.button("Copy").clicked() {
+                ui.ctx().copy_text(address.clone());
+            }
+        });
+        ui.small("Block rewards and all included transaction fees are paid to this wallet.");
+
+        ui.separator();
+        let enabled = self.mining.load(Ordering::Relaxed);
+        let manual = self.manual_mining.load(Ordering::Relaxed);
+        ui.horizontal(|ui| {
+            ui.label(if manual {
+                "Manual batch running (auto-mining paused)"
+            } else if enabled {
+                "Auto-mining enabled"
             } else {
-                "Resume auto-mining"
-            })
-            .clicked()
-        {
-            self.toggle_mining();
-        }
+                "Auto-mining paused"
+            });
+            if !manual
+                && ui
+                    .button(if enabled {
+                        "Pause auto-mining"
+                    } else {
+                        "Resume auto-mining"
+                    })
+                    .clicked()
+            {
+                self.toggle_mining();
+            }
+        });
+        ui.horizontal(|ui| {
+            if !manual && ui.button("Mine 1 block").clicked() {
+                self.mine_blocks(1);
+            }
+            if !manual && ui.button("Mine 36 blocks").clicked() {
+                self.mine_blocks(36);
+            }
+            if manual {
+                ui.label("Please wait for the current batch…");
+            }
+        });
         ui.label(format!(
-            "Every GUI mines: pending transfers are confirmed immediately, then one block per {}s at most. Rewards and fees go to the mining wallet.",
+            "Idle auto-mining waits at least {}s between blocks; pending transfers mine immediately.",
             self.mine_interval.as_secs()
         ));
+
+        ui.separator();
+        if let Some(status) = &snapshot.status {
+            ui.horizontal_wrapped(|ui| {
+                for (label, value) in [
+                    ("height", number(status, "height")),
+                    ("tip", short(field(status, "tip"), 10)),
+                    ("bits", number(status, "bits")),
+                    ("mempool", number(status, "mempool")),
+                    ("peers", number(status, "peers")),
+                ] {
+                    ui.group(|ui| {
+                        ui.vertical(|ui| {
+                            ui.strong(value);
+                            ui.small(label);
+                        });
+                    });
+                }
+            });
+        } else {
+            ui.label("Waiting for node status…");
+        }
+        ui.separator();
+        ui.heading("Recent mined blocks");
+        for block in array(&snapshot.blocks).iter().rev().take(12) {
+            ui.horizontal(|ui| {
+                ui.monospace(format!("#{}", number(block, "index")));
+                ui.label(short(field(block, "miner"), 12));
+                ui.small(format!("{} tx", number(block, "txs")));
+            });
+        }
     }
 
     fn chain(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
@@ -1022,7 +1232,14 @@ fn main() -> eframe::Result<()> {
     let child = if args.no_auto_node {
         None
     } else {
-        match ensure_node(&args.node, &args.data_dir, &node_bin, &wallet_dir) {
+        match ensure_node(
+            &args.node,
+            &args.data_dir,
+            &node_bin,
+            &wallet_dir,
+            args.clearnet.as_deref(),
+            args.clearnet_bind.as_deref(),
+        ) {
             Ok(child) => child,
             Err(error) => {
                 eprintln!("GUI could not auto-start svc-node: {error:#}");

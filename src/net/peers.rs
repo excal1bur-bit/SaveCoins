@@ -50,7 +50,7 @@ impl PeerStore {
 
     /// Insert or refresh a peer. Returns true if this is a newly discovered node.
     pub fn upsert(&mut self, record: PeerRecord) -> bool {
-        if !record.is_valid_onion() || record.version > u32::from(u16::MAX) {
+        if !record.is_valid_endpoint() || record.version > u32::from(u16::MAX) {
             return false;
         }
         let key = record.endpoint();
@@ -122,10 +122,12 @@ pub fn merge_gossip(store: &mut PeerStore, incoming: &[PeerRecord]) -> Vec<PeerR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::endpoint::PeerEndpoint;
     use crate::net::protocol::PROTOCOL_VERSION;
 
     fn peer(name: &str, height: u64) -> PeerRecord {
-        let mut record = PeerRecord::new(format!("{name}.onion"), 80, height, "ab".repeat(32));
+        let endpoint = PeerEndpoint::onion(format!("{name}.onion"), 80).unwrap();
+        let mut record = PeerRecord::new(endpoint, height, "ab".repeat(32));
         record.last_seen = now();
         record.version = PROTOCOL_VERSION;
         record
@@ -140,5 +142,15 @@ mod tests {
         assert_eq!(merge_gossip(&mut store, &[a, b]).len(), 0);
         assert_eq!(store.len(), 2);
         assert_eq!(store.best(1)[0].height, 4);
+    }
+
+    #[test]
+    fn accepts_clearnet_records() {
+        let mut store = PeerStore::new(None);
+        let endpoint = PeerEndpoint::parse("127.0.0.1:9401").unwrap();
+        let record = PeerRecord::new(endpoint, 2, "cd".repeat(32));
+        assert!(store.upsert(record.clone()));
+        assert_eq!(store.len(), 1);
+        assert!(store.get(&record.endpoint()).is_some());
     }
 }

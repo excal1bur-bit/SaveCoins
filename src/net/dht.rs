@@ -27,9 +27,9 @@ struct DhtFile {
     records: Vec<PeerRecord>,
 }
 
-/// Key of a peer record in the directory (SHA3 of its onion identity).
+/// Key of a peer record in the directory (SHA3 of its transport and endpoint).
 pub fn key(record: &PeerRecord) -> Hash {
-    sha3_256(format!("SVC-NODE-v1|{}|{}", record.onion, record.port).as_bytes())
+    sha3_256(format!("SVC-NODE-v2|{}|{}", record.transport(), record.endpoint()).as_bytes())
 }
 
 /// XOR metric used by Kademlia-style directories.
@@ -201,16 +201,13 @@ impl Dht {
 mod tests {
     use super::*;
     use crate::core::hash::to_hex;
+    use crate::net::endpoint::PeerEndpoint;
     use crate::net::identity::NodeIdentity;
     use crate::net::protocol::now;
 
     fn signed(label: &str, identity: &NodeIdentity, height: u64) -> PeerRecord {
-        let mut record = PeerRecord::new(
-            format!("{}.onion", label.repeat(56)),
-            80,
-            height,
-            to_hex(&ZERO),
-        );
+        let endpoint = PeerEndpoint::onion(format!("{}.onion", label.repeat(56)), 80).unwrap();
+        let mut record = PeerRecord::new(endpoint, height, to_hex(&ZERO));
         record.sign(identity).unwrap();
         record
     }
@@ -227,6 +224,21 @@ mod tests {
         let ordered = closest(records, &target, 2);
         assert_eq!(ordered.len(), 2);
         assert!(closer(&key(&ordered[0]), &key(&ordered[1]), &target));
+    }
+
+    #[test]
+    fn onion_and_clearnet_keys_do_not_collide() {
+        let onion = PeerRecord::new(
+            PeerEndpoint::onion(format!("{}.onion", "a".repeat(56)), 80).unwrap(),
+            1,
+            to_hex(&ZERO),
+        );
+        let clearnet = PeerRecord::new(
+            PeerEndpoint::parse("127.0.0.1:80").unwrap(),
+            1,
+            to_hex(&ZERO),
+        );
+        assert_ne!(key(&onion), key(&clearnet));
     }
 
     #[test]
@@ -255,8 +267,8 @@ mod tests {
 
     /// Sign a record with an explicit timestamp (sign() always uses now()).
     fn signed_at(label: &str, identity: &NodeIdentity, last_seen: u64) -> PeerRecord {
-        let mut record =
-            PeerRecord::new(format!("{}.onion", label.repeat(56)), 80, 1, to_hex(&ZERO));
+        let endpoint = PeerEndpoint::onion(format!("{}.onion", label.repeat(56)), 80).unwrap();
+        let mut record = PeerRecord::new(endpoint, 1, to_hex(&ZERO));
         record.last_seen = last_seen;
         record.public_key = identity.public_key_hex().to_string();
         record.signature = identity.sign(&record.canonical());
