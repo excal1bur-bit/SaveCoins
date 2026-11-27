@@ -9,6 +9,7 @@
 chain.dat
 ledger.txt
 history.txt
+wallet.config
 wallet/
 signatures/
 transactions/

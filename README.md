@@ -21,10 +21,13 @@ post-quantum Wallet und einem Tor-integrierten P2P-Netz.
 |---|---|
 | `Sha512Miner.exe` | WinForms-Miner mit Difficulty-Anzeige und Hashrate |
 | `SaveCoins.Miner.exe` | CLI-Miner (`mine`, `verify`), Multi-Thread |
-| `SaveCoins.Wallet.exe` | PQ-Wallet, UTXO-Ledger, Transaktionen, Tor-Sync/Broadcast |
+| `SaveCoins.Wallet.exe` | PQ-Wallet, UTXO-Ledger, Transaktionen, Tor-Sync/Broadcast (CLI) |
+| `SaveCoins.WalletGui.exe` | Vollständige Wallet-GUI (WinForms) mit allen Anwenderfunktionen |
 | `SaveCoins.Node.exe` | P2P-Mesh, Block-Pieces, Mempool, RPC, Tor-SOCKS5 |
 
 Gemeinsamer Kern: `Core.cs` (Blockheader, Crypto, Miner, SOCKS5).
+Die Wallet-Logik liegt in `WalletEngine.cs` und wird von CLI und GUI gemeinsam genutzt –
+beide schreiben auf dasselbe Format (`wallet/`, `ledger.txt`, `history.txt`).
 
 Der Blockheader hat 152 Byte:
 
@@ -41,8 +44,10 @@ liegt in `Genesis.cs`.
 build.bat
 ```
 
-Danach liegen vier EXEs im Projektverzeichnis. Die Quellen sind mit dem
+Danach liegen fünf EXEs im Projektverzeichnis. Die Quellen sind mit dem
 .NET-Framework-4.0-Compiler (`csc.exe`) kompatibel; es werden keine NuGet-Pakete benötigt.
+Hinweis: `build.bat` überschreibt alle EXEs – laufende GUI-Prozesse (`Sha512Miner.exe`,
+`SaveCoins.WalletGui.exe`) vorher schließen, sonst meldet der Compiler CS0016.
 
 ## Netzwerkbetrieb ohne Tor (lokaler Test)
 
@@ -110,7 +115,34 @@ SaveCoins.Wallet.exe broadcast --node <rpc-onion>:9400 --file transactions\<txid
 Bei Zielen ohne `.onion` verbindet der Wallet direkt, solange kein `--tor` gesetzt ist.
 `--tor host:port` erzwingt den Proxy auch für normale Hosts.
 
-## Wallet-Kommandos
+## Wallet-GUI
+
+```bat
+SaveCoins.WalletGui.exe
+```
+
+Die GUI deckt dieselben Funktionen wie die CLI ab und ist in sieben Registerkarten gegliedert:
+
+| Tab | Funktionen |
+|---|---|
+| Übersicht | Empfangsadresse + Kopieren, Guthaben, UTXO-Anzahl, PQ-Signaturplätze, Node-Status, Schnellaktionen, Ereignisprotokoll |
+| Senden | Empfänger aus Kontakten oder Adresse, Betrag, Transaktion erstellen & PQ-signieren, Vorschau, an Node broadcasten |
+| Empfangen | Adresse anzeigen/kopieren, lokale Demo-Gutschrift simulieren |
+| Verlauf | chronologische Liste aller Ereignisse (Erstellung, Gutschrift, TX, Signatur, Broadcast) |
+| Kontakte | Adressbuch hinzufügen/entfernen, Doppelklick übernimmt Adresse ins Sendeformular |
+| Signatur | beliebige Nachricht PQ-signieren und Signaturdatei verifizieren |
+| Einstellungen | Node-Endpoint, Tor-SOCKS5, Tor-Zwang speichern und Verbindung testen |
+
+Oben rechts: **Neu** (Wallet anlegen), **Backup** (Seed/Merkle-Root anzeigen – geheim halten!),
+**Aktualisieren** / **Node-Status**. Node-Abfragen und Broadcast laufen im Hintergrund
+(`BackgroundWorker`), damit die Oberfläche nicht blockiert. Konfiguration wird in
+`wallet.config` gespeichert.
+
+Alle Daten liegen im selben Format wie bei der CLI – ein Wechsel zwischen GUI und CLI
+ist jederzeit ohne Migration möglich. Die Demo-Gutschrift im Tab „Empfangen" schreibt
+nur in den lokalen `ledger.txt`, nicht in eine echte Blockchain.
+
+## Wallet-Kommandos (CLI)
 
 ```bat
 SaveCoins.Wallet.exe new --name patri
