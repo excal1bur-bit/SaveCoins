@@ -6,7 +6,11 @@
 *.tmp
 
 # Laufzeitdaten und Geheimnisse
-chain.dat
+chain*.dat
+chain*.torrent
+sixhour-result.txt
+sixhour-run.log
+backup-*/
 ledger.txt
 history.txt
 wallet.config

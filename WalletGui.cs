@@ -3,8 +3,11 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
+using System.Threading;
 using System.Windows.Forms;
 using SaveCoins.Core;
+using SaveCoins.Network;
 using SaveCoins.WalletEngine;
 
 namespace SaveCoins.WalletGui
@@ -29,7 +32,7 @@ namespace SaveCoins.WalletGui
             get { return _box.Text.Trim(); }
         }
 
-        public PromptForm(string title, string label, string defaultValue)
+        public PromptForm(string title, string label, string defaultValue, bool password = false)
         {
             Text = title;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -47,6 +50,7 @@ namespace SaveCoins.WalletGui
             _box.Location = new Point(15, 40);
             _box.Size = new Size(350, 25);
             _box.Text = defaultValue;
+            _box.UseSystemPasswordChar = password;
             Controls.Add(_box);
 
             Button ok = new Button();
@@ -96,7 +100,7 @@ namespace SaveCoins.WalletGui
                        "Adresse   : " + key.Address + Environment.NewLine +
                        "Seed      : " + Crypto.ToHex(key.Seed) + Environment.NewLine +
                        "MerkleRoot: " + Crypto.ToHex(key.Root) + Environment.NewLine +
-                       "Signatur-Index (nächster): " + key.Index + " von " + Engine.LeafCount;
+                       "Signatur-Index (nächster): " + key.Index + " von " + Engine.LeavesFor(key.Height);
             Controls.Add(box);
 
             Button copy = new Button();
@@ -123,6 +127,11 @@ namespace SaveCoins.WalletGui
         private readonly BackgroundWorker _syncWorker = new BackgroundWorker();
         private readonly BackgroundWorker _broadcastWorker = new BackgroundWorker();
         private readonly BackgroundWorker _claimWorker = new BackgroundWorker();
+        private readonly BackgroundWorker _miningWorker = new BackgroundWorker();
+        private readonly System.Windows.Forms.Timer _nodeTimer = new System.Windows.Forms.Timer();
+        private SaveCoins.Network.Node _node;
+        private long _miningHashes;
+        private int _miningBest;
 
         private ComboBox _walletCombo;
         private TextBox _addressBox;
@@ -137,12 +146,13 @@ namespace SaveCoins.WalletGui
         private ComboBox _contactCombo;
         private TextBox _toBox;
         private NumericUpDown _amount;
+        private NumericUpDown _feeRateBox;
+        private Label _feeLabel;
         private TextBox _previewBox;
         private Label _broadcastLabel;
         private Button _broadcastButton;
 
         private TextBox _receiveBox;
-        private NumericUpDown _demoAmount;
         private Label _claimLabel;
 
         private DataGridView _historyGrid;
@@ -159,6 +169,37 @@ namespace SaveCoins.WalletGui
         private TextBox _torBox;
         private CheckBox _useTor;
 
+        private TextBox _localPortBox;
+        private TextBox _localRpcBox;
+        private TextBox _localSeedsBox;
+        private TextBox _localTorBox;
+        private TextBox _localAdvertiseBox;
+        private Button _nodeStartButton;
+        private Button _nodeStopButton;
+        private Label _nodeInfoLabel;
+        private TextBox _nodeLogBox;
+        private NumericUpDown _mineDifficulty;
+        private CheckBox _useNodeDifficulty;
+        private NumericUpDown _mineThreads;
+        private Label _mineAddressLabel;
+        private Label _mineProgressLabel;
+        private Label _mineResultLabel;
+        private CheckBox _autoClaimCheck;
+        private CheckBox _autoMineCheck;
+        private CheckBox _autoStartNodeCheck;
+        private int _syncTicks;
+        private Button _mineStartButton;
+        private Button _mineStopButton;
+        private readonly Action<string> _nodeLogHandler;
+
+        private sealed class MiningParams
+        {
+            public BlockHeader Template;
+            public int Difficulty;
+            public int Threads;
+            public string Address;
+        }
+
         private ToolStripStatusLabel _statusNode;
         private ToolStripStatusLabel _statusTor;
         private ToolStripStatusLabel _statusTime;
@@ -171,14 +212,35 @@ namespace SaveCoins.WalletGui
             FormBorderStyle = FormBorderStyle.Sizable;
             MinimumSize = new Size(900, 600);
 
+            Engine.EnsureDirectories();
             _config = Engine.LoadConfig();
+            _nodeLogHandler = AppendNodeLog;
 
             BuildTopBar();
             BuildTabs();
             BuildStatusStrip();
             WireWorkers();
+            RefreshFeeLabel();
 
-            Load += delegate { LoadWallets(); RefreshAll(); };
+            Load += delegate
+            {
+                LoadWallets();
+                RefreshAll();
+                if (_config.AutoStartNode)
+                {
+                    AppendNodeLog("[" + DateTime.Now.ToString("HH:mm:ss") +
+                                  "] Auto-Start des lokalen Nodes ...");
+                    StartNode(true);
+                }
+            };
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (_miningWorker.IsBusy) _miningWorker.CancelAsync();
+            StopNode();
+            try { PersistNodeSettings(); } catch { }
+            base.OnFormClosing(e);
         }
 
         private void BuildTopBar()
@@ -193,17 +255,7 @@ namespace SaveCoins.WalletGui
             {
                 if (_walletCombo.SelectedItem != null)
                 {
-                    try
-                    {
-                        _key = Engine.LoadWallet(_walletCombo.SelectedItem.ToString());
-                        _config.LastWallet = _key.Name;
-                        Engine.SaveConfig(_config);
-                        RefreshAll();
-                    }
-                    catch (Exception ex)
-                    {
-                        MessageBox.Show(this, ex.Message, "Wallet", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    }
+                    SelectWallet(_walletCombo.SelectedItem.ToString());
                 }
             };
             Controls.Add(_walletCombo);
@@ -233,6 +285,13 @@ namespace SaveCoins.WalletGui
             return label;
         }
 
+        private static Label MakeLabel(string text, int x, int y, int width, int height)
+        {
+            Label label = MakeLabel(text, x, y, width);
+            label.Size = new Size(width, height);
+            return label;
+        }
+
         private void BuildTabs()
         {
             TabControl tabs = new TabControl();
@@ -243,6 +302,7 @@ namespace SaveCoins.WalletGui
             tabs.TabPages.Add(BuildOverviewTab());
             tabs.TabPages.Add(BuildSendTab());
             tabs.TabPages.Add(BuildReceiveTab());
+            tabs.TabPages.Add(BuildNodeTab());
             tabs.TabPages.Add(BuildHistoryTab());
             tabs.TabPages.Add(BuildContactsTab());
             tabs.TabPages.Add(BuildSignatureTab());
@@ -375,10 +435,23 @@ namespace SaveCoins.WalletGui
             _amount = new NumericUpDown();
             _amount.Location = new Point(130, 135);
             _amount.Size = new Size(200, 28);
-            _amount.Minimum = 1;
+            _amount.Minimum = Crypto.MinFeeAmount;
             _amount.Maximum = 1000000000;
+            _amount.ValueChanged += delegate { RefreshFeeLabel(); };
             page.Controls.Add(_amount);
-            page.Controls.Add(MakeLabel("Gebühr: 0 SVC (Prototyp)", 350, 140, 350));
+            _feeRateBox = new NumericUpDown();
+            _feeRateBox.Location = new Point(350, 135);
+            _feeRateBox.Size = new Size(70, 28);
+            _feeRateBox.Minimum = 1.0m;
+            _feeRateBox.Maximum = 2.0m;
+            _feeRateBox.DecimalPlaces = 1;
+            _feeRateBox.Increment = 0.1m;
+            _feeRateBox.Value = (decimal)(Crypto.ClampFeeRate(_config.FeeRate) * 100.0);
+            _feeRateBox.ValueChanged += delegate { RefreshFeeLabel(); };
+            page.Controls.Add(_feeRateBox);
+            page.Controls.Add(MakeLabel("% Gebühr", 425, 140, 80));
+            _feeLabel = MakeLabel("", 510, 140, 310);
+            page.Controls.Add(_feeLabel);
 
             Button create = new Button();
             create.Text = "Transaktion erstellen & signieren";
@@ -435,44 +508,17 @@ namespace SaveCoins.WalletGui
             page.Controls.Add(MakeLabel("Teile diese Adresse, um SVC zu empfangen. Prüfe vor dem Senden immer die vollständige Adresse.", 220, 108, 610));
 
             GroupBox demo = new GroupBox();
-            demo.Text = "Nur Demo – lokale Gutschrift simulieren";
+            demo.Text = "Keine lokale Geld-Simulation";
             demo.Location = new Point(20, 170);
-            demo.Size = new Size(500, 130);
+            demo.Size = new Size(760, 130);
             page.Controls.Add(demo);
 
-            demo.Controls.Add(MakeLabel("Betrag:", 20, 30, 70));
-            _demoAmount = new NumericUpDown();
-            _demoAmount.Location = new Point(95, 25);
-            _demoAmount.Size = new Size(150, 28);
-            _demoAmount.Minimum = 1;
-            _demoAmount.Maximum = 1000000000;
-            _demoAmount.Value = 10;
-            demo.Controls.Add(_demoAmount);
-
-            Button credit = new Button();
-            credit.Text = "Gutschrift simulieren";
-            credit.Location = new Point(20, 75);
-            credit.Size = new Size(200, 34);
-            credit.Click += delegate
-            {
-                try
-                {
-                    if (_key == null) return;
-                    Engine.Credit(_key.Address, (long)_demoAmount.Value, "");
-                    Engine.AppendHistory("DEMO", "Gutschrift " + _demoAmount.Value + " SVC");
-                    RefreshAll();
-                    MessageBox.Show(this, "Demo-Gutschrift verbucht.", "SaveCoins", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(this, ex.Message, "Fehler", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                }
-            };
-            demo.Controls.Add(credit);
-
-            Label demoWarning = MakeLabel("Keine echte Blockchain: dieser Ledger liegt nur lokal im Projektverzeichnis.", 545, 185, 285);
-            demoWarning.ForeColor = Color.DarkRed;
-            page.Controls.Add(demoWarning);
+            Label demoInfo = MakeLabel(
+                "Lokale Gutschriften wurden entfernt. Guthaben entsteht nur noch über " +
+                "verifizierte Coinbase-Rewards aus Blöcken oder signierte Überweisungen.",
+                20, 35, 720, 70);
+            demoInfo.ForeColor = Color.DarkRed;
+            demo.Controls.Add(demoInfo);
 
             Button claim = new Button();
             claim.Text = "Rewards vom Testnetz holen";
@@ -483,6 +529,178 @@ namespace SaveCoins.WalletGui
 
             _claimLabel = MakeLabel("Coinbase-Blöcke des Nodes einlösen.", 280, 338, 550);
             page.Controls.Add(_claimLabel);
+            return page;
+        }
+
+        private TabPage BuildNodeTab()
+        {
+            TabPage page = new TabPage("Node & Mining");
+
+            GroupBox nodeGroup = new GroupBox();
+            nodeGroup.Text = "Lokaler P2P-Node (läuft im Wallet-Prozess)";
+            nodeGroup.Location = new Point(15, 15);
+            nodeGroup.Size = new Size(840, 155);
+            page.Controls.Add(nodeGroup);
+
+            nodeGroup.Controls.Add(MakeLabel("P2P-Port:", 15, 27, 75));
+            _localPortBox = new TextBox();
+            _localPortBox.Location = new Point(95, 20);
+            _localPortBox.Size = new Size(70, 25);
+            _localPortBox.Text = _config.LocalPort.ToString(CultureInfo.InvariantCulture);
+            nodeGroup.Controls.Add(_localPortBox);
+
+            nodeGroup.Controls.Add(MakeLabel("RPC-Port:", 175, 27, 75));
+            _localRpcBox = new TextBox();
+            _localRpcBox.Location = new Point(255, 20);
+            _localRpcBox.Size = new Size(70, 25);
+            _localRpcBox.Text = _config.LocalRpcPort.ToString(CultureInfo.InvariantCulture);
+            nodeGroup.Controls.Add(_localRpcBox);
+
+            nodeGroup.Controls.Add(MakeLabel("Tor-SOCKS:", 335, 27, 85));
+            _localTorBox = new TextBox();
+            _localTorBox.Location = new Point(425, 20);
+            _localTorBox.Size = new Size(130, 25);
+            _localTorBox.Text = _config.UseTor ? _config.TorProxy : "";
+            nodeGroup.Controls.Add(_localTorBox);
+
+            nodeGroup.Controls.Add(MakeLabel("Advertise:", 565, 27, 75));
+            _localAdvertiseBox = new TextBox();
+            _localAdvertiseBox.Location = new Point(645, 20);
+            _localAdvertiseBox.Size = new Size(180, 25);
+            _localAdvertiseBox.Text = _config.Advertise;
+            nodeGroup.Controls.Add(_localAdvertiseBox);
+
+            nodeGroup.Controls.Add(MakeLabel("Seeds:", 15, 72, 60));
+            _localSeedsBox = new TextBox();
+            _localSeedsBox.Location = new Point(95, 60);
+            _localSeedsBox.Size = new Size(730, 25);
+            _localSeedsBox.Text = _config.LocalSeeds;
+            nodeGroup.Controls.Add(_localSeedsBox);
+
+            _nodeStartButton = new Button();
+            _nodeStartButton.Text = "Node starten";
+            _nodeStartButton.Location = new Point(15, 95);
+            _nodeStartButton.Size = new Size(140, 34);
+            _nodeStartButton.Click += delegate { StartNode(); };
+            nodeGroup.Controls.Add(_nodeStartButton);
+
+            _nodeStopButton = new Button();
+            _nodeStopButton.Text = "Node stoppen";
+            _nodeStopButton.Location = new Point(165, 95);
+            _nodeStopButton.Size = new Size(120, 34);
+            _nodeStopButton.Enabled = false;
+            _nodeStopButton.Click += delegate { StopNode(); };
+            nodeGroup.Controls.Add(_nodeStopButton);
+
+            _autoStartNodeCheck = new CheckBox();
+            _autoStartNodeCheck.Text = "Node beim Wallet-Start automatisch starten (Tor aus Einstellungen)";
+            _autoStartNodeCheck.Location = new Point(15, 128);
+            _autoStartNodeCheck.Size = new Size(270, 22);
+            _autoStartNodeCheck.Checked = _config.AutoStartNode;
+            nodeGroup.Controls.Add(_autoStartNodeCheck);
+
+            _nodeInfoLabel = MakeLabel("Node nicht gestartet.", 300, 88, 525, 62);
+            nodeGroup.Controls.Add(_nodeInfoLabel);
+
+            GroupBox mineGroup = new GroupBox();
+            mineGroup.Text = "Mining (Reward geht an dieses Wallet)";
+            mineGroup.Location = new Point(15, 180);
+            mineGroup.Size = new Size(420, 215);
+            page.Controls.Add(mineGroup);
+
+            mineGroup.Controls.Add(MakeLabel("Difficulty:", 15, 27, 80));
+            _mineDifficulty = new NumericUpDown();
+            _mineDifficulty.Location = new Point(100, 20);
+            _mineDifficulty.Size = new Size(70, 25);
+            _mineDifficulty.Minimum = 1;
+            _mineDifficulty.Maximum = 32;
+            _mineDifficulty.Value = Crypto.InitialDifficulty;
+            mineGroup.Controls.Add(_mineDifficulty);
+
+            _useNodeDifficulty = new CheckBox();
+            _useNodeDifficulty.Text = "Difficulty vom Node übernehmen (auto)";
+            _useNodeDifficulty.Location = new Point(15, 48);
+            _useNodeDifficulty.Size = new Size(190, 20);
+            _useNodeDifficulty.Checked = true;
+            _useNodeDifficulty.CheckedChanged += delegate
+            {
+                _mineDifficulty.Enabled = !_useNodeDifficulty.Checked;
+            };
+            _mineDifficulty.Enabled = false;
+            mineGroup.Controls.Add(_useNodeDifficulty);
+
+            mineGroup.Controls.Add(MakeLabel("Threads:", 185, 27, 60));
+            _mineThreads = new NumericUpDown();
+            _mineThreads.Location = new Point(250, 20);
+            _mineThreads.Size = new Size(70, 25);
+            _mineThreads.Minimum = 1;
+            _mineThreads.Maximum = 32;
+            _mineThreads.Value = 4;
+            mineGroup.Controls.Add(_mineThreads);
+
+            _mineAddressLabel = MakeLabel("Adresse: -", 15, 72, 390, 22);
+            mineGroup.Controls.Add(_mineAddressLabel);
+
+            _mineStartButton = new Button();
+            _mineStartButton.Text = "Mining starten";
+            _mineStartButton.Location = new Point(15, 95);
+            _mineStartButton.Size = new Size(150, 34);
+            _mineStartButton.Click += delegate { StartMining(); };
+            mineGroup.Controls.Add(_mineStartButton);
+
+            _mineStopButton = new Button();
+            _mineStopButton.Text = "Stopp";
+            _mineStopButton.Location = new Point(175, 95);
+            _mineStopButton.Size = new Size(120, 34);
+            _mineStopButton.Enabled = false;
+            _mineStopButton.Click += delegate { StopMining(); };
+            mineGroup.Controls.Add(_mineStopButton);
+
+            _autoClaimCheck = new CheckBox();
+            _autoClaimCheck.Text = "Reward auto-claimen";
+            _autoClaimCheck.Location = new Point(305, 100);
+            _autoClaimCheck.Size = new Size(110, 30);
+            _autoClaimCheck.Checked = true;
+            mineGroup.Controls.Add(_autoClaimCheck);
+
+            _autoMineCheck = new CheckBox();
+            _autoMineCheck.Text = "Auto-Mining";
+            _autoMineCheck.Location = new Point(305, 132);
+            _autoMineCheck.Size = new Size(110, 30);
+            _autoMineCheck.Checked = _config.AutoMine;
+            mineGroup.Controls.Add(_autoMineCheck);
+
+            _mineProgressLabel = MakeLabel("Bereit.", 15, 140, 390, 22);
+            mineGroup.Controls.Add(_mineProgressLabel);
+
+            _mineResultLabel = MakeLabel("-", 15, 165, 390, 40);
+            mineGroup.Controls.Add(_mineResultLabel);
+
+            GroupBox logGroup = new GroupBox();
+            logGroup.Text = "Node-Log";
+            logGroup.Location = new Point(450, 180);
+            logGroup.Size = new Size(405, 215);
+            page.Controls.Add(logGroup);
+
+            _nodeLogBox = new TextBox();
+            _nodeLogBox.Location = new Point(10, 22);
+            _nodeLogBox.Size = new Size(385, 180);
+            _nodeLogBox.Multiline = true;
+            _nodeLogBox.ReadOnly = true;
+            _nodeLogBox.ScrollBars = ScrollBars.Vertical;
+            _nodeLogBox.Font = new Font("Consolas", 8F);
+            logGroup.Controls.Add(_nodeLogBox);
+
+            Label info = MakeLabel(
+                "GUI, CLI-Miner und Standalone-Node arbeiten auf derselben chain.dat. " +
+                "Gefundene Blöcke werden direkt an die lokale Kette übergeben und gossipt. " +
+                "Die Reward-Adresse ist im MerkleRoot gebunden.",
+                15, 405, 840, 75);
+            info.ForeColor = Color.DimGray;
+            page.Controls.Add(info);
+
+            _nodeTimer.Interval = 1000;
+            _nodeTimer.Tick += delegate { RefreshNodeStatus(); };
             return page;
         }
 
@@ -597,7 +815,7 @@ namespace SaveCoins.WalletGui
                 try
                 {
                     if (_key == null) return;
-                    if (_key.Index >= Engine.LeafCount)
+                    if (_key.Index >= Engine.LeavesFor(_key.Height))
                     {
                         MessageBox.Show(this, "Keine Signaturplätze mehr. Neuen Wallet anlegen.", "SaveCoins", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
@@ -696,11 +914,25 @@ namespace SaveCoins.WalletGui
             test.Click += delegate { StartSync(); };
             page.Controls.Add(test);
 
+            Button encrypt = new Button();
+            encrypt.Text = "Wallet verschlüsseln";
+            encrypt.Location = new Point(20, 205);
+            encrypt.Size = new Size(190, 34);
+            encrypt.Click += delegate { ChangeWalletEncryption(true); };
+            page.Controls.Add(encrypt);
+
+            Button decrypt = new Button();
+            decrypt.Text = "Wallet entschlüsseln";
+            decrypt.Location = new Point(225, 205);
+            decrypt.Size = new Size(190, 34);
+            decrypt.Click += delegate { ChangeWalletEncryption(false); };
+            page.Controls.Add(decrypt);
+
             Label info = new Label();
             info.Text = "Für .onion-Nodes wird unabhängig von der Checkbox immer Tor verwendet.\n" +
                         "Der RPC-Port des Nodes sollte als authentifizierter Hidden Service betrieben werden.\n" +
                         "Tor verbirgt die IP-Adresse, aber nicht Beträge oder Zeitstempel.";
-            info.Location = new Point(20, 225);
+            info.Location = new Point(20, 255);
             info.Size = new Size(810, 90);
             info.ForeColor = Color.DimGray;
             page.Controls.Add(info);
@@ -738,7 +970,7 @@ namespace SaveCoins.WalletGui
             _syncWorker.WorkerReportsProgress = false;
             _syncWorker.DoWork += delegate(object sender, DoWorkEventArgs e)
             {
-                e.Result = Engine.QueryNode(_config);
+                e.Result = Engine.QueryNode(EffectiveConfig());
             };
             _syncWorker.RunWorkerCompleted += delegate(object sender, RunWorkerCompletedEventArgs e)
             {
@@ -763,7 +995,7 @@ namespace SaveCoins.WalletGui
             _broadcastWorker.WorkerReportsProgress = false;
             _broadcastWorker.DoWork += delegate(object sender, DoWorkEventArgs e)
             {
-                e.Result = Engine.Broadcast(_draft.FilePath, _config);
+                e.Result = Engine.Broadcast(_draft.FilePath, EffectiveConfig());
             };
             _broadcastWorker.RunWorkerCompleted += delegate(object sender, RunWorkerCompletedEventArgs e)
             {
@@ -779,7 +1011,17 @@ namespace SaveCoins.WalletGui
                     bool ok = answer != null && answer.StartsWith("OK|", StringComparison.Ordinal);
                     _broadcastLabel.Text = answer;
                     _broadcastLabel.ForeColor = ok ? Color.DarkGreen : Color.DarkRed;
-                    if (ok) RefreshHistory();
+                    if (ok)
+                    {
+                        try { Engine.ApplyTransaction(_draft.FilePath, EffectiveConfig()); }
+                        catch (Exception ex)
+                        {
+                            _broadcastLabel.Text += " | Ledger: " + ex.Message;
+                            _broadcastLabel.ForeColor = Color.DarkRed;
+                        }
+                        RefreshOverview();
+                        RefreshHistory();
+                    }
                 }
             };
 
@@ -787,7 +1029,8 @@ namespace SaveCoins.WalletGui
             {
                 long total;
                 int rejected;
-                int claimed = Engine.ClaimRewards(_config, _key.Address, out total, out rejected);
+                int claimed = Engine.ClaimRewards(EffectiveConfig(), _key.Address,
+                    out total, out rejected);
                 e.Result = claimed + "|" + total + "|" + rejected;
             };
             _claimWorker.RunWorkerCompleted += delegate(object sender, RunWorkerCompletedEventArgs e)
@@ -811,6 +1054,121 @@ namespace SaveCoins.WalletGui
                 RefreshOverview();
                 RefreshHistory();
             };
+
+            _miningWorker.WorkerSupportsCancellation = true;
+            _miningWorker.DoWork += delegate(object sender, DoWorkEventArgs e)
+            {
+                BackgroundWorker self = (BackgroundWorker)sender;
+                MiningParams p = (MiningParams)e.Argument;
+                object sync = new object();
+                MineResult found = null;
+                long[] perThread = new long[p.Threads];
+                Thread[] workers = new Thread[p.Threads];
+
+                for (int t = 0; t < p.Threads; t++)
+                {
+                    int index = t;
+                    workers[t] = new Thread(delegate()
+                    {
+                        MineResult result = Miner.Mine(p.Template, p.Difficulty,
+                            delegate { return self.CancellationPending; },
+                            delegate(MineProgress progress)
+                            {
+                                perThread[index] = progress.Hashes;
+                                long sum = 0;
+                                for (int k = 0; k < perThread.Length; k++) sum += perThread[k];
+                                Interlocked.Exchange(ref _miningHashes, sum);
+                                if (progress.Best > _miningBest)
+                                {
+                                    Interlocked.Exchange(ref _miningBest, progress.Best);
+                                }
+                            },
+                            (ulong)index, (ulong)p.Threads);
+                        if (result != null)
+                        {
+                            lock (sync)
+                            {
+                                if (found == null)
+                                {
+                                    found = result;
+                                    self.CancelAsync();
+                                }
+                            }
+                        }
+                    });
+                    workers[t].IsBackground = true;
+                    workers[t].Start();
+                }
+                foreach (Thread thread in workers) thread.Join();
+
+                if (found == null)
+                {
+                    e.Result = "ABORT";
+                    return;
+                }
+
+                string headerHex = Crypto.ToHex(found.HeaderBytes);
+                string hashHex = Crypto.ToHex(found.Hash);
+                string submit;
+                if (_node != null && _node.IsRunning)
+                {
+                    submit = _node.SubmitBlock(headerHex, hashHex, p.Address)
+                        ? "OK|lokaler Node" : "ERR|Block abgelehnt";
+                }
+                else
+                {
+                    try
+                    {
+                        submit = Engine.SubmitBlock(EffectiveConfig(), headerHex, hashHex, p.Address);
+                    }
+                    catch (Exception ex)
+                    {
+                        submit = "ERR|" + ex.Message;
+                    }
+                }
+                e.Result = "FOUND|" + found.Nonce + "|" + hashHex + "|" +
+                           found.LeadingZeros + "|" + found.Hashes + "|" +
+                           found.ElapsedMs.ToString("N0") + "|" + submit;
+            };
+            _miningWorker.RunWorkerCompleted += delegate(object sender, RunWorkerCompletedEventArgs e)
+            {
+                _mineStartButton.Enabled = true;
+                _mineStopButton.Enabled = false;
+                if (_node == null || !_node.IsRunning) _nodeTimer.Stop();
+                if (e.Error != null)
+                {
+                    _mineResultLabel.Text = "Fehler: " + e.Error.Message;
+                    _mineResultLabel.ForeColor = Color.DarkRed;
+                    return;
+                }
+                string answer = e.Result as string ?? "ABORT";
+                if (answer == "ABORT")
+                {
+                    _mineProgressLabel.Text = "Mining abgebrochen.";
+                    _mineResultLabel.Text = "-";
+                    return;
+                }
+                // Nur die ersten sechs Trennzeichen aufteilen: die Submit-Antwort
+                // selbst enthaelt ein "|" (OK|... bzw. ERR|...).
+                string[] parts = answer.Split(new char[] { '|' }, 7);
+                bool ok = parts.Length >= 7 && parts[6].StartsWith("OK|", StringComparison.Ordinal);
+                _mineResultLabel.Text = "Nonce " + parts[1] + ", " + parts[3] + " Nullbits, " +
+                                        parts[5] + " ms | " + parts[6];
+                _mineResultLabel.ForeColor = ok ? Color.DarkGreen : Color.DarkRed;
+                _mineProgressLabel.Text = ok ? "Block akzeptiert." : "Block nicht akzeptiert.";
+                RefreshNodeStatus();
+                RefreshOverview();
+                RefreshHistory();
+                if (ok && _autoClaimCheck.Checked && !_claimWorker.IsBusy)
+                {
+                    StartClaim();
+                }
+                if (ok && _autoMineCheck.Checked)
+                {
+                    // Neue Spitze vom Node holen und die Kette automatisch weiterbauen.
+                    StartMining();
+                }
+            };
         }
 
         private void StartClaim()
@@ -827,6 +1185,320 @@ namespace SaveCoins.WalletGui
             _claimWorker.RunWorkerAsync();
         }
 
+        private void PersistNodeSettings()
+        {
+            int port;
+            if (int.TryParse(_localPortBox.Text.Trim(), out port) &&
+                port >= 1024 && port <= 65535)
+            {
+                _config.LocalPort = port;
+            }
+            int rpc;
+            if (int.TryParse(_localRpcBox.Text.Trim(), out rpc) &&
+                rpc >= 1 && rpc <= 65535)
+            {
+                _config.LocalRpcPort = rpc;
+            }
+            _config.LocalSeeds = _localSeedsBox.Text.Trim();
+            _config.Advertise = _localAdvertiseBox.Text.Trim();
+            if (_localTorBox.Text.Trim().Length > 0) _config.TorProxy = _localTorBox.Text.Trim();
+            if (_autoStartNodeCheck != null) _config.AutoStartNode = _autoStartNodeCheck.Checked;
+            if (_autoMineCheck != null) _config.AutoMine = _autoMineCheck.Checked;
+            Engine.SaveConfig(_config);
+        }
+
+        private WalletConfig EffectiveConfig()
+        {
+            if (_node == null || !_node.IsRunning || _node.RpcPort <= 0) return _config;
+
+            // Der eingebettete Node RPC lauscht nur auf Loopback und darf nicht
+            // über Tor angesprochen werden - auch wenn global Tor aktiv ist.
+            WalletConfig cfg = new WalletConfig();
+            cfg.Node = "127.0.0.1:" + _node.RpcPort;
+            cfg.TorProxy = _config.TorProxy;
+            cfg.UseTor = false;
+            cfg.LastWallet = _config.LastWallet;
+            return cfg;
+        }
+
+        private static long UnixSeconds()
+        {
+            return (long)(DateTime.UtcNow -
+                new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+        }
+
+        private void AppendNodeLog(string text)
+        {
+            if (_nodeLogBox == null) return;
+            if (_nodeLogBox.InvokeRequired)
+            {
+                try { _nodeLogBox.BeginInvoke(new Action<string>(AppendNodeLog), text); }
+                catch { }
+                return;
+            }
+            if (_nodeLogBox.TextLength > 16000) _nodeLogBox.Clear();
+            _nodeLogBox.AppendText(text + Environment.NewLine);
+        }
+
+        private void Warn(string text, bool silent, string title)
+        {
+            if (silent)
+            {
+                AppendNodeLog("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + text);
+                return;
+            }
+            MessageBox.Show(this, text, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        private void StartNode()
+        {
+            StartNode(false);
+        }
+
+        private void StartNode(bool silent)
+        {
+            if (_node != null && _node.IsRunning) return;
+
+            int port;
+            int rpc;
+            if (!int.TryParse(_localPortBox.Text.Trim(), out port) ||
+                port < 1024 || port > 65535)
+            {
+                Warn("P2P-Port muss zwischen 1024 und 65535 liegen.", silent, "SaveCoins");
+                return;
+            }
+            if (!int.TryParse(_localRpcBox.Text.Trim(), out rpc) ||
+                rpc < 1 || rpc > 65535)
+            {
+                Warn("RPC-Port muss zwischen 1 und 65535 liegen.", silent, "SaveCoins");
+                return;
+            }
+            if (port == rpc)
+            {
+                Warn("P2P- und RPC-Port müssen unterschiedlich sein.", silent, "SaveCoins");
+                return;
+            }
+
+            List<string> seeds = new List<string>();
+            foreach (string raw in _localSeedsBox.Text.Split(
+                new char[] { ',', ';', ' ', '\t', '\r', '\n' },
+                StringSplitOptions.RemoveEmptyEntries))
+            {
+                seeds.Add(raw.Trim());
+            }
+
+            string tor = _localTorBox.Text.Trim();
+            if (tor.Length == 0 && _config.UseTor) tor = _config.TorProxy;
+            string advertise = _localAdvertiseBox.Text.Trim();
+            PersistNodeSettings();
+            _node = new Node(port, seeds, tor, advertise, rpc, "chain.dat");
+            Node.LogEvent -= _nodeLogHandler;
+            Node.LogEvent += _nodeLogHandler;
+
+            try
+            {
+                _node.Start();
+            }
+            catch (Exception ex)
+            {
+                Node.LogEvent -= _nodeLogHandler;
+                _node = null;
+                Warn("Node konnte nicht starten: " + ex.Message, silent, "Fehler");
+                return;
+            }
+
+            _config.Node = "127.0.0.1:" + rpc;
+            if (tor.Length > 0) _config.TorProxy = tor;
+            Engine.SaveConfig(_config);
+            if (_nodeBox != null) _nodeBox.Text = _config.Node;
+            if (_torBox != null) _torBox.Text = _config.TorProxy;
+
+            _nodeStartButton.Enabled = false;
+            _nodeStopButton.Enabled = true;
+            _nodeTimer.Start();
+            RefreshNodeStatus();
+            StartSync();
+        }
+
+        private void StopNode()
+        {
+            if (_node == null) return;
+            Node.LogEvent -= _nodeLogHandler;
+            _node.Stop();
+            _node = null;
+            if (!_miningWorker.IsBusy) _nodeTimer.Stop();
+            _nodeStartButton.Enabled = true;
+            _nodeStopButton.Enabled = false;
+            _nodeInfoLabel.Text = "Node nicht gestartet.";
+            AppendNodeLog("[" + DateTime.Now.ToString("HH:mm:ss") + "] Node gestoppt.");
+        }
+
+        private void RefreshNodeStatus()
+        {
+            _syncTicks++;
+            if (_syncTicks >= 30)
+            {
+                _syncTicks = 0;
+                if (!_syncWorker.IsBusy) StartSync();
+            }
+
+            if (_node == null || !_node.IsRunning)
+            {
+                _nodeStartButton.Enabled = true;
+                _nodeStopButton.Enabled = false;
+                return;
+            }
+
+            int height;
+            string hashHex;
+            int difficulty;
+            _node.GetTip(out height, out hashHex, out difficulty);
+            string shortHash = hashHex != null && hashHex.Length > 16
+                ? hashHex.Substring(0, 16) + "..." : (hashHex ?? "-");
+            _nodeInfoLabel.Text = "P2P " + _node.Port + " | RPC 127.0.0.1:" + _node.RpcPort +
+                                  Environment.NewLine +
+                                  "Höhe " + height + ", Tip " + shortHash +
+                                  ", Difficulty " + difficulty + Environment.NewLine +
+                                  "Chain: " + _node.ChainPath;
+
+            if (_miningWorker.IsBusy)
+            {
+                _mineProgressLabel.Text =
+                    Interlocked.Read(ref _miningHashes).ToString(CultureInfo.InvariantCulture) +
+                    " H, best " + _miningBest + " Nullbits";
+            }
+        }
+
+        private void StartMining()
+        {
+            if (_key == null)
+            {
+                MessageBox.Show(this, "Bitte zuerst ein Wallet auswählen.", "SaveCoins",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (_miningWorker.IsBusy) return;
+
+            int difficulty = (int)_mineDifficulty.Value;
+            bool useNodeDifficulty = _useNodeDifficulty == null || _useNodeDifficulty.Checked;
+            int height;
+            string previousHash;
+            int tipDifficulty;
+
+            try
+            {
+                if (_node != null && _node.IsRunning)
+                {
+                    if (!_node.GetTip(out height, out previousHash, out tipDifficulty) ||
+                        string.IsNullOrEmpty(previousHash) || previousHash == "-")
+                    {
+                        throw new InvalidOperationException("Lokaler Node hat keinen Tip.");
+                    }
+                }
+                else
+                {
+                    if (!Engine.QueryTip(EffectiveConfig(), out height, out previousHash,
+                            out tipDifficulty) ||
+                        string.IsNullOrEmpty(previousHash) || previousHash == "-")
+                    {
+                        throw new InvalidOperationException("Node hat keinen Tip.");
+                    }
+                }
+                Crypto.FromHex(previousHash);
+                if (useNodeDifficulty && tipDifficulty > 0)
+                {
+                    difficulty = tipDifficulty;
+                    decimal shown = tipDifficulty;
+                    if (shown < _mineDifficulty.Minimum) shown = _mineDifficulty.Minimum;
+                    if (shown > _mineDifficulty.Maximum) shown = _mineDifficulty.Maximum;
+                    _mineDifficulty.Value = shown;
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Node-Tip nicht lesbar: " + ex.Message,
+                    "Fehler", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+
+            BlockHeader template = new BlockHeader();
+            template.Version = 1;
+            template.PreviousHash = Crypto.FromHex(previousHash);
+            template.MerkleRoot = Crypto.CoinbaseRoot(_key.Address);
+            template.Timestamp = UnixSeconds();
+            template.DifficultyBits = difficulty;
+
+            MiningParams p = new MiningParams();
+            p.Template = template;
+            p.Difficulty = difficulty;
+            p.Threads = (int)_mineThreads.Value;
+            p.Address = _key.Address;
+
+            _mineAddressLabel.Text = "Adresse: " + _key.Address;
+            _mineProgressLabel.Text = "Mining läuft ...";
+            _mineResultLabel.Text = "-";
+            _mineResultLabel.ForeColor = SystemColors.ControlText;
+            Interlocked.Exchange(ref _miningHashes, 0L);
+            Interlocked.Exchange(ref _miningBest, 0);
+            _mineStartButton.Enabled = false;
+            _mineStopButton.Enabled = true;
+            _nodeTimer.Start();
+            _miningWorker.RunWorkerAsync(p);
+        }
+
+        private void StopMining()
+        {
+            if (_miningWorker.IsBusy) _miningWorker.CancelAsync();
+        }
+
+        private string AskWalletPassword(string name)
+        {
+            PromptForm prompt = new PromptForm("Wallet entschlüsseln",
+                "Passwort für " + name + ":", "", true);
+            if (prompt.ShowDialog(this) != DialogResult.OK || prompt.Value.Length == 0)
+            {
+                throw new InvalidOperationException("Passwort wurde nicht eingegeben.");
+            }
+            return prompt.Value;
+        }
+
+        private WalletKey LoadWalletWithPassword(string name)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try { return Engine.LoadWallet(name); }
+                catch (PasswordRequiredException) { }
+
+                try { return Engine.LoadWallet(name, AskWalletPassword(name)); }
+                catch (Exception ex)
+                {
+                    if (attempt == 2)
+                    {
+                        throw new InvalidDataException(
+                            "Passwort falsch oder Wallet beschädigt: " + ex.Message);
+                    }
+                }
+            }
+            throw new InvalidOperationException("Wallet konnte nicht geladen werden.");
+        }
+
+        private bool SelectWallet(string name)
+        {
+            try
+            {
+                _key = LoadWalletWithPassword(name);
+                _config.LastWallet = _key.Name;
+                Engine.SaveConfig(_config);
+                RefreshAll();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "Wallet", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return false;
+            }
+        }
+
         private void LoadWallets()
         {
             _walletCombo.Items.Clear();
@@ -839,6 +1511,45 @@ namespace SaveCoins.WalletGui
                 string target = _config.LastWallet;
                 int index = _walletCombo.Items.IndexOf(target);
                 _walletCombo.SelectedIndex = index >= 0 ? index : 0;
+            }
+        }
+
+        private void ChangeWalletEncryption(bool encrypt)
+        {
+            if (_key == null)
+            {
+                MessageBox.Show(this, "Bitte zuerst ein Wallet auswählen.", "SaveCoins",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string name = _key.Name;
+            try
+            {
+                if (encrypt)
+                {
+                    PromptForm prompt = new PromptForm("Wallet verschlüsseln",
+                        "Neues Passwort (mindestens 8 Zeichen):", "", true);
+                    if (prompt.ShowDialog(this) != DialogResult.OK) return;
+                    if (prompt.Value.Length < 8)
+                    {
+                        throw new ArgumentException("Passwort muss mindestens 8 Zeichen haben.");
+                    }
+                    Engine.EncryptWallet(name, prompt.Value);
+                    _key = Engine.LoadWallet(name, prompt.Value);
+                }
+                else
+                {
+                    Engine.DecryptWallet(name, AskWalletPassword(name));
+                    _key = Engine.LoadWallet(name);
+                }
+                RefreshAll();
+                MessageBox.Show(this,
+                    encrypt ? "Wallet verschlüsselt." : "Wallet entschlüsselt.",
+                    "SaveCoins", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "Fehler", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -899,19 +1610,28 @@ namespace SaveCoins.WalletGui
                     MessageBox.Show(this, "Bitte eine gültige SVC-Adresse eingeben.", "SaveCoins", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
-                if (_key.Index >= Engine.LeafCount)
+                if (_key.Index >= Engine.LeavesFor(_key.Height))
                 {
                     MessageBox.Show(this, "Keine Signaturplätze mehr. Bitte ein neues Wallet anlegen.", "SaveCoins", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
 
-                _draft = Engine.CreateTransaction(_key, recipient, (long)_amount.Value);
+                string feeTo = ResolveFeeRecipient();
+                _config.FeeRate = FeeRateValue();
+                Engine.SaveConfig(_config);
+                _draft = Engine.CreateTransaction(_key, recipient, (long)_amount.Value,
+                    _config.FeeRate, feeTo);
                 _previewBox.Text =
                     "TXID        : " + _draft.TxId + Environment.NewLine +
                     "Von         : " + _draft.From + Environment.NewLine +
                     "An          : " + _draft.To + Environment.NewLine +
                     "Betrag      : " + _draft.Amount + " SVC" + Environment.NewLine +
-                    "Signatur#   : " + _draft.SignatureIndex + " von " + Engine.LeafCount + Environment.NewLine +
+                    "Gebuehr     : " + _draft.Fee + " SVC (" +
+                        (_draft.FeeRate * 100).ToString("0.0", CultureInfo.InvariantCulture) +
+                        " %) an " + _draft.FeeTo + Environment.NewLine +
+                    "Wechselgeld : " + _draft.Change + " SVC" + Environment.NewLine +
+                    "Signatur#   : " + _draft.SignatureIndex + " von " +
+                        Engine.LeavesFor(_key.Height) + Environment.NewLine +
                     "Datei       : " + _draft.FilePath + Environment.NewLine +
                     "Signatur ungültig machen, falls Nachricht geändert wird.";
                 _broadcastButton.Enabled = true;
@@ -964,9 +1684,11 @@ namespace SaveCoins.WalletGui
             long balance = Engine.Balance(_key.Address, out count);
             _balanceLabel.Text = balance.ToString(CultureInfo.InvariantCulture) + " SVC";
             _utxoLabel.Text = "UTXOs: " + count;
-            int remaining = Engine.LeafCount - _key.Index;
-            _signatureBar.Value = _key.Index;
-            _signatureLabel.Text = "Verbraucht: " + _key.Index + " / " + Engine.LeafCount +
+            int leaves = Engine.LeavesFor(_key.Height);
+            int remaining = leaves - _key.Index;
+            _signatureBar.Maximum = leaves;
+            _signatureBar.Value = Math.Min(_key.Index, leaves);
+            _signatureLabel.Text = "Verbraucht: " + _key.Index + " / " + leaves +
                                    "  (frei: " + remaining + ")";
             _signatureLabel.ForeColor = remaining <= 2 ? Color.DarkRed : SystemColors.ControlText;
         }
@@ -1007,6 +1729,32 @@ namespace SaveCoins.WalletGui
                     _contactCombo.Items.Add(contact.Key + " - " + contact.Value);
                 }
             }
+        }
+
+        private double FeeRateValue()
+        {
+            if (_feeRateBox == null) return Crypto.ClampFeeRate(_config.FeeRate);
+            return Crypto.ClampFeeRate((double)(_feeRateBox.Value / 100m));
+        }
+
+        private void RefreshFeeLabel()
+        {
+            if (_feeLabel == null) return;
+            long amount = _amount == null ? 0 : (long)_amount.Value;
+            long fee = Crypto.CalculateFee(amount, FeeRateValue());
+            _feeLabel.Text = "Gebühr: " + fee + " SVC";
+            _config.FeeRate = FeeRateValue();
+        }
+
+        private string ResolveFeeRecipient()
+        {
+            try
+            {
+                string coinbase = Engine.QueryTipCoinbase(EffectiveConfig());
+                if (!string.IsNullOrEmpty(coinbase)) return coinbase;
+            }
+            catch { }
+            return _key != null ? _key.Address : "";
         }
 
         private void RefreshStatusLabels()

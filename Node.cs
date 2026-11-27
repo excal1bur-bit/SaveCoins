@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using SaveCoins.Core;
+using SaveCoins.WalletEngine;
 
 namespace SaveCoins.Network
 {
@@ -86,6 +87,8 @@ namespace SaveCoins.Network
             Console.WriteLine("                     [--tor 127.0.0.1:9050] [--advertise <name>.onion:<port>]");
             Console.WriteLine("                     [--rpc-port <port>] [--commands <file>]");
             Console.WriteLine();
+            Console.WriteLine("RPC: TIP (inkl. naechster Difficulty), STATUS, CHAIN, TORRENT, MEMPOOL,");
+            Console.WriteLine("     SUBMIT, TX. P2P: TORRENT/HAVE/REQUEST/PIECE (torrent-artiger Sync).");
             Console.WriteLine("Interaktive Kommandos: help, status, chain, peers, connect <host:port>,");
             Console.WriteLine("                       mine [--message <text>] [--difficulty <n>], quit");
         }
@@ -113,11 +116,19 @@ namespace SaveCoins.Network
         public StreamWriter Writer;
         public readonly object SendLock = new object();
         public volatile bool Alive;
+        /// <summary>Höchste Blockhöhe, die dieser Peer über HAVE/TORRENT gemeldet hat.</summary>
+        public int BestHeight = -1;
     }
 
     internal sealed class Node
     {
         private static readonly object ConsoleLock = new object();
+
+        /// <summary>
+        /// Erlaubt es einer GUI, Node-Meldungen anzuzeigen, statt sie nur auf
+        /// die Konsole zu schreiben.
+        /// </summary>
+        public static event Action<string> LogEvent;
 
         private readonly int _port;
         private readonly List<string> _seeds;
@@ -142,14 +153,97 @@ namespace SaveCoins.Network
         private volatile bool _running;
         private string _chainPath;
 
-        public Node(int port, List<string> seeds, string torProxy, string advertise, int rpcPort)
+        public Node(int port, List<string> seeds, string torProxy, string advertise, int rpcPort,
+            string chainFile = "chain.dat")
         {
             _port = port;
             _seeds = seeds ?? new List<string>();
             _torProxy = NormaliseProxy(torProxy);
             _advertise = string.IsNullOrEmpty(advertise) ? null : advertise.Trim();
             _rpcPort = rpcPort;
-            _chainPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "chain.dat");
+            _chainPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, chainFile);
+        }
+
+        public bool IsRunning
+        {
+            get { return _running; }
+        }
+
+        public int Port
+        {
+            get { return _port; }
+        }
+
+        public int RpcPort
+        {
+            get { return _rpcPort; }
+        }
+
+        public string ChainPath
+        {
+            get { return _chainPath; }
+        }
+
+        /// <summary>
+        /// Für die integrierte GUI: Chain-Tip direkt im Prozess abfragen.
+        /// </summary>
+        public bool GetTip(out int height, out string hashHex, out int difficulty)
+        {
+            lock (_sync)
+            {
+                if (_chain.Count == 0)
+                {
+                    height = -1;
+                    hashHex = "-";
+                    difficulty = 18;
+                    return false;
+                }
+                BlockRecord tip = _chain[_chain.Count - 1];
+                height = tip.Height;
+                hashHex = tip.HashHex;
+                difficulty = NextDifficultyLocked();
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Difficulty, die der nächste Block erfüllen muss. Miner holen diesen
+        /// Wert über TIP; der Knoten prüft ihn beim Akzeptieren erneut.
+        /// </summary>
+        public int ExpectedDifficulty
+        {
+            get { lock (_sync) { return NextDifficultyLocked(); } }
+        }
+
+        private int NextDifficultyLocked()
+        {
+            if (_chain.Count <= 1) return Crypto.InitialDifficulty;
+
+            BlockRecord tip = _chain[_chain.Count - 1];
+            if ((tip.Height + 1) % Crypto.DifficultyWindow != 0)
+            {
+                return tip.Difficulty;
+            }
+
+            int intervals = Math.Min(_chain.Count - 1, Crypto.DifficultyWindow);
+            if (intervals <= 0) return Crypto.InitialDifficulty;
+            int startIndex = _chain.Count - 1 - intervals;
+            long elapsed = tip.Timestamp - _chain[startIndex].Timestamp;
+            return Crypto.NextDifficulty(tip.Difficulty, elapsed, intervals);
+        }
+
+        /// <summary>
+        /// Für die integrierte GUI: einen gefundenen Block ohne RPC-Umweg
+        /// an die lokale Kette übergeben und an alle Peers gossipsen.
+        /// </summary>
+        public bool SubmitBlock(string headerHex, string hashHex, string coinbase)
+        {
+            return AcceptBlock(headerHex, hashHex, null, true, true, coinbase ?? "");
+        }
+
+        public void Stop()
+        {
+            Shutdown();
         }
 
         private static string NormaliseProxy(string value)
@@ -255,9 +349,15 @@ namespace SaveCoins.Network
 
         private static void Log(string text)
         {
+            string line = "[" + DateTime.Now.ToString("HH:mm:ss") + "] " + text;
             lock (ConsoleLock)
             {
-                Console.WriteLine("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + text);
+                Console.WriteLine(line);
+            }
+            Action<string> handler = LogEvent;
+            if (handler != null)
+            {
+                try { handler(line); } catch { }
             }
         }
 
@@ -374,10 +474,10 @@ namespace SaveCoins.Network
                 {
                     BlockRecord tip = _chain[_chain.Count - 1];
                     Buffer.BlockCopy(tip.Hash, 0, template.PreviousHash, 0, 64);
-                    if (difficulty <= 0) difficulty = tip.Difficulty;
+                    if (difficulty <= 0) difficulty = NextDifficultyLocked();
                 }
             }
-            if (difficulty <= 0) difficulty = 18;
+            if (difficulty <= 0) difficulty = Crypto.InitialDifficulty;
 
             template.MerkleRoot = Crypto.Sha512(Encoding.UTF8.GetBytes(message));
             template.Timestamp = (long)(DateTime.UtcNow -
@@ -484,8 +584,16 @@ namespace SaveCoins.Network
                                     ? _chain[_chain.Count - 1] : null;
                                 writer.WriteLine("TIP|" + (tip == null ? -1 : tip.Height) + "|" +
                                     (tip == null ? "-" : tip.HashHex) + "|" +
-                                    (tip == null ? 18 : tip.Difficulty));
+                                    NextDifficultyLocked());
                             }
+                        }
+                        else if (parts[0] == "TORRENT")
+                        {
+                            foreach (string manifestLine in BuildTorrentManifest())
+                            {
+                                writer.WriteLine("TORRENT|" + manifestLine);
+                            }
+                            writer.WriteLine("END");
                         }
                         else if (parts[0] == "CHAIN")
                         {
@@ -526,9 +634,18 @@ namespace SaveCoins.Network
                         }
                         else if (parts[0] == "TX" && parts.Length >= 2)
                         {
-                            AddTransaction(parts[1], null);
-                            writer.WriteLine("OK|" + Crypto.ToHex(Crypto.Sha512(
-                                Encoding.UTF8.GetBytes(parts[1]))).Substring(0, 32));
+                            string txid;
+                            string reason;
+                            if (!Engine.ValidateFeePayload(parts[1], out txid, out reason))
+                            {
+                                Log("TX abgelehnt: " + reason);
+                                writer.WriteLine("ERR|" + reason);
+                            }
+                            else
+                            {
+                                AddTransaction(parts[1], null);
+                                writer.WriteLine("OK|" + txid);
+                            }
                         }
                         else
                         {
@@ -735,6 +852,7 @@ namespace SaveCoins.Network
             try
             {
                 Send(peer, "HELLO|1|" + SelfEndpoint + "|" + _nodeId);
+                SendTorrentManifest(peer);
                 SendPeerList(peer);
                 SendHaves(peer);
 
@@ -804,18 +922,31 @@ namespace SaveCoins.Network
                 return;
             }
 
+            if (parts[0] == "TORRENT")
+            {
+                int pieces;
+                if (parts.Length >= 3 && int.TryParse(parts[2], out pieces))
+                {
+                    peer.BestHeight = pieces - 1;
+                    if (parts.Length >= 4 && !string.IsNullOrEmpty(parts[3]) &&
+                        parts[3] != "-" && _chain.Count > 0 &&
+                        !string.Equals(parts[3], _chain[0].HashHex,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        Log("Peer " + peer.Endpoint + " hat eine andere Genesis-Kette.");
+                    }
+                    RequestNextPiece(peer);
+                }
+                return;
+            }
+
             if (parts[0] == "HAVE")
             {
                 int height;
                 if (parts.Length >= 2 && int.TryParse(parts[1], out height))
                 {
-                    lock (_sync)
-                    {
-                        if (height > _chain.Count - 1)
-                        {
-                            Send(peer, "REQUEST|" + _chain.Count);
-                        }
-                    }
+                    if (height > peer.BestHeight) peer.BestHeight = height;
+                    RequestNextPiece(peer);
                 }
                 return;
             }
@@ -843,7 +974,15 @@ namespace SaveCoins.Network
                 if (parts.Length >= 4)
                 {
                     string coinbase = parts.Length >= 5 ? parts[4] : "";
-                    AcceptBlock(parts[2], parts[3], peer, true, false, coinbase);
+                    int height;
+                    bool accepted = int.TryParse(parts[1], out height) &&
+                        AcceptBlock(parts[2], parts[3], peer, true, false, coinbase);
+                    if (accepted && height >= 0)
+                    {
+                        Log("Piece #" + height + " von " + peer.Endpoint + " geladen.");
+                        if (peer.BestHeight < height) peer.BestHeight = height;
+                        RequestNextPiece(peer);
+                    }
                 }
                 return;
             }
@@ -868,8 +1007,33 @@ namespace SaveCoins.Network
             }
         }
 
-        private void AddTransaction(string payload, Peer source)
+        /// <summary>
+        /// Fordert genau das nächste fehlende Piece (Block) vom Peer an - das
+        /// entspricht dem BitTorrent-Ablauf bitfield/have -&gt; request -&gt; piece.
+        /// </summary>
+        private void RequestNextPiece(Peer peer)
         {
+            int next;
+            lock (_sync)
+            {
+                next = _chain.Count;
+            }
+            if (peer.BestHeight >= next)
+            {
+                Send(peer, "REQUEST|" + next);
+            }
+        }
+
+        private bool AddTransaction(string payload, Peer source)
+        {
+            string txid;
+            string reason;
+            if (!Engine.ValidateFeePayload(payload, out txid, out reason))
+            {
+                Log("TX abgelehnt: " + reason);
+                return false;
+            }
+
             string hash = Crypto.ToHex(Crypto.Sha512(Encoding.UTF8.GetBytes(payload)));
             bool added;
             lock (_mempoolLock)
@@ -878,10 +1042,11 @@ namespace SaveCoins.Network
             }
             if (!added)
             {
-                return;
+                return true;
             }
-            Log("TX im Mempool: " + hash.Substring(0, 16) + "...");
+            Log("TX im Mempool: " + txid + " (" + hash.Substring(0, 16) + "...)");
             Broadcast("TX|" + payload, source);
+            return true;
         }
 
         private void Send(Peer peer, string line)
@@ -947,6 +1112,67 @@ namespace SaveCoins.Network
             }
         }
 
+        /// <summary>
+        /// Torrent-artige Manifest-Zeilen: Infohash über alle Piece-Hashes,
+        /// Piece-Anzahl (ein Block = ein Piece), Genesis und die einzelnen
+        /// Piece-Hashes. Damit können Nodes fehlende Blöcke wie fehlende
+        /// Torrent-Pieces nachladen (HAVE / REQUEST / PIECE).
+        /// </summary>
+        private string[] BuildTorrentManifest()
+        {
+            lock (_sync)
+            {
+                List<string> lines = new List<string>();
+                string genesis = _chain.Count > 0 ? _chain[0].HashHex : "-";
+                string joined = "";
+                foreach (BlockRecord block in _chain) joined += block.HashHex;
+                string infoHash = Crypto.ToHex(Crypto.Sha512(Encoding.UTF8.GetBytes(joined)))
+                    .Substring(0, 32);
+
+                lines.Add("infohash=" + infoHash);
+                lines.Add("pieces=" + _chain.Count);
+                lines.Add("genesis=" + genesis);
+                lines.Add("piece-mode=block-v1");
+                foreach (BlockRecord block in _chain)
+                {
+                    lines.Add("piece." + block.Height + "=" + block.HashHex);
+                }
+                return lines.ToArray();
+            }
+        }
+
+        private static string ManifestValue(string[] lines, string key)
+        {
+            string prefix = key + "=";
+            foreach (string line in lines)
+            {
+                if (line.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    return line.Substring(prefix.Length);
+                }
+            }
+            return "";
+        }
+
+        private void SendTorrentManifest(Peer peer)
+        {
+            string[] manifest = BuildTorrentManifest();
+            Send(peer, "TORRENT|" + ManifestValue(manifest, "infohash") + "|" +
+                 ManifestValue(manifest, "pieces") + "|" + ManifestValue(manifest, "genesis"));
+        }
+
+        private void SaveTorrentManifest()
+        {
+            try
+            {
+                File.WriteAllLines(_chainPath + ".torrent", BuildTorrentManifest());
+            }
+            catch (Exception ex)
+            {
+                Log("Torrent-Manifest konnte nicht geschrieben werden: " + ex.Message);
+            }
+        }
+
         private bool AcceptBlock(string headerHex, string hashHex, Peer source,
             bool persist, bool gossip, string coinbase = "")
         {
@@ -1003,6 +1229,7 @@ namespace SaveCoins.Network
             }
 
             bool added = false;
+            bool difficultyMismatch = false;
             int height = -1;
             lock (_sync)
             {
@@ -1022,13 +1249,24 @@ namespace SaveCoins.Network
                     if (string.Equals(Crypto.ToHex(parsed.PreviousHash), tip.HashHex,
                             StringComparison.OrdinalIgnoreCase))
                     {
-                        height = tip.Height + 1;
-                        _chain.Add(MakeRecord(height, header, hash, coinbase));
-                        added = true;
+                        int expected = NextDifficultyLocked();
+                        if (persist && parsed.DifficultyBits != expected)
+                        {
+                            Log("Block abgelehnt: Difficulty " + parsed.DifficultyBits +
+                                " statt " + expected + ".");
+                            difficultyMismatch = true;
+                        }
+                        else
+                        {
+                            height = tip.Height + 1;
+                            _chain.Add(MakeRecord(height, header, hash, coinbase));
+                            added = true;
+                        }
                     }
                 }
             }
 
+            if (difficultyMismatch) return false;
             if (!added)
             {
                 return false;
@@ -1112,6 +1350,7 @@ namespace SaveCoins.Network
                 File.Delete(_chainPath);
             }
             File.Move(temporary, _chainPath);
+            SaveTorrentManifest();
         }
     }
 }

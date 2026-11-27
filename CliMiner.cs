@@ -1,10 +1,12 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using SaveCoins.Core;
+using SaveCoins.WalletEngine;
 
 namespace SaveCoins.Cli
 {
@@ -21,7 +23,7 @@ namespace SaveCoins.Cli
             string command = args[0].ToLowerInvariant();
             if (command == "mine")
             {
-                return Mine(args);
+                return HasArg(args, "--loop") ? MineLoop(args) : Mine(args);
             }
             if (command == "verify")
             {
@@ -129,15 +131,78 @@ namespace SaveCoins.Cli
                 new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
         }
 
+        /// <summary>
+        /// Dauerbetrieb: nach jedem akzeptierten Block wird erneut TIP vom
+        /// Node geholt und auf die neue Spitze gebaut (Kette wächst automatisch).
+        /// </summary>
+        private static int MineLoop(string[] args)
+        {
+            int maxBlocks;
+            if (!int.TryParse(Arg(args, "--blocks", "0"), out maxBlocks) || maxBlocks < 0)
+            {
+                Console.Error.WriteLine("Ungueltige Blockzahl (--blocks).");
+                return 1;
+            }
+            long duration;
+            if (!long.TryParse(Arg(args, "--duration", "0"), out duration) || duration < 0)
+            {
+                Console.Error.WriteLine("Ungueltige Dauer (--duration in Sekunden).");
+                return 1;
+            }
+
+            Stopwatch total = Stopwatch.StartNew();
+            int blocks = 0;
+            bool cancel = false;
+            ConsoleCancelEventHandler handler = delegate(object sender, ConsoleCancelEventArgs e)
+            {
+                e.Cancel = true;
+                cancel = true;
+                Console.WriteLine("Dauerbetrieb wird beendet ...");
+            };
+            Console.CancelKeyPress += handler;
+
+            while (!cancel &&
+                   (maxBlocks == 0 || blocks < maxBlocks) &&
+                   (duration == 0 || total.Elapsed.TotalSeconds < duration))
+            {
+                Console.WriteLine();
+                Console.WriteLine("=== Block " + (blocks + 1) + " | Laufzeit " +
+                                  total.Elapsed.TotalSeconds.ToString("N0") + " s ===");
+                int code = Mine(args);
+                if (code == 0)
+                {
+                    blocks++;
+                }
+                else if (code == 2)
+                {
+                    break;
+                }
+                else
+                {
+                    Console.WriteLine("Runde ohne Erfolg (Code " + code +
+                                      "). Neuer Versuch in 2 s ...");
+                    Thread.Sleep(2000);
+                }
+            }
+
+            Console.CancelKeyPress -= handler;
+            Console.WriteLine();
+            Console.WriteLine("Dauerbetrieb beendet: " + blocks + " Bloecke in " +
+                              total.Elapsed.TotalSeconds.ToString("N0") + " s.");
+            return blocks > 0 ? 0 : 2;
+        }
+
         private static int Mine(string[] args)
         {
             string node = Arg(args, "--node", "");
             string tor = Arg(args, "--tor", "");
             bool explicitDifficulty = HasArg(args, "--difficulty");
 
-            int difficulty = 18;
+            int difficulty = Crypto.InitialDifficulty;
             if (explicitDifficulty &&
-                (!int.TryParse(Arg(args, "--difficulty", "18"), out difficulty) ||
+                (!int.TryParse(Arg(args, "--difficulty",
+                    Crypto.InitialDifficulty.ToString(CultureInfo.InvariantCulture)),
+                    out difficulty) ||
                  difficulty < 1 || difficulty > 64))
             {
                 Console.Error.WriteLine("Ungueltige Difficulty (1..64).");
@@ -189,7 +254,20 @@ namespace SaveCoins.Cli
             }
 
             string message = Arg(args, "--message", "Hello SHA-512 PoW");
-            string address = Arg(args, "--address", "(nicht angegeben)");
+            string address = Arg(args, "--address", "");
+            if (address.Length == 0)
+            {
+                string walletName = Arg(args, "--wallet", Engine.LoadConfig().LastWallet);
+                try
+                {
+                    address = Engine.LoadWallet(walletName,
+                        Arg(args, "--password", "")).Address;
+                }
+                catch
+                {
+                    address = "(nicht angegeben)";
+                }
+            }
 
             BlockHeader template = new BlockHeader();
             template.Version = 1;
@@ -387,13 +465,18 @@ namespace SaveCoins.Cli
             Console.WriteLine("SaveCoins CLI-Miner / Verifizierer");
             Console.WriteLine();
             Console.WriteLine("  SaveCoins.Miner.exe mine [Optionen]");
-            Console.WriteLine("    --difficulty <n>   Anzahl führender Nullbits (1..64, Default 18)");
+            Console.WriteLine("    --difficulty <n>   Anzahl führender Nullbits (1..64, Default 12)");
             Console.WriteLine("    --threads <n>      Anzahl Mining-Threads (Default: CPU-Kerne)");
             Console.WriteLine("    --message <text>   Coinbase-Daten (Default: Hello SHA-512 PoW)");
             Console.WriteLine("    --address <addr>   Zieladresse für den Reward (im Testnetz im Header gebunden)");
+            Console.WriteLine("    --wallet <name>    Adresse aus Wallet übernehmen (Default: letztes Wallet)");
+            Console.WriteLine("    --password <pw>    Passwort, falls das Wallet verschlüsselt ist");
             Console.WriteLine("    --max <n>          maximale Hashanzahl, 0 = unbegrenzt");
             Console.WriteLine("    --node <endpoint>  gefundenen Block an Node-RPC submitten (z.B. 127.0.0.1:9400)");
             Console.WriteLine("    --tor <proxy>      SOCKS5 für Node-Verbindung (Default bei .onion: 127.0.0.1:9050)");
+            Console.WriteLine("    --loop             Dauerbetrieb: TIP neu holen und Kette weiterbauen");
+            Console.WriteLine("    --blocks <n>       maximale Blockanzahl im Dauerbetrieb, 0 = unbegrenzt");
+            Console.WriteLine("    --duration <s>     maximale Laufzeit im Dauerbetrieb, 0 = unbegrenzt");
             Console.WriteLine();
             Console.WriteLine("  SaveCoins.Miner.exe verify --header <hex> --hash <hex>");
             Console.WriteLine();

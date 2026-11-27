@@ -91,12 +91,23 @@ namespace SaveCoins.Core
         private const string Base58Alphabet =
             "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
+        [ThreadStatic]
+        private static SHA512 _oneShotSha;
+
+        /// <summary>
+        /// Wiederverwendete Instanz: ComputeHash setzt den Zustand nach jedem
+        /// Aufruf zurück. Wichtig für den 4096-Blatt-Merkle-Baum, der mehrere
+        /// Millionen Hashes braucht.
+        /// </summary>
         public static byte[] Sha512(byte[] data)
         {
-            using (SHA512 sha = SHA512.Create())
+            SHA512 sha = _oneShotSha;
+            if (sha == null)
             {
-                return sha.ComputeHash(data);
+                sha = SHA512.Create();
+                _oneShotSha = sha;
             }
+            return sha.ComputeHash(data);
         }
 
         /// <summary>
@@ -105,6 +116,70 @@ namespace SaveCoins.Core
         /// die Reward-Adresse kryptografisch im Header gebunden ist.
         /// </summary>
         public const string CoinbasePrefix = "svc-testnet-coinbase:";
+
+        /// <summary>
+        /// Gebührenrahmen des Prototyps: 1-2 % des gesendeten Betrags.
+        /// Der Betrag wird kaufmännisch auf ganze SVC aufgerundet.
+        /// </summary>
+        public const double MinFeeRate = 0.01;
+        public const double MaxFeeRate = 0.02;
+
+        /// <summary>
+        /// Das Demo-Ledger rechnet in ganzen SVC. Erst ab 100 SVC lässt sich
+        /// eine Gebühr von 1-2 % ohne Rundungsverzerrung erheben.
+        /// </summary>
+        public const long MinFeeAmount = 100;
+
+        /// <summary>
+        /// Difficulty wird alle 10 Bloecke an die gemessene Blockzeit angepasst.
+        /// Ziel: 60 Sekunden pro Block. Pro Epoche maximal Faktor 2 nach oben
+        /// oder unten, damit einzelne Ausreisser die Kette nicht destabilisieren.
+        /// </summary>
+        public const int DifficultyWindow = 10;
+        public const long TargetBlockSeconds = 60;
+        public const int InitialDifficulty = 12;
+        public const int MinDifficultyBits = 8;
+        public const int MaxDifficultyBits = 32;
+
+        public static int NextDifficulty(int previous, long elapsedSeconds, int intervals)
+        {
+            if (intervals <= 0) intervals = 1;
+            if (previous < MinDifficultyBits) previous = MinDifficultyBits;
+            if (previous > MaxDifficultyBits) previous = MaxDifficultyBits;
+
+            long target = intervals * TargetBlockSeconds;
+            if (elapsedSeconds <= 0) elapsedSeconds = 1;
+
+            double ratio = (double)target / (double)elapsedSeconds;
+            if (ratio < 0.5) ratio = 0.5;
+            if (ratio > 2.0) ratio = 2.0;
+
+            int next = (int)Math.Round(previous * ratio, MidpointRounding.AwayFromZero);
+            if (next < MinDifficultyBits) next = MinDifficultyBits;
+            if (next > MaxDifficultyBits) next = MaxDifficultyBits;
+            return next;
+        }
+
+        public static double ClampFeeRate(double rate)
+        {
+            if (rate < MinFeeRate) return MinFeeRate;
+            if (rate > MaxFeeRate) return MaxFeeRate;
+            return rate;
+        }
+
+        public static long CalculateFee(long amount, double rate)
+        {
+            if (amount <= 0) return 0;
+            long minFee = (long)Math.Ceiling(amount * MinFeeRate);
+            long maxFee = (long)Math.Floor(amount * MaxFeeRate);
+            if (maxFee < minFee) maxFee = minFee;
+
+            long fee = (long)Math.Round(amount * ClampFeeRate(rate),
+                MidpointRounding.AwayFromZero);
+            if (fee < minFee) fee = minFee;
+            if (fee > maxFee) fee = maxFee;
+            return fee;
+        }
 
         public static byte[] CoinbaseRoot(string address)
         {
@@ -317,15 +392,19 @@ namespace SaveCoins.Core
             BlockHeader template,
             int difficulty,
             Func<bool> cancel,
-            Action<MineProgress> report)
+            Action<MineProgress> report,
+            ulong startNonce = 0,
+            ulong nonceStep = 1)
         {
             BlockHeader header = BlockHeader.Clone(template);
-            header.Nonce = 0;
+            header.Nonce = startNonce;
+
+            if (nonceStep < 1) nonceStep = 1;
 
             using (HashEngine engine = new HashEngine(header))
             {
                 Stopwatch stopwatch = Stopwatch.StartNew();
-                ulong nonce = 0;
+                ulong nonce = startNonce;
                 long hashes = 0;
                 int best = -1;
 
@@ -357,7 +436,7 @@ namespace SaveCoins.Core
                         return result;
                     }
 
-                    nonce++;
+                    nonce += nonceStep;
 
                     if (report != null && (hashes & 2047) == 0)
                     {
