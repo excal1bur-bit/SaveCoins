@@ -24,9 +24,12 @@ testnet/node2/
 testnet/node3/
 testnet/node-pids.txt
 
-# Tor-Laufzeitverzeichnisse
-tor/
-
 # Windows/Temp
 Thumbs.db
 desktop.ini
+
+# Rust build and runtime data
+/target/
+/data/
+Cargo.lock.bak
+*.rs.bk

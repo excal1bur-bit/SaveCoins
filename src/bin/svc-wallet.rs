@@ -1,0 +1,253 @@
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use savecoins::core::tx::Transaction;
+use savecoins::node::rpc::{DEFAULT_RPC, call};
+use savecoins::wallet::{Wallet, format_amount, parse_amount};
+use serde_json::Value;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "svc-wallet",
+    about = "SaveCoins wallet (P-256 keys, no legacy import)"
+)]
+struct Args {
+    /// Wallet directory
+    #[arg(long, default_value = "data/wallet")]
+    wallet_dir: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    New {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        password: Option<String>,
+    },
+    List,
+    Show {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        private: bool,
+    },
+    Address {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        password: Option<String>,
+    },
+    Balance {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long, default_value = DEFAULT_RPC)]
+        node: String,
+    },
+    /// Build (and optionally broadcast) a signed transfer
+    Transfer {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        to: String,
+        /// Amount in SVC, e.g. 1.5
+        #[arg(long)]
+        amount: String,
+        /// Optional explicit fee in SVC; defaults to 0.1 %
+        #[arg(long)]
+        fee: Option<String>,
+        #[arg(long, default_value = DEFAULT_RPC)]
+        node: String,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        broadcast: bool,
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    Broadcast {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long, default_value = DEFAULT_RPC)]
+        node: String,
+    },
+    Sign {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        message: String,
+    },
+    Verify {
+        #[arg(long)]
+        public: String,
+        #[arg(long)]
+        message: String,
+        #[arg(long)]
+        signature: String,
+    },
+    Encrypt {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        password: String,
+    },
+    Decrypt {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        password: String,
+    },
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let directory = args.wallet_dir.as_path();
+    match args.command {
+        Command::New { name, password } => {
+            let wallet = Wallet::create(directory, &name, password.as_deref())?;
+            println!("created '{}'", wallet.name());
+            println!("address: {}", wallet.address());
+            if password.is_none() {
+                println!("WARNING: private key is stored unencrypted");
+            }
+        }
+        Command::List => {
+            let names = Wallet::list(directory)?;
+            if names.is_empty() {
+                println!("no wallets yet");
+            } else {
+                for name in names {
+                    println!("{name}");
+                }
+            }
+        }
+        Command::Show {
+            name,
+            password,
+            private,
+        } => {
+            let wallet = Wallet::load(directory, &name, password.as_deref())?;
+            println!("name:    {}", wallet.name());
+            println!("address: {}", wallet.address());
+            println!("public:  {}", wallet.file.public_key);
+            println!("encrypted: {}", wallet.is_encrypted());
+            if private {
+                println!("private: {}", wallet.secret());
+            }
+        }
+        Command::Address { name, password } => {
+            let wallet = Wallet::load(directory, &name, password.as_deref())?;
+            println!("{}", wallet.address());
+        }
+        Command::Balance {
+            name,
+            password,
+            node,
+        } => {
+            let wallet = Wallet::load(directory, &name, password.as_deref())?;
+            let address = urlencode(wallet.address());
+            let result: Value = call(
+                &node,
+                "GET",
+                &format!("/api/balance?address={address}"),
+                None,
+            )?;
+            println!("address: {}", wallet.address());
+            println!(
+                "balance: {} SVC",
+                format_amount(result["balance"].as_u64().unwrap_or(0))
+            );
+            println!("nonce:   {}", result["nonce"].as_u64().unwrap_or(0));
+        }
+        Command::Transfer {
+            from,
+            password,
+            to,
+            amount,
+            fee,
+            node,
+            broadcast,
+            file,
+        } => {
+            let wallet = Wallet::load(directory, &from, password.as_deref())?;
+            let amount = parse_amount(&amount)?;
+            let fee = fee.map(|value| parse_amount(&value)).transpose()?;
+            let address = urlencode(wallet.address());
+            let account: Value = call(
+                &node,
+                "GET",
+                &format!("/api/balance?address={address}"),
+                None,
+            )?;
+            let nonce = account["nonce"].as_u64().unwrap_or(0);
+            let tx: Transaction = wallet.transfer(&to, amount, nonce, fee)?;
+            let json = serde_json::to_string_pretty(&tx)?;
+            if let Some(path) = file {
+                fs::write(&path, format!("{json}\n"))?;
+                println!("wrote {}", path.display());
+            } else {
+                println!("{json}");
+            }
+            if broadcast {
+                let response: Value =
+                    call(&node, "POST", "/api/tx", Some(&serde_json::to_string(&tx)?))?;
+                println!("broadcast: {}", response["id"]);
+            }
+        }
+        Command::Broadcast { file, node } => {
+            let contents = fs::read_to_string(&file)?;
+            let tx: Transaction = serde_json::from_str(&contents)?;
+            let response: Value =
+                call(&node, "POST", "/api/tx", Some(&serde_json::to_string(&tx)?))?;
+            println!("broadcast: {}", response["id"]);
+        }
+        Command::Sign {
+            name,
+            password,
+            message,
+        } => {
+            let wallet = Wallet::load(directory, &name, password.as_deref())?;
+            println!("{}", wallet.sign_message(&message)?);
+        }
+        Command::Verify {
+            public,
+            message,
+            signature,
+        } => {
+            let address = Wallet::verify_message_with_key(&public, &message, &signature)?;
+            println!("verified: {address}");
+        }
+        Command::Encrypt { name, password } => {
+            let mut wallet = Wallet::load(directory, &name, None)?;
+            wallet.set_password(Some(&password))?;
+            println!("wallet '{name}' encrypted");
+        }
+        Command::Decrypt { name, password } => {
+            let mut wallet = Wallet::load(directory, &name, Some(&password))?;
+            wallet.set_password(None)?;
+            println!("wallet '{name}' decrypted");
+        }
+    }
+    Ok(())
+}
+
+fn urlencode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}

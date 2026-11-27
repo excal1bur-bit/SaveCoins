@@ -1,109 +1,105 @@
-# SaveCoins – Architektur (Prototyp)
+# Architecture (Rust rewrite)
 
-## Überblick
+## Crate layout
 
-| Komponente | Datei | Aufgabe |
-| --- | --- | --- |
-| Krypto/Konsens-Bausteine | `Core.cs` | SHA-512, Merkle-Root, Adressen, Gebühren, Difficulty |
-| Genesis | `Genesis.cs` | Genesis-Header und Coinbase-Adresse |
-| Node/P2P/RPC | `Node.cs` | Peers, Mempool, Chain, TORRENT/HAVE/REQUEST/PIECE, RPC |
-| Wallet-Engine | `WalletEngine.cs` | Schlüssel, UTXOs, Signaturen, Verschlüsselung, Node-RPC |
-| Wallet-CLI | `WalletCli.cs` | schlanke Kommandozeile über der Engine |
-| Wallet-GUI | `WalletGui.cs` | WinForms-Oberfläche über derselben Engine |
-| Miner-CLI | `CliMiner.cs` | `--loop`, `--blocks`, `--duration`, `--wallet` |
-| Miner-GUI | `Program.cs` | klassischer WinForms-Miner |
+Single Cargo package `savecoins`: one library and four binaries.
 
-Alle ausführbaren Programme werden aus denselben Quelldateien gebaut
-(`build.bat`). GUI und CLI teilen sich `ledger.txt`, `wallet/` und `chain.dat`.
-
-## Datendateien
-
-| Datei | Inhalt |
+| Path | Responsibility |
 | --- | --- |
-| `chain.dat` | einzige Blockchain; ein Block pro Zeile |
-| `chain.dat.torrent` | Manifest: Infohash, Pieces, Genesis, `piece.N` |
-| `ledger.txt` | lokale UTXOs (`txid|adresse|betrag|zeit`) |
-| `history.txt` | Ereignisprotokoll |
-| `wallet.config` | RPC/P2P, Tor, Gebührensatz, Auto-Start, Seeds |
-| `wallet/<name>.pqkey` | Root, Index, Baumhöhe und Seed (optional verschlüsselt) |
-| `signatures/*.sig` | PQ-Signaturen mit Index, Höhe, Pfad, Root, Adresse |
-| `transactions/*.tx` | signierte Transaktionsentwürfe |
+| `src/core/hash.rs` | SHA3-256, hex/serde adapters, leading-zero-bit PoW check |
+| `src/core/merkle.rs` | Merkle roots/paths for the piece infohash |
+| `src/core/tx.rs` | Account transactions, canonical bytes, P-256 signing/verification, addresses |
+| `src/core/chain.rs` | Blocks, genesis, difficulty, account replay, storage, manifest/pieces, mining template |
+| `src/net/protocol.rs` | NDJSON frames, signed peer records, gossip/DHT/mempool messages, base64 pieces |
+| `src/net/identity.rs` | Persistent P-256 node key used to sign directory records |
+| `src/net/dht.rs` | Distributed peer directory keyed by XOR distance to onion identities |
+| `src/net/seeds.rs` | Optional user-maintained first-contact roster (`seeds.txt`) |
+| `src/net/peers.rs` | Peer store, persistence, gossip merge |
+| `src/net/arti.rs` | Embedded Arti client, onion service lifecycle, inbound/outbound streams |
+| `src/node/rpc.rs` | Local HTTP JSON RPC + browser dashboard; wallet balance/history queries |
+| `src/node/service.rs` | Node orchestration, premining, connections, gossip, DHT, piece/mempool sync |
+| `src/wallet/` | Key files, encryption, transfer/message signing |
+| `src/miner/` | Template mining loop |
+| `src/bin/` | `svc-node`, `svc-wallet`, `svc-miner`, `svc-gui` |
+| `web/` | Browser dashboard assets (embedded at compile time) |
 
-## Block und Proof of Work
+## Startup flow
 
-Der Header hat 152 Byte: Version, Height, Previous Hash, MerkleRoot, Timestamp,
-Difficulty (int32 LE), Nonce (uint64 LE). Der Hash ist
-`DoubleSHA512(header)`. Der Miner zählt führende Nullbits; der Node prüft PoW,
-Zeitstempel, Anschluss an den Tip und die erwartete Difficulty.
+1. `svc-node` loads `chain.jsonl` and **replays every block** to rebuild account
+   state. A missing file creates the deterministic fresh genesis.
+2. `--premine N --miner <address>` adds blocks below height N (once only) and
+   persists them. The miner address is written into the node's signed record.
+3. A persistent P-256 node identity is loaded from `node-id.json`.
+4. Arti publishes a v3 onion service; its address is the node's network identity.
+5. A signed `PeerRecord` is inserted into the local DHT keyed by SHA3 of the
+   onion endpoint. `--bootstrap` and `seeds.txt` supply optional first contacts.
+6. Local RPC starts for the CLIs, the browser dashboard and the native GUI.
+7. Async loops accept onion streams and run 5-second maintenance: re-advertise
+   the signed record, issue DHT lookups, reconnect to known/nearby peers, ping.
 
-Der MerkleRoot eines Coinbase-Blocks ist
+## Connection state machine
 
 ```
-SHA512("svc-testnet-coinbase:" + Empfängeradresse)
+Arti DataStream ── compat() ── tokio split ──┬── writer task (outbound queue)
+                                              └── reader loop (protocol decoder)
 ```
 
-und bindet den Reward damit an den Header. Der Node lehnt einen Block ab, wenn
-die zusätzlich übermittelte Adresse nicht zu diesem Root passt. Die Wallet
-verifiziert beim `claim` Header-Hash, Nullbits und Coinbase-Root erneut; die
-Blockhash dient als TXID, damit ein Block nicht doppelt gutgeschrieben wird.
+Both sides send `Hello` with a signed record, the genesis hash and (if any) a
+full mempool snapshot. Receivers validate the signature, protocol version and
+genesis, then exchange peer lists, DHT records, manifests and mempools before
+requesting missing pieces. Broadcasts use per-connection unbounded queues so
+the reader never blocks on gossip.
 
-## Difficulty
+## Decentralized discovery
 
-Alle 10 Blöcke wird die gemessene Blockzeit ausgewertet. Ziel sind 60 s/Block;
-pro Epoche ist höchstens Faktor 2 erlaubt, die Grenzen liegen bei 8–32 Bits.
-`TIP` meldet die Difficulty des *nächsten* Blocks. Der Node lehnt `persist` mit
-abweichender Difficulty ab; CLI und GUI übernehmen den Wert standardmäßig
-automatisch.
+Unlike plain flooding, discovery has two layers:
 
-## UTXO-Ledger und Gebühren
+1. **Gossip** — `Peers` batches spread newly learned nodes through the connected
+   mesh with a hop limit of 6. Records are only accepted when their self-signature
+   verifies.
+2. **Distributed directory** — each node stores signed records for onions
+   closest to a given key under the XOR metric (`k = 20`). `DhtPut` propagates a
+   published record toward the closest nodes; `DhtGet`/`DhtData` let a node ask
+   neighbors for nodes near any key. Every 7 maintenance cycles a node queries a
+   random key, which prevents the network from freezing into isolated islands.
 
-`ledger.txt` ist ein lokales UTXO-Set. Transferierte Beträge, Wechselgeld und
-Gebühr werden als eigene UTXOs geschrieben. Der Gebührensatz liegt zwischen
-0,01 und 0,02; bei ganzen SVC-Zahlen ergibt sich daraus ein Mindestbetrag von
-100 SVC. Der Gebührenempfänger ist die Coinbase-Adresse des Tip-Blocks.
+The only centralized-looking input is `seeds.txt`: a list of onion endpoints
+the user obtained out of band. Nothing is bundled, and no seed has authority
+over the directory or the chain. After the first connection, peer knowledge is
+exchanged entirely between nodes.
 
-Signierte Transaktionen enthalten `tx_fee`, `tx_fee_rate`, `tx_fee_to`,
-`tx_change` und `tx_inputs`. Der Node prüft nicht nur den Bereich, sondern auch
-ob die Gebühr exakt zu `Crypto.CalculateFee(amount, rate)` passt.
+## Torrent-style sync and mempool sync
 
-## Post-quantum-Signaturen
+- `Manifest` lists one hash per block (one "piece") plus a Merkle `infohash`.
+- `Have` advertises a tip; `Request { index }` asks for one block.
+- `Piece { index, data }` carries base64 JSON of a block. It is appended only if
+  it is the next contiguous height, matches the sender's manifest and passes
+  full consensus validation.
+- A `Tx` is validated and broadcast immediately. A `Mempool` snapshot in the
+  handshake covers peers that were offline when the transaction was submitted;
+  duplicates are rejected by id and nonce checks.
+- Mempool size is capped at 4,096 pending transactions per node.
 
-Lamport-One-Time-Signatures (256 Bits, SHA-512) werden in einem Merkle-Baum
-organisiert.
+## Data files (all under `--data-dir`)
 
-- Neue Wallets: Höhe 12 → 4096 Einmal-Signaturen.
-- Alte Wallets: gespeicherte Höhe (z. B. 4 → 16 Signaturen) bleibt gültig.
-- Jeder Signatoreintrag trägt `height`, `index`, `path`, `root` und `address`.
-- Der Baum wird nach dem ersten Aufbau im Prozess gecacht; danach ist das
-  Signieren praktisch sofort.
+| File | Content |
+| --- | --- |
+| `chain.jsonl` | one JSON block per line, replayed at startup |
+| `peers.json` | known onion peers with heights/tips |
+| `dht.json` | signed directory records for nearby onions |
+| `node-id.json` | persistent node signing key (0600 on Unix) |
+| `seeds.txt` | user-maintained first-contact onions |
+| `arti-state/`, `arti-cache/` | Arti keys, state and directory cache (0700) |
 
-Die optionale Verschlüsselung speichert unter `type=pq-merkle-lamport-enc-v1`
-nur Adresse, Höhe und einen Base64-Block aus Salt (16 Byte), IV (16 Byte) und
-AES-256-CBC-Chiffre. Der Schlüssel kommt aus PBKDF2 mit 10.000 Runden. Das ist
-kein auditiertes Produktivformat.
+Wallets live wherever `--wallet-dir` points; the published node in this
+workspace uses `/home/user/home`.
 
-## P2P und torrent-artiger Sync
+## Security notes
 
-Nachrichten: `HELLO`, `PEERS`, `TORRENT`, `HAVE`, `REQUEST`, `PIECE`, `BLOCK`,
-`TX`. Peers tauschen Blöcke und den Mempool aus. Das Manifest enthält einen
-Infohash über alle Block-Hashes, einen Piece pro Block, Genesis und
-`piece.<height>`. Fehlende Pieces werden wie bei BitTorrent angefragt und
-nacheinander nachgeladen.
-
-Das ist bewusst **kein** BitTorrent-Wire-Protokoll, kein DHT und kein Tracker.
-Andere BitTorrent-Clients können die Chain nicht direkt lesen.
-
-## Tor
-
-Der P2P-Teil unterstützt SOCKS5 (`.onion`-Seeds). Der RPC-Listener bindet nur an
-`127.0.0.1`; für öffentliche Wallets sollte er als Hidden Service mit
-`HiddenServiceAuthorizeClient` veröffentlicht werden. Die GUI übernimmt die
-Tor-Einstellungen automatisch für den eingebetteten Node.
-
-## Bekannte Grenzen
-
-- Kein Fork-Wahl nach kumulierter Arbeit.
-- Keine echte UTXO-Validierung im Knoten; der Mempool ist ein Gossip-Cache.
-- Keine audited Kryptografie, kein Schutz vor Sybil/Eclipse.
-- Tor verbirgt keine Beträge oder Zeitstempel.
-- Kein Marktwert, keine Deckung, kein Produktivbetrieb.
+- Onion services hide node locations. Peer records additionally carry a
+  self-signature so gossip/DHT records cannot be attributed to a different key.
+- Blocks and transactions are fully validated; the account model prevents
+  double spends and nonce reuse.
+- Proof of work is a testnet deterrent only; forks use block count, not
+  accumulated work.
+- Wallet encryption is PBKDF2 + AEAD, but the format is unaudited.

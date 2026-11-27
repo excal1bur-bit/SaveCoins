@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SaveCoins Node</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>SaveCoins <span>svc-tor-v1</span></h1>
+    <p class="sub">Fresh testnet &middot; Arti onion services &middot; torrent-style sync</p>
+  </header>
+  <main>
+    <section id="stats" class="cards"></section>
+    <section class="panel">
+      <h2>Identity</h2>
+      <p>Your onion address (share this with other nodes):</p>
+      <code id="onion">connecting…</code>
+      <div class="row">
+        <input id="peer-input" placeholder="other-node.onion:80" spellcheck="false">
+        <button id="add-peer">Add peer</button>
+      </div>
+      <p id="notice" class="notice"></p>
+    </section>
+    <section class="panel">
+      <h2>Peers <small>automatically exchanged</small></h2>
+      <table><thead><tr><th>Onion endpoint</th><th>Height</th><th>Tip</th><th>Seen</th></tr></thead>
+        <tbody id="peers"></tbody></table>
+    </section>
+    <section class="panel">
+      <h2>Chain <small>one block = one torrent piece</small></h2>
+      <table><thead><tr><th>#</th><th>Block hash</th><th>Txs</th><th>Time</th></tr></thead>
+        <tbody id="blocks"></tbody></table>
+    </section>
+    <section class="panel">
+      <h2>Mempool</h2>
+      <table><thead><tr><th>Tx id</th><th>From</th><th>To</th><th>Amount</th><th>Fee</th></tr></thead>
+        <tbody id="mempool"></tbody></table>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

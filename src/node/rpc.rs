@@ -1,0 +1,552 @@
+//! Small local HTTP/JSON RPC used by the CLI, miner and the browser dashboard.
+//! It intentionally has no third-party HTTP dependencies.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+
+use crate::core::chain::{Block, Chain};
+use crate::core::tx::{self, Transaction, check_transfer};
+use crate::net::dht::{self, Dht};
+use crate::net::peers::PeerStore;
+use crate::net::protocol::{PROTOCOL_VERSION, PeerRecord, is_valid_onion, now};
+use crate::net::seeds;
+
+pub const DEFAULT_RPC: &str = "127.0.0.1:9400";
+const MAX_MEMPOOL: usize = 4096;
+
+pub type NotifyTx = Arc<dyn Fn(Transaction) + Send + Sync>;
+pub type NotifyBlock = Arc<dyn Fn(Block) + Send + Sync>;
+pub type NotifyPeer = Arc<dyn Fn(PeerRecord) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct RpcContext {
+    pub chain: Arc<Mutex<Chain>>,
+    pub peers: Arc<Mutex<PeerStore>>,
+    pub dht: Arc<Mutex<Dht>>,
+    pub mempool: Arc<Mutex<Vec<Transaction>>>,
+    pub onion: String,
+    pub onion_port: u16,
+    pub identity_public: String,
+    pub seeds_path: Option<PathBuf>,
+    on_tx: NotifyTx,
+    on_block: NotifyBlock,
+    on_peer: NotifyPeer,
+}
+
+impl RpcContext {
+    pub fn new(
+        chain: Arc<Mutex<Chain>>,
+        peers: Arc<Mutex<PeerStore>>,
+        dht: Arc<Mutex<Dht>>,
+        mempool: Arc<Mutex<Vec<Transaction>>>,
+        onion: String,
+        onion_port: u16,
+        identity_public: String,
+    ) -> Self {
+        Self {
+            chain,
+            peers,
+            dht,
+            mempool,
+            onion,
+            onion_port,
+            identity_public,
+            seeds_path: None,
+            on_tx: Arc::new(|_| {}),
+            on_block: Arc::new(|_| {}),
+            on_peer: Arc::new(|_| {}),
+        }
+    }
+
+    pub fn with_seeds(mut self, path: impl Into<PathBuf>) -> Self {
+        self.seeds_path = Some(path.into());
+        self
+    }
+
+    pub fn with_callbacks(
+        mut self,
+        on_tx: NotifyTx,
+        on_block: NotifyBlock,
+        on_peer: NotifyPeer,
+    ) -> Self {
+        self.on_tx = on_tx;
+        self.on_block = on_block;
+        self.on_peer = on_peer;
+        self
+    }
+}
+
+pub fn serve(context: RpcContext, address: &str) -> Result<()> {
+    let listener = TcpListener::bind(address)?;
+    tracing::info!("RPC listening on http://{address}");
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let context = context.clone();
+                thread::spawn(move || {
+                    if let Err(error) = handle_stream(stream, context) {
+                        tracing::warn!("RPC request failed: {error:#}");
+                    }
+                });
+            }
+            Err(error) => tracing::warn!("RPC accept failed: {error}"),
+        }
+    }
+    Ok(())
+}
+
+fn handle_stream(stream: TcpStream, context: RpcContext) -> Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line)?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().unwrap_or(0);
+        }
+    }
+    if content_length > 16 * 1024 * 1024 {
+        bail!("request body too large");
+    }
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body)?;
+
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let (status, content_type, payload) = route(&context, &method, path, query, &body);
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Internal Server Error",
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    reader.get_mut().write_all(response.as_bytes())?;
+    Ok(())
+}
+
+fn route(
+    context: &RpcContext,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+) -> (u16, &'static str, String) {
+    let result = match (method, path) {
+        ("GET", "/" | "/index.html") => {
+            return (
+                200,
+                "text/html; charset=utf-8",
+                include_str!("../../web/index.html").into(),
+            );
+        }
+        ("GET", "/style.css") => {
+            return (
+                200,
+                "text/css; charset=utf-8",
+                include_str!("../../web/style.css").into(),
+            );
+        }
+        ("GET", "/app.js") => {
+            return (
+                200,
+                "text/javascript; charset=utf-8",
+                include_str!("../../web/app.js").into(),
+            );
+        }
+        ("GET", "/api/status") => status_json(context),
+        ("GET", "/api/tip") => tip_json(context),
+        ("GET", "/api/manifest") => Ok(json!(context.chain.lock().unwrap().manifest())),
+        ("GET", "/api/peers") => Ok(json!(context.peers.lock().unwrap().records())),
+        ("GET", "/api/identity") => identity_json(context),
+        ("GET", "/api/dht") => dht_json(context),
+        ("GET", "/api/seeds") => seeds_json(context),
+        ("GET", "/api/mempool") => mempool_json(context),
+        ("GET", "/api/template") => template_json(context, query),
+        ("GET", "/api/blocks") => blocks_json(context, query),
+        ("GET", "/api/block") => block_json(context, query),
+        ("GET", "/api/balance") => balance_json(context, query),
+        ("GET", "/api/activity") => activity_json(context, query),
+        ("POST", "/api/tx") => submit_tx(context, body),
+        ("POST", "/api/block") => submit_block(context, body),
+        ("POST", "/api/peers") => add_peer(context, body),
+        ("GET", "/api/help") => Ok(help_json()),
+        (_, _) => Err(anyhow!("not found")),
+    };
+    match result {
+        Ok(value) => (200, "application/json", value.to_string()),
+        Err(error) => (
+            400,
+            "application/json",
+            json!({ "error": error.to_string() }).to_string(),
+        ),
+    }
+}
+
+fn status_json(context: &RpcContext) -> Result<Value> {
+    let self_record = PeerRecord::new(context.onion.clone(), context.onion_port, 0, String::new());
+    let miner = context
+        .dht
+        .lock()
+        .unwrap()
+        .get(&dht::key(&self_record))
+        .map(|record| record.miner_address.clone())
+        .unwrap_or_default();
+    let chain = context.chain.lock().unwrap();
+    Ok(json!({
+        "network": tx::NETWORK,
+        "protocol": PROTOCOL_VERSION,
+        "onion": context.onion,
+        "onion_port": context.onion_port,
+        "height": chain.height(),
+        "tip": chain.tip().hash_hex(),
+        "bits": chain.tip().bits,
+        "next_bits": chain.expected_bits(),
+        "genesis": chain.blocks[0].hash_hex(),
+        "pieces": chain.blocks.len(),
+        "peers": context.peers.lock().unwrap().len(),
+        "dht": context.dht.lock().unwrap().len(),
+        "miner": miner,
+        "mempool": context.mempool.lock().unwrap().len(),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+fn identity_json(context: &RpcContext) -> Result<Value> {
+    let record = PeerRecord::new(context.onion.clone(), context.onion_port, 0, String::new());
+    Ok(json!({
+        "onion": context.onion,
+        "port": context.onion_port,
+        "endpoint": record.endpoint(),
+        "public_key": context.identity_public,
+        "dht_key": hex::encode(dht::key(&record)),
+    }))
+}
+
+fn dht_json(context: &RpcContext) -> Result<Value> {
+    let dht = context.dht.lock().unwrap();
+    let mut records: Vec<PeerRecord> = dht.records.values().cloned().collect();
+    records.sort_by_key(|record| record.endpoint());
+    Ok(json!({ "k": dht.k(), "count": records.len(), "records": records }))
+}
+
+fn seeds_json(context: &RpcContext) -> Result<Value> {
+    let seeds = match &context.seeds_path {
+        Some(path) => seeds::load(path)?,
+        None => Vec::new(),
+    };
+    Ok(json!(seeds))
+}
+
+fn tip_json(context: &RpcContext) -> Result<Value> {
+    let chain = context.chain.lock().unwrap();
+    Ok(json!({
+        "height": chain.height(),
+        "hash": chain.tip().hash_hex(),
+        "bits": chain.tip().bits,
+        "next_bits": chain.expected_bits(),
+        "timestamp": chain.tip().timestamp,
+    }))
+}
+
+fn mempool_json(context: &RpcContext) -> Result<Value> {
+    let mempool = context.mempool.lock().unwrap();
+    let mut items = Vec::with_capacity(mempool.len());
+    for tx in mempool.iter() {
+        let mut value = serde_json::to_value(tx)?;
+        // Transaction ids are computed, not stored in the transaction itself.
+        value["id"] = json!(tx.id_hex());
+        items.push(value);
+    }
+    Ok(json!(items))
+}
+
+fn template_json(context: &RpcContext, query: &str) -> Result<Value> {
+    let miner = query_param(query, "miner").ok_or_else(|| anyhow!("missing miner"))?;
+    let chain = context.chain.lock().unwrap();
+    let mempool = context.mempool.lock().unwrap();
+    let template = chain.template(miner, &mempool, now())?;
+    Ok(json!(template))
+}
+
+fn blocks_json(context: &RpcContext, query: &str) -> Result<Value> {
+    let from: u64 = query_param(query, "from")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let count: usize = query_param(query, "count")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50)
+        .min(500);
+    let chain = context.chain.lock().unwrap();
+    let blocks: Vec<Value> = chain
+        .blocks
+        .iter()
+        .skip(from as usize)
+        .take(count)
+        .map(|block| {
+            json!({
+                "index": block.index,
+                "hash": block.hash_hex(),
+                "timestamp": block.timestamp,
+                "txs": block.transactions.len(),
+                "miner": block.miner,
+            })
+        })
+        .collect();
+    Ok(json!(blocks))
+}
+
+fn block_json(context: &RpcContext, query: &str) -> Result<Value> {
+    let index: u64 = query_param(query, "index")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| anyhow!("missing index"))?;
+    let chain = context.chain.lock().unwrap();
+    let block = chain.block(index).ok_or_else(|| anyhow!("unknown block"))?;
+    Ok(json!(block))
+}
+
+fn balance_json(context: &RpcContext, query: &str) -> Result<Value> {
+    let address = query_param(query, "address").ok_or_else(|| anyhow!("missing address"))?;
+    let chain = context.chain.lock().unwrap();
+    let account = chain.accounts.get(address).cloned().unwrap_or_default();
+    Ok(json!({ "address": address, "balance": account.balance, "nonce": account.nonce }))
+}
+
+/// Confirmed and pending transactions involving any of the requested addresses
+/// (`address=svc1…,svc1…`), newest first. Used by the GUI to sync wallet history.
+fn activity_json(context: &RpcContext, query: &str) -> Result<Value> {
+    let addresses: Vec<&str> = query_param(query, "address")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|address| !address.is_empty())
+        .collect();
+    let relevant = |tx: &Transaction| {
+        addresses
+            .iter()
+            .any(|address| *address == tx.from || *address == tx.to)
+    };
+    let mut activity = Vec::new();
+    let chain = context.chain.lock().unwrap();
+    for block in chain.blocks.iter().rev() {
+        for tx in block.transactions.iter().filter(|tx| relevant(tx)) {
+            activity.push(json!({
+                "block": block.index,
+                "id": tx.id_hex(),
+                "from": tx.from,
+                "to": tx.to,
+                "amount": tx.amount,
+                "fee": tx.fee,
+                "nonce": tx.nonce,
+                "timestamp": tx.timestamp,
+                "coinbase": tx.is_coinbase(),
+                "pending": false,
+            }));
+        }
+    }
+    drop(chain);
+    for tx in context
+        .mempool
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|tx| relevant(tx))
+    {
+        activity.push(json!({
+            "block": null,
+            "id": tx.id_hex(),
+            "from": tx.from,
+            "to": tx.to,
+            "amount": tx.amount,
+            "fee": tx.fee,
+            "nonce": tx.nonce,
+            "timestamp": tx.timestamp,
+            "coinbase": false,
+            "pending": true,
+        }));
+    }
+    Ok(json!(activity))
+}
+
+fn submit_tx(context: &RpcContext, body: &[u8]) -> Result<Value> {
+    let tx: Transaction = serde_json::from_slice(body)?;
+    check_transfer(&tx)?;
+    {
+        let chain = context.chain.lock().unwrap();
+        let account = chain.accounts.get(&tx.from).cloned().unwrap_or_default();
+        if tx.nonce != account.nonce {
+            bail!(
+                "nonce {} does not match account nonce {}",
+                tx.nonce,
+                account.nonce
+            );
+        }
+        if account.balance < tx.amount.saturating_add(tx.fee) {
+            bail!("insufficient balance");
+        }
+    }
+    let mut mempool = context.mempool.lock().unwrap();
+    if mempool.len() < MAX_MEMPOOL && !mempool.iter().any(|existing| existing.id() == tx.id()) {
+        mempool.push(tx.clone());
+    }
+    drop(mempool);
+    (context.on_tx)(tx.clone());
+    Ok(json!({ "ok": true, "id": tx.id_hex() }))
+}
+
+fn submit_block(context: &RpcContext, body: &[u8]) -> Result<Value> {
+    let block: Block = serde_json::from_slice(body)?;
+    {
+        let mut chain = context.chain.lock().unwrap();
+        chain.push(block.clone(), now(), true)?;
+    }
+    let mut mempool = context.mempool.lock().unwrap();
+    mempool.retain(|tx| {
+        !block
+            .transactions
+            .iter()
+            .any(|included| included.id() == tx.id())
+    });
+    drop(mempool);
+    (context.on_block)(block.clone());
+    Ok(json!({ "ok": true, "height": block.index, "hash": block.hash_hex() }))
+}
+
+fn add_peer(context: &RpcContext, body: &[u8]) -> Result<Value> {
+    let payload: Value = serde_json::from_slice(body)?;
+    let endpoint = payload
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing endpoint"))?;
+    let (onion, port) = parse_endpoint(endpoint)?;
+    if let Some(path) = &context.seeds_path {
+        seeds::append(path, endpoint)?;
+    }
+    let chain = context.chain.lock().unwrap();
+    let record = PeerRecord::new(onion.clone(), port, chain.height(), chain.tip().hash_hex());
+    drop(chain);
+    let is_new = context.peers.lock().unwrap().upsert(record.clone());
+    (context.on_peer)(record);
+    Ok(json!({ "ok": true, "message": if is_new { "peer added" } else { "peer already known" } }))
+}
+
+pub fn parse_endpoint(endpoint: &str) -> Result<(String, u16)> {
+    let (onion, port) = endpoint
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("endpoint must be onion:port"))?;
+    let onion = onion.trim().to_ascii_lowercase();
+    if !is_valid_onion(&onion) {
+        bail!("not a valid v3 .onion address");
+    }
+    let port: u16 = port.parse()?;
+    if port == 0 {
+        bail!("invalid port");
+    }
+    Ok((onion, port))
+}
+
+fn help_json() -> Value {
+    json!({
+        "endpoints": [
+            "GET /api/status", "GET /api/tip", "GET /api/manifest",
+            "GET /api/blocks?from=0&count=50", "GET /api/block?index=1",
+            "GET /api/peers", "GET /api/identity", "GET /api/dht", "GET /api/seeds",
+            "GET /api/mempool", "GET /api/balance?address=svc1…",
+            "GET /api/activity?address=svc1…,svc1…",
+            "POST /api/tx", "POST /api/block", "POST /api/peers {\"endpoint\":\"onion:80\"}"
+        ]
+    })
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        (name == key).then_some(value)
+    })
+}
+
+/// Minimal synchronous HTTP client for the CLI binaries.
+pub fn call(address: &str, method: &str, path: &str, body: Option<&str>) -> Result<Value> {
+    let mut stream = TcpStream::connect(address)
+        .map_err(|error| anyhow!("cannot reach node at {address}: {error}"))?;
+    let payload = body.unwrap_or("");
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    let separator = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| anyhow!("malformed HTTP response"))?;
+    let head = String::from_utf8_lossy(&response[..separator]);
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(500);
+    let body = &response[separator + 4..];
+    if !(200..300).contains(&status) {
+        bail!("node returned {status}: {}", String::from_utf8_lossy(body));
+    }
+    Ok(serde_json::from_slice(body)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_parsing_validates_onion_addresses() {
+        let good = format!("{}.onion:80", "a".repeat(56));
+        assert!(parse_endpoint(&good).is_ok());
+        assert!(parse_endpoint("127.0.0.1:80").is_err());
+    }
+
+    #[test]
+    fn query_parameters_are_parsed() {
+        assert_eq!(query_param("from=10&count=2", "count"), Some("2"));
+        assert_eq!(query_param("from=10", "count"), None);
+    }
+
+    #[test]
+    fn activity_reports_confirmed_wallet_history() {
+        let context = RpcContext::new(
+            Arc::new(Mutex::new(Chain::new())),
+            Arc::new(Mutex::new(PeerStore::new(None))),
+            Arc::new(Mutex::new(Dht::new(20))),
+            Arc::new(Mutex::new(Vec::new())),
+            format!("{}.onion", "a".repeat(56)),
+            80,
+            "key".into(),
+        );
+        let address = crate::core::tx::genesis_address();
+        let value = activity_json(&context, &format!("address={address}")).unwrap();
+        let activity = value.as_array().unwrap();
+        assert_eq!(activity.len(), 1, "genesis coinbase is wallet activity");
+        assert_eq!(activity[0]["block"], 0);
+        assert_eq!(activity[0]["coinbase"], true);
+        assert_eq!(activity[0]["pending"], false);
+    }
+}

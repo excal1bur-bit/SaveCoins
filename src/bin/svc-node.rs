@@ -1,0 +1,78 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use savecoins::node::rpc::{DEFAULT_RPC, call};
+use savecoins::node::service::{self, NodeConfig};
+use std::path::PathBuf;
+
+#[derive(Parser, Debug)]
+#[command(name = "svc-node", about = "SaveCoins node with an Arti onion service")]
+struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Node data directory (chain, peers, wallet keys, Arti state)
+    #[arg(long, default_value = "data")]
+    data_dir: PathBuf,
+    /// Local JSON RPC address
+    #[arg(long, default_value = DEFAULT_RPC)]
+    rpc: String,
+    /// Virtual onion-service port exposed to peers
+    #[arg(long, default_value_t = 80)]
+    onion_port: u16,
+    /// Onion service nickname (identity is derived from the data directory)
+    #[arg(long, default_value = "savecoins")]
+    nickname: String,
+    /// Bootstrap peer as onion:port (repeatable)
+    #[arg(long)]
+    bootstrap: Vec<String>,
+    #[arg(long, default_value_t = 24)]
+    max_peers: usize,
+    /// Address that receives coinbase rewards; published in the signed peer record
+    #[arg(long)]
+    miner: Option<String>,
+    /// Mine the first N blocks on first start (0 disables; never rewrites existing blocks)
+    #[arg(long, default_value_t = 0)]
+    premine: u64,
+    /// Disable Tor (RPC/mining only; useful for local tests)
+    #[arg(long)]
+    no_tor: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Show node status from a running node
+    Status {
+        #[arg(long, default_value = DEFAULT_RPC)]
+        rpc: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "savecoins=info".into()),
+        )
+        .init();
+
+    let args = Args::parse();
+    if let Some(Command::Status { rpc }) = args.command {
+        let status = call(&rpc, "GET", "/api/status", None)?;
+        println!("{}", serde_json::to_string_pretty(&status)?);
+        return Ok(());
+    }
+
+    let config = NodeConfig {
+        data_dir: args.data_dir,
+        rpc: args.rpc,
+        onion_port: args.onion_port,
+        nickname: args.nickname,
+        bootstrap: args.bootstrap,
+        max_peers: args.max_peers,
+        miner_address: args.miner,
+        premine_blocks: args.premine,
+        no_tor: args.no_tor,
+    };
+    service::run(config).await
+}
