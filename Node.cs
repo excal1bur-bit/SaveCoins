@@ -101,6 +101,7 @@ namespace SaveCoins.Network
         public int Difficulty;
         public ulong Nonce;
         public long Timestamp;
+        public string Coinbase;
     }
 
     internal sealed class Peer
@@ -346,7 +347,7 @@ namespace SaveCoins.Network
             if (command == "wait" && parts.Length >= 2)
             {
                 int seconds;
-                if (int.TryParse(parts[1], out seconds) && seconds >= 0 && seconds <= 300)
+                if (int.TryParse(parts[1], out seconds) && seconds >= 0 && seconds <= 86400)
                 {
                     Thread.Sleep(seconds * 1000);
                 }
@@ -412,7 +413,10 @@ namespace SaveCoins.Network
                 try
                 {
                     TcpClient client = _listener.AcceptTcpClient();
-                    Thread handler = new Thread(delegate() { HandleClient(client, "inbound", false); });
+                    // Eindeutiger Schluessel pro Verbindung - sonst verdruengt
+                    // der zweite eingehende Peer den ersten ("inbound"-Kollision).
+                    string remote = client.Client.RemoteEndPoint.ToString();
+                    Thread handler = new Thread(delegate() { HandleClient(client, remote, false); });
                     handler.IsBackground = true;
                     handler.Start();
                 }
@@ -472,6 +476,17 @@ namespace SaveCoins.Network
                                     "|" + _peers.Count + "|" + _mempool.Count);
                             }
                         }
+                        else if (parts[0] == "TIP")
+                        {
+                            lock (_sync)
+                            {
+                                BlockRecord tip = _chain.Count > 0
+                                    ? _chain[_chain.Count - 1] : null;
+                                writer.WriteLine("TIP|" + (tip == null ? -1 : tip.Height) + "|" +
+                                    (tip == null ? "-" : tip.HashHex) + "|" +
+                                    (tip == null ? 18 : tip.Difficulty));
+                            }
+                        }
                         else if (parts[0] == "CHAIN")
                         {
                             lock (_sync)
@@ -479,10 +494,24 @@ namespace SaveCoins.Network
                                 foreach (BlockRecord block in _chain)
                                 {
                                     writer.WriteLine("BLOCK|" + block.Height + "|" +
-                                        block.HashHex + "|" + block.HeaderHex);
+                                        block.HashHex + "|" + block.HeaderHex + "|" +
+                                        (block.Coinbase ?? ""));
                                 }
                             }
                             writer.WriteLine("END");
+                        }
+                        else if (parts[0] == "SUBMIT" && parts.Length >= 3)
+                        {
+                            string coinbase = parts.Length >= 4 ? parts[3] : "";
+                            bool ok = AcceptBlock(parts[1], parts[2], null, true, true, coinbase);
+                            string hash = "";
+                            try
+                            {
+                                hash = Crypto.ToHex(Crypto.DoubleSha512(Crypto.FromHex(parts[1])))
+                                    .Substring(0, 16);
+                            }
+                            catch { }
+                            writer.WriteLine(ok ? "OK|" + hash : "ERR|block rejected");
                         }
                         else if (parts[0] == "MEMPOOL")
                         {
@@ -801,7 +830,8 @@ namespace SaveCoins.Network
                         if (height >= 0 && height < _chain.Count)
                         {
                             Send(peer, "PIECE|" + height + "|" +
-                                Crypto.ToHex(_chain[height].Header) + "|" + _chain[height].HashHex);
+                                Crypto.ToHex(_chain[height].Header) + "|" + _chain[height].HashHex +
+                                "|" + (_chain[height].Coinbase ?? ""));
                         }
                     }
                 }
@@ -812,7 +842,8 @@ namespace SaveCoins.Network
             {
                 if (parts.Length >= 4)
                 {
-                    AcceptBlock(parts[2], parts[3], peer, true, false);
+                    string coinbase = parts.Length >= 5 ? parts[4] : "";
+                    AcceptBlock(parts[2], parts[3], peer, true, false, coinbase);
                 }
                 return;
             }
@@ -821,7 +852,8 @@ namespace SaveCoins.Network
             {
                 if (parts.Length >= 3)
                 {
-                    AcceptBlock(parts[1], parts[2], peer, true, true);
+                    string coinbase = parts.Length >= 4 ? parts[3] : "";
+                    AcceptBlock(parts[1], parts[2], peer, true, true, coinbase);
                 }
                 return;
             }
@@ -916,7 +948,7 @@ namespace SaveCoins.Network
         }
 
         private bool AcceptBlock(string headerHex, string hashHex, Peer source,
-            bool persist, bool gossip)
+            bool persist, bool gossip, string coinbase = "")
         {
             byte[] header;
             byte[] hash;
@@ -959,6 +991,17 @@ namespace SaveCoins.Network
                 return false;
             }
 
+            // Coinbase-Adresse ist im MerkleRoot gebunden - der Miner kann nicht
+            // nachträglich eine fremde Adresse in den Reward schmuggeln.
+            if (!string.IsNullOrEmpty(coinbase) &&
+                !string.Equals(Crypto.ToHex(parsed.MerkleRoot),
+                    Crypto.ToHex(Crypto.CoinbaseRoot(coinbase)),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                Log("Block abgelehnt: Coinbase passt nicht zum MerkleRoot.");
+                return false;
+            }
+
             bool added = false;
             int height = -1;
             lock (_sync)
@@ -968,7 +1011,7 @@ namespace SaveCoins.Network
                     if (string.Equals(Crypto.ToHex(hash), Genesis.HashHex,
                             StringComparison.OrdinalIgnoreCase))
                     {
-                        _chain.Add(MakeRecord(0, header, hash));
+                        _chain.Add(MakeRecord(0, header, hash, coinbase));
                         added = true;
                         height = 0;
                     }
@@ -980,7 +1023,7 @@ namespace SaveCoins.Network
                             StringComparison.OrdinalIgnoreCase))
                     {
                         height = tip.Height + 1;
-                        _chain.Add(MakeRecord(height, header, hash));
+                        _chain.Add(MakeRecord(height, header, hash, coinbase));
                         added = true;
                     }
                 }
@@ -1000,12 +1043,14 @@ namespace SaveCoins.Network
             Broadcast("HAVE|" + height + "|" + Crypto.ToHex(hash), null);
             if (gossip)
             {
-                Broadcast("BLOCK|" + Crypto.ToHex(header) + "|" + Crypto.ToHex(hash), source);
+                Broadcast("BLOCK|" + Crypto.ToHex(header) + "|" + Crypto.ToHex(hash) +
+                          (string.IsNullOrEmpty(coinbase) ? "" : "|" + coinbase), source);
             }
             return true;
         }
 
-        private static BlockRecord MakeRecord(int height, byte[] header, byte[] hash)
+        private static BlockRecord MakeRecord(int height, byte[] header, byte[] hash,
+            string coinbase = "")
         {
             BlockHeader parsed = BlockHeader.FromBytes(header);
             BlockRecord record = new BlockRecord();
@@ -1017,6 +1062,7 @@ namespace SaveCoins.Network
             record.Difficulty = parsed.DifficultyBits;
             record.Nonce = parsed.Nonce;
             record.Timestamp = parsed.Timestamp;
+            record.Coinbase = coinbase ?? "";
             return record;
         }
 
@@ -1036,7 +1082,8 @@ namespace SaveCoins.Network
                 string[] parts = line.Split('|');
                 if (parts.Length >= 3)
                 {
-                    AcceptBlock(parts[2], parts[1], null, false, false);
+                    string coinbase = parts.Length >= 4 ? parts[3] : "";
+                    AcceptBlock(parts[2], parts[1], null, false, false, coinbase);
                 }
             }
 
@@ -1049,12 +1096,13 @@ namespace SaveCoins.Network
         private void SaveChain()
         {
             List<string> lines = new List<string>();
-            lines.Add("# SaveCoins Chain - height|hash|header");
+            lines.Add("# SaveCoins Chain - height|hash|header|coinbase");
             lock (_sync)
             {
                 foreach (BlockRecord block in _chain)
                 {
-                    lines.Add(block.Height + "|" + block.HashHex + "|" + block.HeaderHex);
+                    lines.Add(block.Height + "|" + block.HashHex + "|" + block.HeaderHex +
+                              "|" + (block.Coinbase ?? ""));
                 }
             }
             string temporary = _chainPath + ".tmp";

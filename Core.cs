@@ -99,6 +99,18 @@ namespace SaveCoins.Core
             }
         }
 
+        /// <summary>
+        /// Präfix für die Coinbase-Verpflichtung. Der MerkleRoot eines
+        /// Testnetz-Blocks ist SHA512(CoinbasePrefix + Empfängeradresse), womit
+        /// die Reward-Adresse kryptografisch im Header gebunden ist.
+        /// </summary>
+        public const string CoinbasePrefix = "svc-testnet-coinbase:";
+
+        public static byte[] CoinbaseRoot(string address)
+        {
+            return Sha512(Encoding.UTF8.GetBytes(CoinbasePrefix + address));
+        }
+
         public static byte[] DoubleSha512(byte[] data)
         {
             using (SHA512 sha = SHA512.Create())

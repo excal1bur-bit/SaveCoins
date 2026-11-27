@@ -115,6 +115,44 @@ SaveCoins.Wallet.exe broadcast --node <rpc-onion>:9400 --file transactions\<txid
 Bei Zielen ohne `.onion` verbindet der Wallet direkt, solange kein `--tor` gesetzt ist.
 `--tor host:port` erzwingt den Proxy auch für normale Hosts.
 
+## Testnetz (Miner + Wallet integriert)
+
+```powershell
+cd testnet
+.\run-testnet.ps1
+```
+
+Das Skript startet drei verkettete Knoten, minet den ersten Block direkt in das
+Netz, prüft die Ausbreitung auf alle Knoten und bucht den Reward ins Wallet.
+Details und Hinweise zum öffentlichen Betrieb stehen in `testnet/README.md`.
+
+**Ehrlichkeit:** Von hier aus gibt es keinen öffentlich erreichbaren Server. Das
+Testnetz wird öffentlich, indem du einen Knoten auf einer erreichbaren Maschine
+bzw. als Tor-Hidden-Service startest und den Seed teilst.
+
+Miner mit Node-Anbindung:
+
+```bat
+SaveCoins.Miner.exe mine --node 127.0.0.1:9400 --address <SVC-Adresse> --difficulty 12
+```
+
+- Der Miner holt vor dem Mining `TIP` vom Node (Prev-Hash und Difficulty).
+- Die Reward-Adresse wird als `SHA512("svc-testnet-coinbase:" + Adresse)` im
+  MerkleRoot gebunden; der Knoten lehnt abweichende Adressen ab.
+- Nach dem Fund submitted er den Block per `SUBMIT` an den Node, der ihn
+  validiert und an alle Peers gossipt.
+
+Wallet-Reward einlösen:
+
+```bat
+SaveCoins.Wallet.exe claim --node 127.0.0.1:9400 --name patri
+```
+
+`claim` verifiziert jeden Coinbase-Block unabhängig (Double-SHA-512, Nullbits,
+MerkleRoot-Bindung) und benutzt die Blockhash als TXID – ein Block kann nicht
+zweimal gutgeschrieben werden. In der GUI gibt es dafür die Schaltfläche
+**„Rewards vom Testnetz holen"** im Tab *Empfangen*.
+
 ## Wallet-GUI
 
 ```bat

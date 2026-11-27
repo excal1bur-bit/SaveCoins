@@ -122,6 +122,7 @@ namespace SaveCoins.WalletGui
         private TransactionDraft _draft;
         private readonly BackgroundWorker _syncWorker = new BackgroundWorker();
         private readonly BackgroundWorker _broadcastWorker = new BackgroundWorker();
+        private readonly BackgroundWorker _claimWorker = new BackgroundWorker();
 
         private ComboBox _walletCombo;
         private TextBox _addressBox;
@@ -142,6 +143,7 @@ namespace SaveCoins.WalletGui
 
         private TextBox _receiveBox;
         private NumericUpDown _demoAmount;
+        private Label _claimLabel;
 
         private DataGridView _historyGrid;
         private DataGridView _contactsGrid;
@@ -471,6 +473,16 @@ namespace SaveCoins.WalletGui
             Label demoWarning = MakeLabel("Keine echte Blockchain: dieser Ledger liegt nur lokal im Projektverzeichnis.", 545, 185, 285);
             demoWarning.ForeColor = Color.DarkRed;
             page.Controls.Add(demoWarning);
+
+            Button claim = new Button();
+            claim.Text = "Rewards vom Testnetz holen";
+            claim.Location = new Point(20, 330);
+            claim.Size = new Size(240, 36);
+            claim.Click += delegate { StartClaim(); };
+            page.Controls.Add(claim);
+
+            _claimLabel = MakeLabel("Coinbase-Blöcke des Nodes einlösen.", 280, 338, 550);
+            page.Controls.Add(_claimLabel);
             return page;
         }
 
@@ -770,6 +782,49 @@ namespace SaveCoins.WalletGui
                     if (ok) RefreshHistory();
                 }
             };
+
+            _claimWorker.DoWork += delegate(object sender, DoWorkEventArgs e)
+            {
+                long total;
+                int rejected;
+                int claimed = Engine.ClaimRewards(_config, _key.Address, out total, out rejected);
+                e.Result = claimed + "|" + total + "|" + rejected;
+            };
+            _claimWorker.RunWorkerCompleted += delegate(object sender, RunWorkerCompletedEventArgs e)
+            {
+                if (e.Error != null)
+                {
+                    _claimLabel.Text = "Fehler: " + e.Error.Message;
+                    _claimLabel.ForeColor = Color.DarkRed;
+                    return;
+                }
+                string[] parts = (e.Result as string ?? "0|0|0").Split('|');
+                int claimed;
+                int total;
+                int rejected;
+                int.TryParse(parts[0], out claimed);
+                int.TryParse(parts[1], out total);
+                int.TryParse(parts[2], out rejected);
+                _claimLabel.Text = "Eingeloest: " + claimed + " Bloecke (" + total +
+                                   " SVC), abgelehnt: " + rejected;
+                _claimLabel.ForeColor = claimed > 0 ? Color.DarkGreen : SystemColors.ControlText;
+                RefreshOverview();
+                RefreshHistory();
+            };
+        }
+
+        private void StartClaim()
+        {
+            if (_key == null)
+            {
+                MessageBox.Show(this, "Bitte zuerst ein Wallet auswählen.", "SaveCoins",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (_claimWorker.IsBusy) return;
+            _claimLabel.Text = "Frage Kette vom Node ab ...";
+            _claimLabel.ForeColor = SystemColors.ControlText;
+            _claimWorker.RunWorkerAsync();
         }
 
         private void LoadWallets()

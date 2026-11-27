@@ -595,6 +595,93 @@ namespace SaveCoins.WalletEngine
             return valid;
         }
 
+        /// <summary>
+        /// Liest die Kette vom Node und schreibt alle verifizierten, noch nicht
+        /// beanspruchten Coinbase-Rewards für die Adresse ins Demo-Ledger.
+        /// Die Blockhash dient als TXID und verhindert doppelte Gutschriften.
+        /// </summary>
+        public static int ClaimRewards(WalletConfig config, string address,
+            out long total, out int rejected)
+        {
+            List<string> hashes = new List<string>();
+            List<string> heights = new List<string>();
+            List<string> headers = new List<string>();
+
+            using (TcpClient client = Connect(config.Node, config.TorProxy, config.UseTor))
+            using (NetworkStream stream = client.GetStream())
+            using (StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(false)))
+            using (StreamReader reader = new StreamReader(stream, new UTF8Encoding(false)))
+            {
+                writer.AutoFlush = true;
+                writer.WriteLine("CHAIN");
+                string line;
+                while ((line = reader.ReadLine()) != null && line != "END")
+                {
+                    string[] parts = line.Split('|');
+                    if (parts.Length < 5 || parts[0] != "BLOCK") continue;
+                    if (!string.Equals(parts[4], address, StringComparison.Ordinal)) continue;
+                    heights.Add(parts[1]);
+                    hashes.Add(parts[2]);
+                    headers.Add(parts[3]);
+                }
+            }
+
+            List<Utxo> utxos = LoadUtxos();
+            HashSet<string> known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Utxo utxo in utxos) known.Add(utxo.TxId);
+
+            byte[] binding = Crypto.CoinbaseRoot(address);
+            total = 0;
+            rejected = 0;
+            int claimed = 0;
+            long now = (long)(DateTime.UtcNow -
+                new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+
+            for (int i = 0; i < hashes.Count; i++)
+            {
+                if (known.Contains(hashes[i])) continue;
+
+                bool valid = false;
+                try
+                {
+                    byte[] headerBytes = Crypto.FromHex(headers[i]);
+                    byte[] expected = Crypto.FromHex(hashes[i]);
+                    byte[] actual = Crypto.DoubleSha512(headerBytes);
+                    BlockHeader header = headerBytes.Length == 152
+                        ? BlockHeader.FromBytes(headerBytes) : null;
+                    valid = header != null && header.Version == 1 &&
+                        string.Equals(Crypto.ToHex(actual), Crypto.ToHex(expected),
+                            StringComparison.OrdinalIgnoreCase) &&
+                        Crypto.CountLeadingZeroBits(actual) >= header.DifficultyBits &&
+                        string.Equals(Crypto.ToHex(header.MerkleRoot), Crypto.ToHex(binding),
+                            StringComparison.OrdinalIgnoreCase);
+                }
+                catch { }
+
+                if (!valid)
+                {
+                    rejected++;
+                    continue;
+                }
+
+                Utxo utxo = new Utxo();
+                utxo.TxId = hashes[i];
+                utxo.Address = address;
+                utxo.Amount = 50;
+                utxo.Time = now;
+                utxos.Add(utxo);
+                total += 50;
+                claimed++;
+            }
+
+            if (claimed > 0)
+            {
+                SaveUtxos(utxos);
+                AppendHistory("CLAIM", claimed + " Blocks, " + total + " SVC -> " + address);
+            }
+            return claimed;
+        }
+
         private static TcpClient Connect(string endpoint, string torProxy, bool useTor)
         {
             int colon = endpoint.LastIndexOf(':');

@@ -14,6 +14,12 @@ wallet/
 signatures/
 transactions/
 
+# Testnetz-Laufzeitdaten
+testnet/node1/
+testnet/node2/
+testnet/node3/
+testnet/node-pids.txt
+
 # Tor-Laufzeitverzeichnisse
 tor/
 

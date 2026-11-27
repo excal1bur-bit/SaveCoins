@@ -1,5 +1,7 @@
 using System;
 using System.Diagnostics;
+using System.IO;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using SaveCoins.Core;
@@ -43,6 +45,84 @@ namespace SaveCoins.Cli
             return fallback;
         }
 
+        private static bool HasArg(string[] args, string name)
+        {
+            for (int i = 1; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static TcpClient Connect(string endpoint, string tor)
+        {
+            int colon = endpoint.LastIndexOf(':');
+            if (colon <= 0)
+            {
+                throw new ArgumentException("Ungueltiger Node-Endpoint: " + endpoint);
+            }
+            string host = endpoint.Substring(0, colon);
+            int port;
+            if (!int.TryParse(endpoint.Substring(colon + 1), out port) || port < 1 || port > 65535)
+            {
+                throw new ArgumentException("Ungueltiger Node-Port: " + endpoint);
+            }
+
+            bool onion = host.EndsWith(".onion", StringComparison.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(tor) && !onion)
+            {
+                TcpClient direct = new TcpClient();
+                direct.Connect(host, port);
+                return direct;
+            }
+            if (string.IsNullOrEmpty(tor))
+            {
+                tor = "127.0.0.1:9050";
+            }
+            int proxyColon = tor.LastIndexOf(':');
+            int proxyPort;
+            if (proxyColon <= 0 || !int.TryParse(tor.Substring(proxyColon + 1), out proxyPort))
+            {
+                proxyPort = 9050;
+            }
+            return Socks5.Connect(host, port, tor.Substring(0, proxyColon), proxyPort);
+        }
+
+        private static string[] QueryTip(string endpoint, string tor)
+        {
+            using (TcpClient client = Connect(endpoint, tor))
+            using (NetworkStream stream = client.GetStream())
+            using (StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(false)))
+            using (StreamReader reader = new StreamReader(stream, new UTF8Encoding(false)))
+            {
+                writer.AutoFlush = true;
+                writer.WriteLine("TIP");
+                string answer = reader.ReadLine();
+                if (answer == null || !answer.StartsWith("TIP|", StringComparison.Ordinal))
+                {
+                    throw new IOException("Node lieferte keinen TIP: " + answer);
+                }
+                return answer.Split('|');
+            }
+        }
+
+        private static string SubmitBlock(string endpoint, string tor, string headerHex,
+            string hashHex, string address)
+        {
+            using (TcpClient client = Connect(endpoint, tor))
+            using (NetworkStream stream = client.GetStream())
+            using (StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(false)))
+            using (StreamReader reader = new StreamReader(stream, new UTF8Encoding(false)))
+            {
+                writer.AutoFlush = true;
+                writer.WriteLine("SUBMIT|" + headerHex + "|" + hashHex + "|" + address);
+                return reader.ReadLine();
+            }
+        }
+
         private static long UnixSeconds()
         {
             return (long)(DateTime.UtcNow -
@@ -51,12 +131,46 @@ namespace SaveCoins.Cli
 
         private static int Mine(string[] args)
         {
-            int difficulty;
-            if (!int.TryParse(Arg(args, "--difficulty", "18"), out difficulty) ||
-                difficulty < 1 || difficulty > 64)
+            string node = Arg(args, "--node", "");
+            string tor = Arg(args, "--tor", "");
+            bool explicitDifficulty = HasArg(args, "--difficulty");
+
+            int difficulty = 18;
+            if (explicitDifficulty &&
+                (!int.TryParse(Arg(args, "--difficulty", "18"), out difficulty) ||
+                 difficulty < 1 || difficulty > 64))
             {
                 Console.Error.WriteLine("Ungueltige Difficulty (1..64).");
                 return 1;
+            }
+
+            string previousHashHex = "";
+            if (node.Length > 0)
+            {
+                try
+                {
+                    string[] tip = QueryTip(node, tor);
+                    if (tip.Length >= 3 && tip[2] != "-")
+                    {
+                        previousHashHex = tip[2];
+                        if (!explicitDifficulty && tip.Length >= 4)
+                        {
+                            int nodeDifficulty;
+                            if (int.TryParse(tip[3], out nodeDifficulty) &&
+                                nodeDifficulty >= 1 && nodeDifficulty <= 64)
+                            {
+                                difficulty = nodeDifficulty;
+                            }
+                        }
+                        Console.WriteLine("Node-Tip   : Hoehe " + tip[1] + ", " +
+                                          tip[2].Substring(0, 16) + "...");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("Node nicht erreichbar: " + ex.Message);
+                    return 1;
+                }
             }
 
             int threads;
@@ -79,8 +193,14 @@ namespace SaveCoins.Cli
 
             BlockHeader template = new BlockHeader();
             template.Version = 1;
-            template.PreviousHash = Crypto.Sha512(Encoding.UTF8.GetBytes("genesis-prev-hash"));
-            template.MerkleRoot = Crypto.Sha512(Encoding.UTF8.GetBytes(message));
+            template.PreviousHash = previousHashHex.Length > 0
+                ? Crypto.FromHex(previousHashHex)
+                : Crypto.Sha512(Encoding.UTF8.GetBytes("genesis-prev-hash"));
+            // Beim Testnetz-Bergbau ist die Reward-Adresse kryptografisch im
+            // MerkleRoot gebunden (vom Knoten validiert).
+            template.MerkleRoot = node.Length > 0
+                ? Crypto.CoinbaseRoot(address)
+                : Crypto.Sha512(Encoding.UTF8.GetBytes(message));
             template.Timestamp = UnixSeconds();
             template.DifficultyBits = difficulty;
 
@@ -90,6 +210,7 @@ namespace SaveCoins.Cli
             Console.WriteLine("Threads    : " + threads);
             Console.WriteLine("Nachricht  : " + message);
             Console.WriteLine("Reward-Ziel: " + address);
+            Console.WriteLine("Node       : " + (node.Length > 0 ? node + (tor.Length > 0 ? " via " + tor : "") : "kein (lokal)"));
             Console.WriteLine("Strg+C bricht ab.");
             Console.WriteLine();
 
@@ -201,10 +322,27 @@ namespace SaveCoins.Cli
             Console.WriteLine("Dauer     : " + result.ElapsedMs.ToString("N0") + " ms");
             Console.WriteLine("Rate      : " +
                 (result.Hashes / Math.Max(0.001, result.ElapsedMs / 1000.0)).ToString("N0") + " H/s");
+            string headerHex = Crypto.ToHex(result.HeaderBytes);
             Console.WriteLine("Header    : " +
                 BitConverter.ToString(result.HeaderBytes).Replace("-", " "));
-            Console.WriteLine("Reward    : 50 SVC an " + address +
-                " (nur gueltig, wenn die Adresse zum Coinbase gehoert)");
+            Console.WriteLine("Reward    : 50 SVC an " + address);
+
+            if (node.Length > 0)
+            {
+                try
+                {
+                    string answer = SubmitBlock(node, tor, headerHex,
+                        Crypto.ToHex(result.Hash), address);
+                    Console.WriteLine("Node-Submit: " + answer);
+                    return answer != null && answer.StartsWith("OK|", StringComparison.Ordinal)
+                        ? 0 : 3;
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("Submit fehlgeschlagen: " + ex.Message);
+                    return 3;
+                }
+            }
             return 0;
         }
 
@@ -252,8 +390,10 @@ namespace SaveCoins.Cli
             Console.WriteLine("    --difficulty <n>   Anzahl führender Nullbits (1..64, Default 18)");
             Console.WriteLine("    --threads <n>      Anzahl Mining-Threads (Default: CPU-Kerne)");
             Console.WriteLine("    --message <text>   Coinbase-Daten (Default: Hello SHA-512 PoW)");
-            Console.WriteLine("    --address <addr>   Zieladresse für den Reward (nur Anzeige)");
+            Console.WriteLine("    --address <addr>   Zieladresse für den Reward (im Testnetz im Header gebunden)");
             Console.WriteLine("    --max <n>          maximale Hashanzahl, 0 = unbegrenzt");
+            Console.WriteLine("    --node <endpoint>  gefundenen Block an Node-RPC submitten (z.B. 127.0.0.1:9400)");
+            Console.WriteLine("    --tor <proxy>      SOCKS5 für Node-Verbindung (Default bei .onion: 127.0.0.1:9050)");
             Console.WriteLine();
             Console.WriteLine("  SaveCoins.Miner.exe verify --header <hex> --hash <hex>");
             Console.WriteLine();

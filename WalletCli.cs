@@ -71,6 +71,7 @@ namespace SaveCoins.WalletCli
                 if (command == "tx") return CreateTransaction(args);
                 if (command == "broadcast") return BroadcastTransaction(args);
                 if (command == "sync") return SyncNode(args);
+                if (command == "claim") return ClaimRewards(args);
                 if (command == "help") { PrintHelp(); return 0; }
 
                 PrintHelp();
@@ -889,6 +890,114 @@ namespace SaveCoins.WalletCli
             }
         }
 
+        /// <summary>
+        /// Liest die Kette vom Node, verifiziert jeden Coinbase-Block unabhängig
+        /// und schreibt noch nicht beanspruchte Rewards ins lokale Demo-Ledger.
+        /// TXID ist die Blockhash - damit ist eine doppelte Gutschrift ausgeschlossen.
+        /// </summary>
+        private static int ClaimRewards(string[] args)
+        {
+            string endpoint = Arg(args, "--node", "");
+            string address = ResolveAddress(Arg(args, "--address",
+                Arg(args, "--name", "patri")));
+
+            List<string> candidateHashes = new List<string>();
+            List<string> candidateHeaders = new List<string>();
+            List<string> candidateHeights = new List<string>();
+
+            using (TcpClient client = ConnectRemote(endpoint, args))
+            using (NetworkStream stream = client.GetStream())
+            using (StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(false)))
+            using (StreamReader reader = new StreamReader(stream, new UTF8Encoding(false)))
+            {
+                writer.AutoFlush = true;
+                writer.WriteLine("CHAIN");
+                string line;
+                while ((line = reader.ReadLine()) != null && line != "END")
+                {
+                    string[] parts = line.Split('|');
+                    if (parts.Length < 5 || parts[0] != "BLOCK") continue;
+                    if (!string.Equals(parts[4], address, StringComparison.Ordinal)) continue;
+                    candidateHeights.Add(parts[1]);
+                    candidateHashes.Add(parts[2]);
+                    candidateHeaders.Add(parts[3]);
+                }
+            }
+
+            List<Utxo> utxos = LoadUtxos();
+            HashSet<string> known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Utxo utxo in utxos)
+            {
+                known.Add(utxo.TxId);
+            }
+
+            int claimed = 0;
+            long total = 0;
+            int rejected = 0;
+            byte[] binding = Crypto.CoinbaseRoot(address);
+
+            for (int i = 0; i < candidateHashes.Count; i++)
+            {
+                if (known.Contains(candidateHashes[i])) continue;
+
+                bool valid = false;
+                try
+                {
+                    byte[] headerBytes = Crypto.FromHex(candidateHeaders[i]);
+                    byte[] expectedHash = Crypto.FromHex(candidateHashes[i]);
+                    byte[] actualHash = Crypto.DoubleSha512(headerBytes);
+                    BlockHeader header = headerBytes.Length == 152
+                        ? BlockHeader.FromBytes(headerBytes) : null;
+                    valid = header != null && header.Version == 1 &&
+                        string.Equals(Crypto.ToHex(actualHash), Crypto.ToHex(expectedHash),
+                            StringComparison.OrdinalIgnoreCase) &&
+                        Crypto.CountLeadingZeroBits(actualHash) >= header.DifficultyBits &&
+                        string.Equals(Crypto.ToHex(header.MerkleRoot), Crypto.ToHex(binding),
+                            StringComparison.OrdinalIgnoreCase);
+                }
+                catch { }
+
+                if (!valid)
+                {
+                    rejected++;
+                    continue;
+                }
+
+                Utxo utxo = new Utxo();
+                utxo.TxId = candidateHashes[i];
+                utxo.Address = address;
+                utxo.Amount = 50;
+                utxo.Time = UnixSeconds();
+                utxos.Add(utxo);
+                Console.WriteLine("Block #" + candidateHeights[i] + " eingeloest: " +
+                                  candidateHashes[i]);
+                claimed++;
+                total += 50;
+            }
+
+            if (claimed > 0)
+            {
+                SaveUtxos(utxos);
+                AppendHistory("CLAIM " + claimed + " Blocks, " + total + " SVC -> " + address);
+            }
+
+            Console.WriteLine("Adresse        : " + address);
+            Console.WriteLine("Rewards geholt : " + claimed + " (" + total + " SVC)");
+            Console.WriteLine("Abgelehnt      : " + rejected + " (ungueltige Coinbase-Bloecke)");
+            long balance = 0;
+            int count = 0;
+            foreach (Utxo utxo in LoadUtxos())
+            {
+                if (string.Equals(utxo.Address, address, StringComparison.Ordinal))
+                {
+                    balance += utxo.Amount;
+                    count++;
+                }
+            }
+            Console.WriteLine("Guthaben       : " + balance + " SVC (" + count + " UTXOs)");
+            return 0;
+        }
+
         private static int SyncNode(string[] args)
         {
             string endpoint = Arg(args, "--node", "");
@@ -940,6 +1049,7 @@ namespace SaveCoins.WalletCli
             Console.WriteLine("  SaveCoins.Wallet.exe verify --file <sig> --message <text> [--address <addr>]");
             Console.WriteLine("  SaveCoins.Wallet.exe tx --from <name> --to <name|addr> --amount <n>");
             Console.WriteLine("  SaveCoins.Wallet.exe sync --node <host:port|onion:port> [--tor <proxy>] [--chain] [--mempool]");
+            Console.WriteLine("  SaveCoins.Wallet.exe claim --node <endpoint> [--name <name>] [--tor <proxy>]");
             Console.WriteLine("  SaveCoins.Wallet.exe broadcast --node <endpoint> --file <tx> [--tor <proxy>]");
             Console.WriteLine("  SaveCoins.Wallet.exe help");
         }
