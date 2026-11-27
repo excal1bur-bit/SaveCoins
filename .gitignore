@@ -1,0 +1,21 @@
+# Build-Artefakte
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.tmp
+
+# Laufzeitdaten und Geheimnisse
+chain.dat
+ledger.txt
+history.txt
+wallet/
+signatures/
+transactions/
+
+# Tor-Laufzeitverzeichnisse
+tor/
+
+# Windows/Temp
+Thumbs.db
+desktop.ini
