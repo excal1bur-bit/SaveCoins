@@ -13,7 +13,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use crate::core::chain::Manifest;
 use crate::core::tx::Transaction;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+/// v3 adds pending-nonce/replace-by-fee rules, rounded-up minimum fees, an
+/// editable default seed roster and full peer-list gossip.
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_GOSSIP_HOPS: u8 = 6;
 pub const MAX_DHT_HOPS: u8 = 4;

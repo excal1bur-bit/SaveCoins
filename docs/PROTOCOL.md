@@ -4,7 +4,9 @@
 
 All peer traffic runs over Arti onion-service streams. A node's identity is
 `<56-char-base32>.onion:80`. Frames are newline-delimited UTF-8 JSON, maximum
-4 MiB. Both ends may send at any time. Protocol version is **2**.
+4 MiB. Both ends may send at any time. Protocol version is **3**; v3 adds
+pending-nonce/replace-by-fee rules, rounded-up minimum fees, an editable default
+seed roster and full peer-list gossip. Do not mix v2 and v3 peers.
 
 ## Peer messages
 
@@ -57,8 +59,12 @@ public_key|miner_address` hashed with SHA3-256. Unsigned records are rejected by
 - `dht_get` asks for the `k = 20` closest records to a SHA3/XOR key; `dht_data`
   returns them. Random lookups every 35 seconds discover nodes outside the
   current neighborhood.
-- `seeds.txt` contains user-supplied onion endpoints for first contact only;
-  the software ships no seed nodes.
+- `seeds.default.txt` is an I2P-style bundled, editable first-contact roster
+  (currently the creator onion). `--bootstrap`, `seeds.txt` and
+  `--no-default-seeds` add to, replace, or disable it. Seeds have no consensus
+  authority and are not stored in the DHT unless their owner publishes a record.
+- Every node shares its bounded known-peer roster in `Peers` messages on each
+  handshake and every 5-second maintenance tick, not only its own record.
 
 ### Piece and transaction sync
 
@@ -69,6 +75,17 @@ public_key|miner_address` hashed with SHA3-256. Unsigned records are rejected by
   handshake repair knowledge for peers that missed earlier broadcasts.
 - Mempool is capped at 4,096 entries. Duplicate ids and invalid nonces are
   rejected without rebroadcast.
+- Senders use `/api/balance` `pending_nonce` so several transfers can be queued
+  before a block. A transaction at an already-pending nonce must raise the fee
+  to replace it; otherwise nonces must be consecutive with no gaps.
+- Templates apply transactions in `(from, nonce, -fee, id)` order.
+
+### Fees
+
+The minimum/automatic fee is `ceil(amount / 1000)`, floor 1 base unit for a
+non-zero transfer. `check_transfer` rejects any lower fee, but higher fees are
+allowed. The confirming block credits all included fees to its `miner` address
+in addition to the 50 SVC coinbase; there is no privileged fee collector.
 
 ## Local HTTP JSON RPC
 
@@ -76,7 +93,7 @@ Default bind: `127.0.0.1:9400`. Browser dashboard at `/`.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/status` | identity, height, bits, peers, DHT count, mempool, miner address |
+| GET | `/api/status` | identity, height, bits, peers, DHT count, mempool, miner, fee policy |
 | GET | `/api/tip` | tip height/hash/bits and next difficulty |
 | GET | `/api/identity` | onion endpoint, identity key, DHT key |
 | GET | `/api/manifest` | current torrent-style manifest |
@@ -85,9 +102,9 @@ Default bind: `127.0.0.1:9400`. Browser dashboard at `/`.
 | GET | `/api/template?miner=svc1…` | unsigned mining template |
 | GET | `/api/peers` | known peer records |
 | GET | `/api/dht` | signed directory records |
-| GET | `/api/seeds` | first-contact roster |
+| GET | `/api/seeds` | active first-contact rosters (default + user) |
 | GET | `/api/mempool` | pending transactions (with computed ids) |
-| GET | `/api/balance?address=svc1…` | account balance and nonce |
+| GET | `/api/balance?address=svc1…` | balance, confirmed nonce, `pending_nonce`, fee policy |
 | GET | `/api/activity?address=svc1…,svc1…` | confirmed + pending transactions for one or more addresses, newest first |
 | POST | `/api/tx` | submit signed transaction JSON |
 | POST | `/api/block` | submit mined block JSON |
@@ -101,6 +118,7 @@ Errors are HTTP 400 with `{"error":"…"}`. Body limit: 16 MiB.
 ```bash
 svc-node --data-dir data/a --rpc 127.0.0.1:9400 --miner <svc1…> --premine 29
 svc-node --data-dir data/b --rpc 127.0.0.1:9401 --bootstrap <a-onion>:80
+svc-node --data-dir data/c --rpc 127.0.0.1:9402 --no-default-seeds
 svc-wallet --wallet-dir /home/user/home new --name alice
 svc-miner mine --address <svc1…> --node 127.0.0.1:9400 --blocks 1
 svc-gui

@@ -38,6 +38,8 @@ pub struct NodeConfig {
     pub onion_port: u16,
     pub nickname: String,
     pub bootstrap: Vec<String>,
+    /// Skip the bundled first-contact roster.
+    pub no_default_seeds: bool,
     pub max_peers: usize,
     /// Address that receives premined and future coinbase rewards.
     pub miner_address: Option<String>,
@@ -55,6 +57,7 @@ impl Default for NodeConfig {
             onion_port: 80,
             nickname: "savecoins".into(),
             bootstrap: Vec::new(),
+            no_default_seeds: false,
             max_peers: 24,
             miner_address: None,
             premine_blocks: 0,
@@ -118,6 +121,10 @@ pub async fn run(config: NodeConfig) -> Result<()> {
     let seeds_path = config.data_dir.join(seeds::SEEDS_FILE);
     if !seeds_path.exists() {
         fs::write(&seeds_path, seeds::example_file())?;
+    }
+    let default_seeds_path = config.data_dir.join(seeds::DEFAULT_SEEDS_FILE);
+    if !default_seeds_path.exists() {
+        fs::write(&default_seeds_path, seeds::default_file())?;
     }
     let mempool = Arc::new(Mutex::new(Vec::<Transaction>::new()));
 
@@ -185,14 +192,43 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         next_connection: AtomicU64::new(0),
     });
 
-    // First-contact hints come from the command line and from the local roster.
-    // They are only entry points; after that the DHT and gossip take over.
-    let mut first_contacts = config.bootstrap.clone();
-    first_contacts.extend(seeds::load(&seeds_path)?);
-    for endpoint in &first_contacts {
-        match seeds::parse_endpoint(endpoint) {
+    // I2P-style first contacts: an editable bundled roster, command-line
+    // invitations, and the user's persistent roster. Defaults are hints only;
+    // after one peer connects, the DHT and peer-list gossip find the rest.
+    let mut contacts: Vec<(String, bool)> = Vec::new();
+    if !config.no_default_seeds {
+        match seeds::load(&default_seeds_path) {
+            Ok(endpoints) => {
+                contacts.extend(endpoints.into_iter().map(|endpoint| (endpoint, false)));
+            }
+            Err(error) => tracing::warn!("ignoring default seed roster: {error}"),
+        }
+    }
+    contacts.extend(
+        config
+            .bootstrap
+            .iter()
+            .map(|endpoint| (endpoint.clone(), true)),
+    );
+    contacts.extend(
+        seeds::load(&seeds_path)?
+            .into_iter()
+            .map(|endpoint| (endpoint, true)),
+    );
+    let mut seen = HashSet::new();
+    for (endpoint, persist) in contacts {
+        match seeds::parse_endpoint(&endpoint) {
             Ok((contact, port)) => {
-                let _ = seeds::append(&seeds_path, &format!("{contact}:{port}"));
+                let canonical = format!("{contact}:{port}");
+                if !seen.insert(canonical.clone()) {
+                    continue;
+                }
+                if contact == state.onion && port == config.onion_port {
+                    continue;
+                }
+                if persist {
+                    let _ = seeds::append(&seeds_path, &canonical);
+                }
                 let record = PeerRecord::new(contact, port, 0, String::new());
                 state.peers.lock().unwrap().upsert(record);
             }
@@ -207,7 +243,7 @@ pub async fn run(config: NodeConfig) -> Result<()> {
     let rpc_block_state = state.clone();
     let rpc_peer_state = state.clone();
     let rpc_address = config.rpc.clone();
-    let context = RpcContext::new(
+    let mut context = RpcContext::new(
         chain,
         peers,
         dht,
@@ -216,8 +252,11 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         state.onion_port,
         identity.public_key_hex().to_string(),
     )
-    .with_seeds(&seeds_path)
-    .with_callbacks(
+    .with_seeds(&seeds_path);
+    if !config.no_default_seeds {
+        context = context.with_default_seeds(&default_seeds_path);
+    }
+    let context = context.with_callbacks(
         Arc::new(move |tx| broadcast(&rpc_tx_state, Message::Tx(tx), None)),
         Arc::new(move |block| on_new_block(&rpc_block_state, &block)),
         Arc::new(move |peer| {
@@ -599,7 +638,7 @@ fn on_new_block(state: &NodeState, block: &Block) {
     broadcast(
         state,
         Message::Peers {
-            peers: vec![me.clone()],
+            peers: known_peer_gossip(state, 32),
             hops: 0,
         },
         None,
@@ -620,6 +659,13 @@ fn on_new_block(state: &NodeState, block: &Block) {
         },
         None,
     );
+}
+
+/// Bounded snapshot of the peer roster for periodic sharing with neighbors.
+fn known_peer_gossip(state: &NodeState, limit: usize) -> Vec<PeerRecord> {
+    let mut records = state.peers.lock().unwrap().records();
+    records.truncate(limit);
+    records
 }
 
 pub fn broadcast(state: &NodeState, message: Message, exclude: Option<&str>) {
@@ -711,10 +757,12 @@ async fn maintenance(state: Arc<NodeState>) {
         }
         state.update_local_peer();
         let me = state.local_peer.lock().unwrap().clone();
+        // Share the whole known roster, not just our own record, so every
+        // connected peer learns the creator hint and any peers we discovered.
         broadcast(
             &state,
             Message::Peers {
-                peers: vec![me.clone()],
+                peers: known_peer_gossip(&state, 32),
                 hops: 0,
             },
             None,

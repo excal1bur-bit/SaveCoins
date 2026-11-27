@@ -25,6 +25,9 @@ struct Args {
     /// Bootstrap peer as onion:port (repeatable)
     #[arg(long)]
     bootstrap: Vec<String>,
+    /// Skip the bundled editable first-contact roster
+    #[arg(long, alias = "no-default-seed")]
+    no_default_seeds: bool,
     #[arg(long, default_value_t = 24)]
     max_peers: usize,
     /// Address that receives coinbase rewards; published in the signed peer record
@@ -69,6 +72,7 @@ async fn main() -> Result<()> {
         onion_port: args.onion_port,
         nickname: args.nickname,
         bootstrap: args.bootstrap,
+        no_default_seeds: args.no_default_seeds,
         max_peers: args.max_peers,
         miner_address: args.miner,
         premine_blocks: args.premine,

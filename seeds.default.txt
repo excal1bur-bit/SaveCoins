@@ -1,0 +1,10 @@
+# SaveCoins default first-contact roster (I2P-style reseed hints).
+#
+# These endpoints are entry hints only. They have no authority over the chain
+# or the peer directory. Copy this file to <data-dir>/seeds.default.txt and
+# edit it to add independent peers you trust. Use --no-default-seeds to skip it.
+#
+# Discovery after the first connection is decentralized: signed peer records
+# are gossiped and stored in the XOR DHT, and every node shares its full known
+# peer list with its neighbors.
+mup6lub7lvym4vjjcd64wuwgcq3kzrsp2eae6xao6v5sutynyhjckeqd.onion:80

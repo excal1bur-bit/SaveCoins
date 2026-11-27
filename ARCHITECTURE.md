@@ -13,7 +13,7 @@ Single Cargo package `savecoins`: one library and four binaries.
 | `src/net/protocol.rs` | NDJSON frames, signed peer records, gossip/DHT/mempool messages, base64 pieces |
 | `src/net/identity.rs` | Persistent P-256 node key used to sign directory records |
 | `src/net/dht.rs` | Distributed peer directory keyed by XOR distance to onion identities |
-| `src/net/seeds.rs` | Optional user-maintained first-contact roster (`seeds.txt`) |
+| `src/net/seeds.rs` | I2P-style default seed roster plus user-maintained `seeds.txt` |
 | `src/net/peers.rs` | Peer store, persistence, gossip merge |
 | `src/net/arti.rs` | Embedded Arti client, onion service lifecycle, inbound/outbound streams |
 | `src/node/rpc.rs` | Local HTTP JSON RPC + browser dashboard; wallet balance/history queries |
@@ -32,10 +32,12 @@ Single Cargo package `savecoins`: one library and four binaries.
 3. A persistent P-256 node identity is loaded from `node-id.json`.
 4. Arti publishes a v3 onion service; its address is the node's network identity.
 5. A signed `PeerRecord` is inserted into the local DHT keyed by SHA3 of the
-   onion endpoint. `--bootstrap` and `seeds.txt` supply optional first contacts.
+   onion endpoint. `seeds.default.txt`, `--bootstrap` and `seeds.txt` supply
+   first-contact hints; `--no-default-seeds` skips the bundled roster.
 6. Local RPC starts for the CLIs, the browser dashboard and the native GUI.
 7. Async loops accept onion streams and run 5-second maintenance: re-advertise
-   the signed record, issue DHT lookups, reconnect to known/nearby peers, ping.
+   the signed record, share the full known peer roster, issue DHT lookups,
+   reconnect to known/nearby peers, ping.
 
 ## Connection state machine
 
@@ -63,10 +65,11 @@ Unlike plain flooding, discovery has two layers:
    neighbors for nodes near any key. Every 7 maintenance cycles a node queries a
    random key, which prevents the network from freezing into isolated islands.
 
-The only centralized-looking input is `seeds.txt`: a list of onion endpoints
-the user obtained out of band. Nothing is bundled, and no seed has authority
-over the directory or the chain. After the first connection, peer knowledge is
-exchanged entirely between nodes.
+The only centralized-looking input is the bundled `seeds.default.txt`: an I2P-style
+reseed hint, not an authority. It is copied into the data directory and can be
+edited or disabled, and it has no power over the DHT or chain. After the first
+connection, every neighbor receives the node's full bounded peer roster, so
+knowledge spreads between peers.
 
 ## Torrent-style sync and mempool sync
 
@@ -79,6 +82,20 @@ exchanged entirely between nodes.
   handshake covers peers that were offline when the transaction was submitted;
   duplicates are rejected by id and nonce checks.
 - Mempool size is capped at 4,096 pending transactions per node.
+- Wallets use the highest pending nonce for a sender, and higher-fee
+  replacement at an existing nonce, so sequential transfers can be broadcast
+  before the next block. Templates sort by sender and nonce before fee so a
+  later nonce cannot jump ahead of an earlier one.
+
+## Fees and participation
+
+The automatic fee is 0.1 % of the transfer amount, rounded up to one base unit.
+It is credited to the miner of the block that confirms the transfer, together
+with the 50 SVC block reward. The GUI runs one throttled background miner:
+pending transfers trigger a block immediately, otherwise it mines at most once
+per `--mine-interval` (30 seconds by default). This distributes fees by work;
+sharing them equally among all connected peers would need Sybil-resistant
+identity or staking and is left as a launch task.
 
 ## Data files (all under `--data-dir`)
 
@@ -89,6 +106,7 @@ exchanged entirely between nodes.
 | `dht.json` | signed directory records for nearby onions |
 | `node-id.json` | persistent node signing key (0600 on Unix) |
 | `seeds.txt` | user-maintained first-contact onions |
+| `seeds.default.txt` | editable bundled first-contact roster |
 | `arti-state/`, `arti-cache/` | Arti keys, state and directory cache (0700) |
 
 Wallets live wherever `--wallet-dir` points; the published node in this

@@ -1,9 +1,11 @@
-//! Optional first-contact roster for the peer directory.
+//! First-contact roster for the peer directory.
 //!
-//! No seed nodes are hard-coded: that would recreate a central authority.
-//! A node needs one out-of-band onion address (QR code, friend, forum, chat)
-//! to enter the swarm. After that, the DHT and gossip replace the seed. Users
-//! can maintain any number of independent seeds in `seeds.txt`.
+//! I2P-style first-contact defaults are bundled in `seeds.default.txt`, while
+//! `seeds.txt` and `--bootstrap` hold user-supplied invitations. Onion
+//! addresses are unguessable, so a joining node needs at least one reachable
+//! peer. Defaults are editable and disableable with `--no-default-seeds`; they
+//! have no authority over the DHT or chain. After first contact, discovery is
+//! automatic and decentralized through signed records and peer-list gossip.
 
 use std::fs;
 use std::path::Path;
@@ -13,10 +15,18 @@ use anyhow::{Result, bail};
 use crate::net::protocol::is_valid_onion;
 
 pub const SEEDS_FILE: &str = "seeds.txt";
+/// Bundled, editable first-contact roster copied into each data directory.
+pub const DEFAULT_SEEDS_FILE: &str = "seeds.default.txt";
+
+/// Contents of the bundled roster. It is a normal comment-filtered seed file.
+pub fn default_file() -> &'static str {
+    include_str!("../../seeds.default.txt")
+}
 
 pub fn example_file() -> &'static str {
     "# One onion endpoint per line. Comments and blank lines are ignored.\n\
-     # These are only first-contact hints; discovery after that is decentralized.\n\
+     # Add any peer you trust as a first contact; no seed is bundled with the software.\n\
+     # Discovery after first contact is decentralized via the signed DHT and gossip.\n\
      # abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz234567.onion:80\n"
 }
 
@@ -69,4 +79,26 @@ pub fn append(path: &Path, endpoint: &str) -> Result<bool> {
     }
     fs::write(path, format!("{}\n", seeds.join("\n")))?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_default_roster_is_parseable() {
+        let mut count = 0;
+        for line in default_file().lines() {
+            let endpoint = line.split('#').next().unwrap_or("").trim();
+            if endpoint.is_empty() {
+                continue;
+            }
+            assert!(
+                parse_endpoint(endpoint).is_ok(),
+                "bad default seed: {endpoint}"
+            );
+            count += 1;
+        }
+        assert!(count > 0, "bundled roster must contain a first contact");
+    }
 }

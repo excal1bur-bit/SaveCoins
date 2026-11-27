@@ -168,6 +168,12 @@ fn main() -> Result<()> {
                 format_amount(result["balance"].as_u64().unwrap_or(0))
             );
             println!("nonce:   {}", result["nonce"].as_u64().unwrap_or(0));
+            println!(
+                "pending: {}",
+                result["pending_nonce"]
+                    .as_u64()
+                    .unwrap_or_else(|| { result["nonce"].as_u64().unwrap_or(0) })
+            );
         }
         Command::Transfer {
             from,
@@ -189,7 +195,10 @@ fn main() -> Result<()> {
                 &format!("/api/balance?address={address}"),
                 None,
             )?;
-            let nonce = account["nonce"].as_u64().unwrap_or(0);
+            let nonce = account["pending_nonce"]
+                .as_u64()
+                .or_else(|| account["nonce"].as_u64())
+                .unwrap_or(0);
             let tx: Transaction = wallet.transfer(&to, amount, nonce, fee)?;
             let json = serde_json::to_string_pretty(&tx)?;
             if let Some(path) = file {

@@ -17,7 +17,7 @@ remaining work before a real launch.
 | --- | --- |
 | Transport | embedded **Arti** v3 onion services, no external Tor process or proxy |
 | Peer discovery | signed peer records in an I2P-style **distributed directory (DHT)**, plus gossip |
-| First contact | user-supplied onion invitation or `seeds.txt`; **no built-in central seed** |
+| First contact | I2P-style editable `seeds.default.txt` roster, plus `--bootstrap`/`seeds.txt`; disable with `--no-default-seeds` |
 | Chain sync | torrent-style manifest / have / request / piece over authenticated Tor streams |
 | Consensus | SHA3-256, account + nonce state, P-256 ECDSA, PoW difficulty 8–24 bits |
 | Storage | `chain.jsonl` (replayed on every start), `peers.json`, `dht.json`, `node-id.json` |
@@ -47,18 +47,21 @@ Binaries: `svc-node`, `svc-wallet`, `svc-miner`, `svc-gui`.
 ```
 
 The node prints its v3 `.onion` address. Share `<onion>:80` with another person
-out of band (QR code, chat, forum). Once connected, the node publishes its
-**signed peer record** into nearby nodes' DHTs and gossips everything it learns.
+out of band (QR code, chat, forum). New nodes also start from the bundled
+`seeds.default.txt` roster — an I2P-style reseed hint, not an authority. Once
+connected, the node publishes its **signed peer record** into nearby nodes'
+DHTs and gossips its whole known peer list to every neighbor every 5 seconds.
 
 ```bash
 ./target/release/svc-node --data-dir data/node2 --rpc 127.0.0.1:9401 \
   --bootstrap <other-node>.onion:80
 ```
 
-`--bootstrap` is repeatable and is saved to `<data-dir>/seeds.txt`. The file is
-just a first-contact roster; after the first connection, discovery is fully
-decentralized. You can edit `seeds.txt` at any time. `--no-tor` disables Tor for
-local RPC/mining tests.
+`--bootstrap` is repeatable and is saved to `<data-dir>/seeds.txt`. The bundled
+roster is copied to `<data-dir>/seeds.default.txt` on first run; edit it to add
+independent peers or use `--no-default-seeds` to skip it. Onion addresses are
+unguessable, so at least one reachable hint is needed before DHT/gossip
+autodiscovery takes over. `--no-tor` disables Tor for local RPC/mining tests.
 
 ### Premined genesis chain
 
@@ -98,6 +101,8 @@ starts `svc-node` from the directory next to the GUI binary, uses
 svc-gui --rpc 127.0.0.1:9401 --data-dir data/other \
   --wallet-dir /path/to/wallets --node-bin /path/to/svc-node
 svc-gui --no-auto-node   # only connect to an already running node
+svc-gui --no-auto-mine   # do not mine in the background
+svc-gui --mine-interval 60 # one idle block per minute at most
 ```
 
 The window has four tabs:
@@ -107,8 +112,9 @@ The window has four tabs:
 - **Network** — first-contact seeds, known/gossiped peers, signed DHT records,
   and an Add-peer field.
 - **Wallets** — all local wallets with balances/nonces synced from the node,
-  recent confirmed and pending transactions for the selected wallet, unlock,
-  sign/broadcast transfers, and one-click mining.
+  a Receive panel (full address, copy address, `svc:` payment URI), recent
+  confirmed and pending transactions, a local-wallet recipient picker,
+  sign/broadcast transfers, and automatic mining controls.
 - **Chain** — recent blocks and the live mempool.
 
 Wallet keys stay inside the GUI process; only signed transactions go to the
@@ -132,9 +138,11 @@ svc-wallet --wallet-dir /home/user/home transfer --from alice --to <svc1...> \
   --amount 1.5 --node 127.0.0.1:9400
 ```
 
-Amounts are decimal SVC (`1 SVC = 10^8` base units). The fee defaults to 0.1 %
-of the amount (minimum one unit). Encrypted wallets use PBKDF2-HMAC-SHA256
-(200k rounds) plus AES-256-GCM.
+Amounts are decimal SVC (`1 SVC = 10^8` base units). The fee is automatically
+calculated as 0.1 % of the amount, rounded up (minimum one unit), and is paid to
+the miner that confirms the transfer. Because every GUI auto-mines, fee income
+is distributed by work rather than to a fixed privileged address. Encrypted
+wallets use PBKDF2-HMAC-SHA256 (200k rounds) plus AES-256-GCM.
 
 ## Miner CLI
 
@@ -175,8 +183,10 @@ for details.
 - Prototype consensus: no cumulative-work fork choice, no Sybil/Eclipse protection.
 - DHT records are signed by their own node key, but identity is still only as
   strong as the onion address; record spam is bounded by store size and hop limit.
-- A joining node needs one out-of-band onion invitation (like I2P seed routers);
-  a network with literally zero contacts cannot be discovered.
+- The bundled seed roster is only a first-contact hint; today it contains one
+  live peer, so add more independent onions for resilience. Onion addresses are
+  unguessable, so zero hints cannot be discovered. Per-peer fee splitting would
+  require Sybil-resistant identity or staking, which is not implemented.
 - Single-threaded CPU miner; difficulty is intentionally low for testnet use.
 - Arti descriptor downloads may be blocked by restrictive networks/sandboxes;
   all sync logic is covered by in-process stream tests in that case.

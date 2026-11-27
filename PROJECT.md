@@ -6,16 +6,17 @@ backing; cryptography and consensus are unaudited. Do not store real value.
 SaveCoins is a Rust rewrite of an old C# cryptocurrency prototype. It is a
 small, self-contained blockchain whose peers communicate only over embedded
 Arti v3 onion services. There is no external Tor process, no SOCKS proxy, no
-central tracker, and no built-in seed node. Nodes find each other through an
-I2P-style signed distributed peer directory and gossip, then download blocks
-torrent-style, one block per piece.
+central tracker. A new node starts from an editable I2P-style seed roster
+(`seeds.default.txt`), but those hints have no authority and can be disabled.
+Nodes find each other through a signed distributed peer directory and gossip,
+then download blocks torrent-style, one block per piece.
 
 ## Goals
 
 1. **Network-level privacy by default** — every peer connection is an onion
    service stream, so node operators do not reveal their IP to peers.
-2. **No central infrastructure** — a joining node needs one out-of-band onion
-   invitation; afterwards the signed DHT and gossip spread peer records.
+2. **No central infrastructure** — the bundled seed roster is only a first
+   contact; afterwards the signed DHT and full peer-list gossip spread records.
 3. **Simple, auditable core** — account + nonce state, SHA3-256, P-256 ECDSA,
    full replay validation on every start, one JSON block per line on disk.
 4. **Usable locally** — a native desktop GUI, CLI wallet, CPU miner and a
@@ -44,7 +45,8 @@ service), `miner`, and `wallet`. See [`ARCHITECTURE.md`](ARCHITECTURE.md).
 | Amounts | 1 SVC = 10^8 base units |
 | Signature | P-256 ECDSA over a domain-separated canonical byte string |
 | Proof of work | leading zero bits, difficulty 8–24, retarget every 10 blocks |
-| Block reward | 50 SVC plus included transaction fees |
+| Block reward | 50 SVC plus transaction fees paid to the confirming miner |
+| Automatic fee | 0.1 % of amount, rounded up (min 1 base unit) |
 | State | account balances + sequential nonces, full replay on startup |
 | Fork choice | first valid chain with strictly more blocks wins |
 
@@ -70,7 +72,7 @@ launch must decide and disclose a different policy (see
 ```bash
 cargo build --release
 ./target/release/svc-node --data-dir data/node1 --rpc 127.0.0.1:9400
-./target/release/svc-gui            # connects, or starts its own node
+./target/release/svc-gui            # connects, auto-starts a node, auto-mines
 ./target/release/svc-wallet --wallet-dir /home/user/home list
 ./target/release/svc-miner mine --address <svc1…> --blocks 1
 ```

@@ -14,6 +14,13 @@ pub const NETWORK: &str = "svc-tor-v1";
 pub const COIN: u64 = 100_000_000;
 pub const BLOCK_REWARD: u64 = 50 * COIN;
 pub const COINBASE: &str = "COINBASE";
+/// Creator's published wallet, used as the default first-contact/miner hint,
+/// not as a privileged fee collector. Fees follow proof of work.
+pub const CREATOR_ADDRESS: &str =
+    "svc16cfb9fedefe30004f2647299aaded0f3aaf7ed47c98ddc9c0bb8e5fb96bc04f9";
+/// 0.1 % fee, expressed in basis points.
+pub const FEE_BASIS_POINTS: u64 = 10;
+pub const BASIS_POINTS: u64 = 10_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Transaction {
@@ -129,12 +136,21 @@ pub fn genesis_address() -> String {
     format!("svc1{}", to_hex(&sha3_256(b"svc-tor-v1/genesis")))
 }
 
-/// Minimum fee: 0.1 % of the amount, rounded up, at least one base unit.
-pub fn minimum_fee(amount: u64) -> u64 {
+/// Automatically calculated fee: 0.1 % of the amount, rounded up to the next
+/// base unit, with a floor of one base unit for any non-zero transfer.
+pub fn auto_fee(amount: u64) -> u64 {
     if amount == 0 {
         return 0;
     }
-    (amount / 1000).max(1)
+    let divisor = BASIS_POINTS / FEE_BASIS_POINTS;
+    let fee = amount / divisor + u64::from(!amount.is_multiple_of(divisor));
+    fee.max(1)
+}
+
+/// Consensus minimum. Kept as an alias because wallets and validation both
+/// use the same calculation.
+pub fn minimum_fee(amount: u64) -> u64 {
+    auto_fee(amount)
 }
 
 pub fn check_transfer(tx: &Transaction) -> Result<()> {
@@ -159,6 +175,17 @@ mod tests {
     use super::*;
     use p256::ecdsa::SigningKey;
     use rand::rngs::OsRng;
+
+    #[test]
+    fn auto_fee_rounds_up_and_has_a_floor() {
+        assert_eq!(auto_fee(0), 0);
+        assert_eq!(auto_fee(1), 1);
+        assert_eq!(auto_fee(999), 1);
+        assert_eq!(auto_fee(1_000), 1);
+        assert_eq!(auto_fee(1_001), 2);
+        assert_eq!(auto_fee(COIN), COIN / 1_000);
+        assert!(is_valid_address(CREATOR_ADDRESS));
+    }
 
     #[test]
     fn sign_verify_and_address_round_trip() {

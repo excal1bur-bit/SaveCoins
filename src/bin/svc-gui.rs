@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use eframe::egui;
+use savecoins::core::tx::{genesis_address, is_valid_address, minimum_fee};
 use savecoins::miner;
 use savecoins::node::rpc::{DEFAULT_RPC, call};
 use savecoins::wallet::{Wallet, format_amount, parse_amount};
@@ -44,6 +45,12 @@ struct GuiArgs {
     /// Do not start a node automatically when RPC is unreachable
     #[arg(long)]
     no_auto_node: bool,
+    /// Do not mine blocks in the background
+    #[arg(long)]
+    no_auto_mine: bool,
+    /// Minimum seconds between automatic blocks while the mempool is empty
+    #[arg(long, default_value_t = 30)]
+    mine_interval: u64,
 }
 
 #[derive(Clone, Default)]
@@ -71,7 +78,13 @@ struct App {
     next_start: Instant,
     snapshot: Arc<Mutex<Snapshot>>,
     fetching: Arc<AtomicBool>,
+    /// Automatic background mining is enabled.
     mining: Arc<AtomicBool>,
+    /// Inverted stop flag passed to `miner::run` (true means stop now).
+    stop_mining: Arc<AtomicBool>,
+    /// One-shot request to mine immediately (e.g. after a transfer).
+    mine_now: Arc<AtomicBool>,
+    mine_interval: Duration,
     notice: Arc<Mutex<String>>,
     next_poll: Instant,
     tab: usize,
@@ -80,6 +93,7 @@ struct App {
     wallets: Vec<String>,
     selected: Option<String>,
     password: String,
+    recipient: Option<String>,
     to: String,
     amount: String,
     fee: String,
@@ -221,7 +235,10 @@ impl App {
             next_start: Instant::now() + Duration::from_secs(10),
             snapshot: Arc::new(Mutex::new(Snapshot::default())),
             fetching: Arc::new(AtomicBool::new(false)),
-            mining: Arc::new(AtomicBool::new(false)),
+            mining: Arc::new(AtomicBool::new(!args.no_auto_mine)),
+            stop_mining: Arc::new(AtomicBool::new(args.no_auto_mine)),
+            mine_now: Arc::new(AtomicBool::new(false)),
+            mine_interval: Duration::from_secs(args.mine_interval.max(1)),
             notice: Arc::new(Mutex::new(match pid {
                 Some(pid) => format!("Started local node (pid {pid}); connected to {rpc}"),
                 None => format!("Connected to running node at {rpc}"),
@@ -233,6 +250,7 @@ impl App {
             wallets,
             selected: None,
             password: String::new(),
+            recipient: None,
             to: String::new(),
             amount: String::new(),
             fee: String::new(),
@@ -351,7 +369,7 @@ impl App {
         self.refresh_wallets();
     }
 
-    fn balance(&self, address: &str) -> Result<(u64, u64), String> {
+    fn balance(&self, address: &str) -> Result<(u64, u64, u64), String> {
         let path = format!("/api/balance?address={address}");
         let value = call(&self.rpc, "GET", &path, None).map_err(|e| e.to_string())?;
         let balance = value
@@ -362,7 +380,11 @@ impl App {
             .get("nonce")
             .and_then(Value::as_u64)
             .ok_or_else(|| "missing nonce".to_string())?;
-        Ok((balance, nonce))
+        let pending_nonce = value
+            .get("pending_nonce")
+            .and_then(Value::as_u64)
+            .unwrap_or(nonce);
+        Ok((balance, nonce, pending_nonce))
     }
 
     fn send(&mut self) {
@@ -378,10 +400,10 @@ impl App {
                 return;
             }
         };
-        let (_, nonce) = match self.balance(wallet.address()) {
-            Ok(balance) => balance,
+        let (balance, _, pending_nonce) = match self.balance(wallet.address()) {
+            Ok(value) => value,
             Err(error) => {
-                self.notify(format!("Could not read account nonce: {error}"));
+                self.notify(format!("Could not read account state: {error}"));
                 return;
             }
         };
@@ -393,17 +415,30 @@ impl App {
             }
         };
         let fee = if self.fee.trim().is_empty() {
-            None
+            minimum_fee(amount)
         } else {
             match parse_amount(&self.fee) {
-                Ok(fee) => Some(fee),
+                Ok(fee) => fee,
                 Err(error) => {
                     self.notify(format!("Invalid fee: {error}"));
                     return;
                 }
             }
         };
-        let tx = match wallet.transfer(&self.to, amount, nonce, fee) {
+        let to = self.to.trim().to_string();
+        if !is_valid_address(&to) {
+            self.notify("Recipient must be an svc1 address (copy it from the receiver's wallet)");
+            return;
+        }
+        if amount.saturating_add(fee) > balance {
+            self.notify(format!(
+                "Insufficient balance: need {} SVC including the {} SVC fee",
+                format_amount(amount.saturating_add(fee)),
+                format_amount(fee)
+            ));
+            return;
+        }
+        let tx = match wallet.transfer(&to, amount, pending_nonce, Some(fee)) {
             Ok(tx) => tx,
             Err(error) => {
                 self.notify(format!("Invalid transfer: {error}"));
@@ -418,54 +453,98 @@ impl App {
             }
         };
         match call(&self.rpc, "POST", "/api/tx", Some(&body)) {
-            Ok(_) => self.notify(format!("Broadcast transfer {} to the swarm", tx.id_hex())),
+            Ok(value) if value.get("duplicate").and_then(Value::as_bool) == Some(true) => {
+                self.notify(format!("Transfer {} was already broadcast", tx.id_hex()));
+            }
+            Ok(_) => self.notify(format!(
+                "Broadcast {} SVC to {} (fee {} SVC → block miner). Pending until mined.",
+                format_amount(amount),
+                short(&to, 10),
+                format_amount(fee)
+            )),
             Err(error) => self.notify(format!("Node rejected transfer: {error}")),
         }
         self.amount.clear();
+        self.fee.clear();
         self.next_poll = Instant::now();
     }
 
     fn toggle_mining(&mut self) {
-        if self.mining.swap(false, Ordering::Relaxed) {
-            self.notify("Mining stop requested");
-            return;
+        let enabled = !self.mining.load(Ordering::Relaxed);
+        self.mining.store(enabled, Ordering::Relaxed);
+        self.stop_mining.store(!enabled, Ordering::Relaxed);
+        if enabled {
+            self.mine_now.store(true, Ordering::Relaxed);
         }
-        let Some(name) = self.selected.clone() else {
-            self.notify("Select a wallet to receive the block reward");
-            return;
-        };
-        let password = (!self.password.is_empty()).then_some(self.password.as_str());
-        let address = match Wallet::load(&self.wallet_dir, &name, password) {
-            Ok(wallet) => wallet.address().to_string(),
-            Err(error) => {
-                self.notify(format!("Could not unlock {name}: {error}"));
-                return;
-            }
-        };
+        self.notify(format!(
+            "Automatic mining {}",
+            if enabled { "enabled" } else { "paused" }
+        ));
+    }
+
+    fn request_mining(&mut self) {
+        self.mining.store(true, Ordering::Relaxed);
+        self.stop_mining.store(false, Ordering::Relaxed);
+        self.mine_now.store(true, Ordering::Relaxed);
+        self.notify("Mining a block now; pending transfers will be confirmed");
+    }
+
+    /// One background miner per GUI. It confirms pending transfers immediately
+    /// and otherwise mines a block at most once per `mine_interval`, so every
+    /// GUI participates without turning the testnet into a CPU burner.
+    fn start_auto_miner(&self) {
         let rpc = self.rpc.clone();
-        let mining = self.mining.clone();
+        let enabled = self.mining.clone();
+        let stop = self.stop_mining.clone();
+        let mine_now = self.mine_now.clone();
         let notice = self.notice.clone();
-        mining.store(true, Ordering::Relaxed);
+        let address = miner_address(&self.wallet_dir).unwrap_or_else(genesis_address);
+        let interval = self.mine_interval;
         thread::spawn(move || {
-            let result = miner::run(
-                &rpc,
-                &address,
-                Some(1),
-                None,
-                mining.clone(),
-                |outcome, _| {
-                    *notice.lock().unwrap() = format!(
-                        "Mined block {} with {} hashes in {:?}",
-                        outcome.block.index, outcome.hashes, outcome.elapsed
-                    );
-                },
+            eprintln!(
+                "auto-miner started for {address} (interval {}s, enabled {})",
+                interval.as_secs(),
+                enabled.load(Ordering::Relaxed)
             );
-            mining.store(false, Ordering::Relaxed);
-            if let Err(error) = result {
-                *notice.lock().unwrap() = format!("Mining failed: {error}");
+            let mut last_attempt = Instant::now();
+            loop {
+                if !enabled.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+                let pending = fetch_value(&rpc, "/api/status")
+                    .and_then(|status| status.get("mempool").and_then(Value::as_u64))
+                    .unwrap_or(0)
+                    > 0;
+                let immediate = mine_now.swap(false, Ordering::Relaxed);
+                if !pending && !immediate && last_attempt.elapsed() < interval {
+                    thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
+                let result =
+                    miner::run(&rpc, &address, Some(1), None, stop.clone(), |outcome, _| {
+                        let fees: u64 = outcome
+                            .block
+                            .transactions
+                            .iter()
+                            .skip(1)
+                            .map(|tx| tx.fee)
+                            .sum();
+                        *notice.lock().unwrap() = format!(
+                            "Auto-mined block {} with {} tx fees {} SVC paid to this miner",
+                            outcome.block.index,
+                            outcome.block.transactions.len() - 1,
+                            format_amount(fees)
+                        );
+                    });
+                last_attempt = Instant::now();
+                if let Err(error) = result {
+                    eprintln!("auto-mining attempt failed: {error:#}");
+                    *notice.lock().unwrap() = format!("Auto-mining will retry: {error}");
+                    thread::sleep(Duration::from_secs(2));
+                }
             }
         });
-        self.notify("Mining one block…");
     }
 }
 
@@ -761,9 +840,6 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("address");
             ui.monospace(wallet.address());
-            if ui.button("Copy address").clicked() {
-                ui.ctx().copy_text(wallet.address().to_string());
-            }
         });
         if let Some(account) = account {
             let balance = account.get("balance").and_then(Value::as_u64).unwrap_or(0);
@@ -773,7 +849,28 @@ impl App {
                 number(account, "nonce")
             ));
             ui.small("Refreshed from the node every 2 seconds.");
-        } else {
+        }
+        ui.separator();
+        ui.heading("Receive");
+        let mut display_address = wallet.address().to_string();
+        ui.add_sized(
+            [520.0, 20.0],
+            egui::TextEdit::singleline(&mut display_address).clip_text(true),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Copy address").clicked() {
+                ui.ctx().copy_text(wallet.address().to_string());
+            }
+            let uri = match parse_amount(&self.amount) {
+                Ok(amount) => format!("svc:{}?amount={}", wallet.address(), format_amount(amount)),
+                Err(_) => format!("svc:{}", wallet.address()),
+            };
+            if ui.button("Copy payment URI").clicked() {
+                ui.ctx().copy_text(uri);
+            }
+            ui.small("Share this address so another wallet can send to you.");
+        });
+        if account.is_none() {
             ui.label("Syncing wallet with node…");
         }
         if let Some(address) = account.map(|account| field(account, "address")) {
@@ -802,13 +899,44 @@ impl App {
                         short(field(tx, "from"), 7),
                         short(field(tx, "to"), 7)
                     ));
-                    ui.monospace(format!("{} SVC", format_amount(amount)));
+                    let fee = tx.get("fee").and_then(Value::as_u64).unwrap_or(0);
+                    ui.monospace(format!(
+                        "{} SVC · fee {}",
+                        format_amount(amount),
+                        format_amount(fee)
+                    ));
                 });
             }
         }
         ui.separator();
 
         ui.heading("Send");
+        let recipients: Vec<(String, String)> = wallet_addresses(&self.wallet_dir)
+            .into_iter()
+            .filter(|(name, _, _)| name != &selected)
+            .map(|(name, address, _)| (name, address))
+            .collect();
+        ui.horizontal(|ui| {
+            ui.label("recipient");
+            egui::ComboBox::from_id_salt("recipient-wallet")
+                .selected_text(self.recipient.as_deref().unwrap_or("custom address"))
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(&mut self.recipient, None, "custom address")
+                        .clicked()
+                    {
+                        self.to.clear();
+                    }
+                    for (name, address) in &recipients {
+                        if ui
+                            .selectable_value(&mut self.recipient, Some(name.clone()), name)
+                            .clicked()
+                        {
+                            self.to = address.clone();
+                        }
+                    }
+                });
+        });
         ui.horizontal(|ui| {
             ui.label("to");
             ui.add_sized([360.0, 20.0], egui::TextEdit::singleline(&mut self.to));
@@ -816,27 +944,40 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("amount");
             ui.text_edit_singleline(&mut self.amount);
-            ui.label("fee (optional)");
+            ui.label("fee override (blank = auto)");
             ui.text_edit_singleline(&mut self.fee);
         });
-        if ui.button("Sign and broadcast").clicked() {
-            self.send();
-        }
+        let estimated_fee = parse_amount(&self.amount).map(minimum_fee).unwrap_or(0);
+        ui.small(format!(
+            "Automatic fee: {} SVC (0.1 %, rounded up) → miner that confirms the transfer",
+            format_amount(estimated_fee)
+        ));
+        ui.horizontal(|ui| {
+            if ui.button("Sign and broadcast").clicked() {
+                self.send();
+            }
+            if ui.button("Mine pending now").clicked() {
+                self.request_mining();
+            }
+        });
         ui.separator();
 
-        ui.heading("Mining");
+        ui.heading("Automatic mining");
         let mining = self.mining.load(Ordering::Relaxed);
         if ui
             .button(if mining {
-                "Stop mining"
+                "Pause auto-mining"
             } else {
-                "Mine one block"
+                "Resume auto-mining"
             })
             .clicked()
         {
             self.toggle_mining();
         }
-        ui.label("The block reward is paid to the selected wallet.");
+        ui.label(format!(
+            "Every GUI mines: pending transfers are confirmed immediately, then one block per {}s at most. Rewards and fees go to the mining wallet.",
+            self.mine_interval.as_secs()
+        ));
     }
 
     fn chain(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
@@ -891,6 +1032,7 @@ fn main() -> eframe::Result<()> {
     };
     args.node_bin = Some(node_bin);
     let app = App::new(args, child);
+    app.start_auto_miner();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SaveCoins")

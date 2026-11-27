@@ -8,10 +8,10 @@ and reproducible. Bringing it "live" means much more than inviting peers.
 
 ## Part 1 — Protocol publication todo
 
-- [x] Write a versioned wire/RPC spec (`docs/PROTOCOL.md`, protocol v2).
+- [x] Write a versioned wire/RPC spec (`docs/PROTOCOL.md`, protocol v3).
 - [x] Document architecture and threat model basics (`ARCHITECTURE.md`).
 - [x] Add an MIT license so others may implement and cite the protocol.
-- [ ] Freeze protocol v2 into `docs/SPEC-v2.md` with:
+- [ ] Freeze protocol v3 into `docs/SPEC-v3.md` with:
   - semantic version, date, and a changelog from v1;
   - canonical test vectors: peer-record signature, transaction id/signature,
     block hash, Merkle infohash, manifest encoding;
@@ -58,7 +58,10 @@ been an independent audit. There is nothing to speculate on yet.
   be mixed; add signed checkpoints or weak subjectivity for fast join.
 - Decide and freeze the emission schedule, supply cap, fee rules, and what
   happens to the existing 29-block premine (disclose, burn, or keep as
-  explicitly testnet-only).
+  explicitly testnet-only). v3 pays fees to the confirming miner and every GUI
+  auto-mines; if fees should instead be split across all connected peers, add
+  Sybil-resistant identity or staking first, otherwise one operator can join
+  with many identities and capture a larger share.
 - Add light-client verification (headers + Merkle proofs) and chain pruning so
   wallets do not need the full JSONL history.
 - Test deep reorganizations, duplicate coinbases, nonce replay and timestamp

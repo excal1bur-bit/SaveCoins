@@ -34,6 +34,7 @@ pub struct RpcContext {
     pub onion_port: u16,
     pub identity_public: String,
     pub seeds_path: Option<PathBuf>,
+    pub default_seeds_path: Option<PathBuf>,
     on_tx: NotifyTx,
     on_block: NotifyBlock,
     on_peer: NotifyPeer,
@@ -58,6 +59,7 @@ impl RpcContext {
             onion_port,
             identity_public,
             seeds_path: None,
+            default_seeds_path: None,
             on_tx: Arc::new(|_| {}),
             on_block: Arc::new(|_| {}),
             on_peer: Arc::new(|_| {}),
@@ -66,6 +68,11 @@ impl RpcContext {
 
     pub fn with_seeds(mut self, path: impl Into<PathBuf>) -> Self {
         self.seeds_path = Some(path.into());
+        self
+    }
+
+    pub fn with_default_seeds(mut self, path: impl Into<PathBuf>) -> Self {
+        self.default_seeds_path = Some(path.into());
         self
     }
 
@@ -227,6 +234,9 @@ fn status_json(context: &RpcContext) -> Result<Value> {
         "peers": context.peers.lock().unwrap().len(),
         "dht": context.dht.lock().unwrap().len(),
         "miner": miner,
+        "fee_policy": "block_miner",
+        "creator_address": tx::CREATOR_ADDRESS,
+        "fee_basis_points": tx::FEE_BASIS_POINTS,
         "mempool": context.mempool.lock().unwrap().len(),
         "version": env!("CARGO_PKG_VERSION"),
     }))
@@ -251,10 +261,17 @@ fn dht_json(context: &RpcContext) -> Result<Value> {
 }
 
 fn seeds_json(context: &RpcContext) -> Result<Value> {
-    let seeds = match &context.seeds_path {
+    let mut seeds = match &context.seeds_path {
         Some(path) => seeds::load(path)?,
         None => Vec::new(),
     };
+    if let Some(path) = &context.default_seeds_path {
+        for endpoint in seeds::load(path)? {
+            if !seeds.contains(&endpoint) {
+                seeds.push(endpoint);
+            }
+        }
+    }
     Ok(json!(seeds))
 }
 
@@ -325,11 +342,33 @@ fn block_json(context: &RpcContext, query: &str) -> Result<Value> {
     Ok(json!(block))
 }
 
+/// Next usable nonce for an address: after the highest pending nonce, not just
+/// the last confirmed one. This lets the GUI send several transactions before
+/// the next block is mined.
+fn next_nonce(address: &str, confirmed: u64, mempool: &[Transaction]) -> u64 {
+    mempool
+        .iter()
+        .filter(|tx| tx.from == address)
+        .map(|tx| tx.nonce.saturating_add(1))
+        .fold(confirmed, u64::max)
+}
+
 fn balance_json(context: &RpcContext, query: &str) -> Result<Value> {
     let address = query_param(query, "address").ok_or_else(|| anyhow!("missing address"))?;
     let chain = context.chain.lock().unwrap();
     let account = chain.accounts.get(address).cloned().unwrap_or_default();
-    Ok(json!({ "address": address, "balance": account.balance, "nonce": account.nonce }))
+    drop(chain);
+    let pending_nonce = {
+        let mempool = context.mempool.lock().unwrap();
+        next_nonce(address, account.nonce, &mempool)
+    };
+    Ok(json!({
+        "address": address,
+        "balance": account.balance,
+        "nonce": account.nonce,
+        "pending_nonce": pending_nonce,
+        "fee_policy": "block_miner",
+    }))
 }
 
 /// Confirmed and pending transactions involving any of the requested addresses
@@ -390,24 +429,49 @@ fn activity_json(context: &RpcContext, query: &str) -> Result<Value> {
 fn submit_tx(context: &RpcContext, body: &[u8]) -> Result<Value> {
     let tx: Transaction = serde_json::from_slice(body)?;
     check_transfer(&tx)?;
-    {
+    let account = {
         let chain = context.chain.lock().unwrap();
-        let account = chain.accounts.get(&tx.from).cloned().unwrap_or_default();
-        if tx.nonce != account.nonce {
+        chain.accounts.get(&tx.from).cloned().unwrap_or_default()
+    };
+    let mut mempool = context.mempool.lock().unwrap();
+    if mempool.iter().any(|existing| existing.id() == tx.id()) {
+        return Ok(json!({ "ok": true, "id": tx.id_hex(), "duplicate": true }));
+    }
+    // Pending spends with lower nonces from the same sender are already
+    // reserved, so do not let a second transaction spend them again.
+    let committed: u64 = mempool
+        .iter()
+        .filter(|existing| existing.from == tx.from && existing.nonce < tx.nonce)
+        .map(|existing| existing.amount.saturating_add(existing.fee))
+        .sum();
+    let needed = committed.saturating_add(tx.amount).saturating_add(tx.fee);
+    if account.balance < needed {
+        bail!("insufficient balance including pending sends");
+    }
+    // A transaction at the current pending nonce can be replaced by a higher
+    // fee (replace-by-fee); otherwise nonces must be sequential with no gaps.
+    let replacement = mempool
+        .iter()
+        .position(|existing| existing.from == tx.from && existing.nonce == tx.nonce);
+    if let Some(index) = replacement {
+        if tx.fee <= mempool[index].fee {
             bail!(
-                "nonce {} does not match account nonce {}",
-                tx.nonce,
-                account.nonce
+                "nonce {} already pending; replacement requires a higher fee",
+                tx.nonce
             );
         }
-        if account.balance < tx.amount.saturating_add(tx.fee) {
-            bail!("insufficient balance");
-        }
+        mempool.remove(index);
+    } else if tx.nonce != next_nonce(&tx.from, account.nonce, &mempool) {
+        bail!(
+            "nonce {} does not match next pending nonce {}",
+            tx.nonce,
+            next_nonce(&tx.from, account.nonce, &mempool)
+        );
     }
-    let mut mempool = context.mempool.lock().unwrap();
-    if mempool.len() < MAX_MEMPOOL && !mempool.iter().any(|existing| existing.id() == tx.id()) {
-        mempool.push(tx.clone());
+    if mempool.len() >= MAX_MEMPOOL {
+        bail!("mempool is full");
     }
+    mempool.push(tx.clone());
     drop(mempool);
     (context.on_tx)(tx.clone());
     Ok(json!({ "ok": true, "id": tx.id_hex() }))
@@ -470,7 +534,7 @@ fn help_json() -> Value {
             "GET /api/status", "GET /api/tip", "GET /api/manifest",
             "GET /api/blocks?from=0&count=50", "GET /api/block?index=1",
             "GET /api/peers", "GET /api/identity", "GET /api/dht", "GET /api/seeds",
-            "GET /api/mempool", "GET /api/balance?address=svc1…",
+            "GET /api/mempool", "GET /api/balance?address=svc1… (balance, nonce, pending_nonce, fee_policy)",
             "GET /api/activity?address=svc1…,svc1…",
             "POST /api/tx", "POST /api/block", "POST /api/peers {\"endpoint\":\"onion:80\"}"
         ]
@@ -528,6 +592,29 @@ mod tests {
     fn query_parameters_are_parsed() {
         assert_eq!(query_param("from=10&count=2", "count"), Some("2"));
         assert_eq!(query_param("from=10", "count"), None);
+    }
+
+    #[test]
+    fn next_nonce_accounts_for_pending_transactions() {
+        let from = format!("svc1{}", "a".repeat(64));
+        let to = format!("svc1{}", "b".repeat(64));
+        let tx = |nonce| -> Transaction {
+            serde_json::from_value(json!({
+                "from": from,
+                "to": to,
+                "amount": 1,
+                "fee": 1,
+                "nonce": nonce,
+                "timestamp": 1,
+                "public_key": "",
+                "signature": "",
+            }))
+            .unwrap()
+        };
+        let mempool = vec![tx(4), tx(5)];
+        assert_eq!(next_nonce(&from, 3, &mempool), 6);
+        assert_eq!(next_nonce(&from, 7, &mempool), 7);
+        assert_eq!(next_nonce(&to, 0, &mempool), 0);
     }
 
     #[test]

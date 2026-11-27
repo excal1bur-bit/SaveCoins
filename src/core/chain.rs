@@ -316,8 +316,16 @@ impl Chain {
         let mut txs = vec![Transaction::coinbase(miner, self.height() + 1, timestamp)];
         let mut accounts = self.accounts.clone();
         let mut seen = HashSet::new();
+        // Nonces are sequential per sender, so a higher-fee later nonce must
+        // never jump ahead of an earlier one from the same account.
         let mut sorted: Vec<&Transaction> = mempool.iter().collect();
-        sorted.sort_by(|a, b| b.fee.cmp(&a.fee).then(a.id_hex().cmp(&b.id_hex())));
+        sorted.sort_by(|a, b| {
+            a.from
+                .cmp(&b.from)
+                .then(a.nonce.cmp(&b.nonce))
+                .then(b.fee.cmp(&a.fee))
+                .then(a.id_hex().cmp(&b.id_hex()))
+        });
         for tx in sorted {
             if txs.len() >= MAX_BLOCKS_PER_TEMPLATE {
                 break;
@@ -488,6 +496,8 @@ fn apply_transfer(accounts: &mut HashMap<String, Account>, tx: &Transaction, min
         },
     );
     credit(accounts, &tx.to, tx.amount);
+    // Fees reward the miner that verifies and includes the transfer. Every GUI
+    // mines by default, so fee income follows work rather than a fixed address.
     credit(accounts, miner, tx.fee);
 }
 
@@ -577,6 +587,43 @@ mod tests {
             chain.accounts[&address].balance,
             10 * COIN - COIN - minimum_fee(COIN)
         );
+    }
+
+    #[test]
+    fn transaction_fees_go_to_block_miner_not_creator() {
+        let mut chain = Chain::new();
+        let key = SigningKey::random(&mut OsRng);
+        let address = crate::core::tx::address_from_public_key(&hex::encode(
+            key.verifying_key().to_encoded_point(true).as_bytes(),
+        ))
+        .unwrap();
+        chain.accounts.insert(
+            address.clone(),
+            Account {
+                balance: 10 * COIN,
+                nonce: 0,
+            },
+        );
+        let miner = genesis_address();
+        assert_ne!(miner, crate::core::tx::CREATOR_ADDRESS);
+        let tx = signed_tx(&key, &address, &miner, COIN, 0, GENESIS_TIMESTAMP + 10);
+        let template = chain
+            .template(&miner, &[tx], GENESIS_TIMESTAMP + 10)
+            .unwrap();
+        let block = mine(template);
+        assert_eq!(block.miner, miner);
+        chain.push(block, GENESIS_TIMESTAMP + 10, false).unwrap();
+        // The miner receives the 50 SVC reward plus this transfer's fee.
+        assert_eq!(
+            chain.accounts.get(&miner).unwrap().balance,
+            2 * BLOCK_REWARD + COIN + minimum_fee(COIN)
+        );
+        let creator_balance = chain
+            .accounts
+            .get(crate::core::tx::CREATOR_ADDRESS)
+            .map(|account| account.balance)
+            .unwrap_or(0);
+        assert_eq!(creator_balance, 0);
     }
 
     #[test]
