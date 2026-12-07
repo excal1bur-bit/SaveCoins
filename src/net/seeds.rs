@@ -74,7 +74,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundled_default_roster_is_parseable() {
+    fn bundled_default_roster_has_no_retired_peers() {
         let mut count = 0;
         for line in default_file().lines() {
             let endpoint = line.split('#').next().unwrap_or("").trim();
@@ -87,7 +87,10 @@ mod tests {
             );
             count += 1;
         }
-        assert!(count > 0, "bundled roster must contain a first contact");
+        assert_eq!(
+            count, 0,
+            "fresh v2 roster must not point at retired testnet peers"
+        );
     }
 
     #[test]

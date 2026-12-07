@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::core::hash::{Hash, ZERO, sha3_256};
+use crate::core::hash::{Hash, ZERO, sha512};
 use crate::net::protocol::PeerRecord;
 
 pub const DEFAULT_K: usize = 20;
@@ -27,15 +27,15 @@ struct DhtFile {
     records: Vec<PeerRecord>,
 }
 
-/// Key of a peer record in the directory (SHA3 of its transport and endpoint).
+/// Key of a peer record in the directory (SHA-512 of transport and endpoint).
 pub fn key(record: &PeerRecord) -> Hash {
-    sha3_256(format!("SVC-NODE-v2|{}|{}", record.transport(), record.endpoint()).as_bytes())
+    sha512(format!("SVC-NODE-v2|{}|{}", record.transport(), record.endpoint()).as_bytes())
 }
 
 /// XOR metric used by Kademlia-style directories.
 pub fn distance(a: &Hash, b: &Hash) -> Hash {
     let mut out = ZERO;
-    for i in 0..32 {
+    for i in 0..64 {
         out[i] = a[i] ^ b[i];
     }
     out
@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn closest_records_use_xor_order() {
         let identity = NodeIdentity::generate().unwrap();
-        let target = sha3_256(b"target");
+        let target = sha512(b"target");
         let records = vec![
             signed("a", &identity, 1),
             signed("b", &identity, 2),
@@ -255,14 +255,14 @@ mod tests {
     #[test]
     fn stores_only_for_nearby_keys() {
         let dht = Dht::new(2);
-        let self_key = sha3_256(b"self");
-        let near = sha3_256(b"near");
-        let far = [0xffu8; 32];
+        let self_key = sha512(b"self");
+        let near = sha512(b"near");
+        let far = [0xffu8; 64];
         // A sparse directory accepts newcomers; once `k-1` closer nodes are
         // known, records outside our neighborhood are no longer stored.
         assert!(dht.should_store(&near, &self_key, &[]));
         assert!(dht.should_store(&far, &self_key, &[]));
-        assert!(!dht.should_store(&far, &self_key, &[[0xfeu8; 32]]));
+        assert!(!dht.should_store(&far, &self_key, &[[0xfeu8; 64]]));
     }
 
     /// Sign a record with an explicit timestamp (sign() always uses now()).

@@ -1,37 +1,46 @@
 # SaveCoins (SVC) — project description
 
-**Status:** experimental testnet prototype. Coins have no market value or
-backing; cryptography and consensus are unaudited. Do not store real value.
+**Status:** P-521/SHA-512 early beta (`svc-v2`). Coins have no market value or
+backing; consensus and cryptography are unaudited. This is not a production
+launch or a Bitcoin-grade money system. Do not store real value.
 
 SaveCoins is a Rust rewrite of an old C# cryptocurrency prototype. It is a
-small, self-contained blockchain whose peers communicate only over embedded
-Arti v3 onion services, with optional signed clearnet TCP endpoints. There is
-no external Tor process, no SOCKS proxy, no central tracker. A new node starts
-from an editable I2P-style seed roster
-(`seeds.default.txt`), but those hints have no authority and can be disabled.
-Nodes find each other through a signed distributed peer directory and gossip,
-then download blocks torrent-style, one block per piece. A full research paper
-with code samples is available at [`docs/WHITEPAPER.md`](docs/WHITEPAPER.md).
+small, self-contained blockchain. Peers communicate over embedded Arti v3 onion
+services and a public clearnet TCP listener on `0.0.0.0:9411` (use
+`--no-clearnet` for onion-only operation). There is no external Tor process, no
+SOCKS proxy, no central tracker. A new node starts with an empty, editable
+I2P-style seed roster (`seeds.default.txt`) and needs one peer invitation via
+that file or `--bootstrap`; those hints have no authority and can be disabled.
+Nodes find each other through a signed distributed peer directory and
+gossip, then download blocks torrent-style, one block per piece.
+
+The whitepaper in [`docs/WHITEPAPER.md`](docs/WHITEPAPER.md) is an older research
+draft for the retired testnet; the code and [`README.md`](README.md) are the
+authoritative description of `svc-v2`.
 
 ## Goals
 
-1. **Network-level privacy by default** — every peer connection is an onion
-   service stream, so node operators do not reveal their IP to peers.
+1. **Network-level privacy where available** — onion peers use Arti v3 streams
+   and do not reveal an IP to those peers; an optional public clearnet record is
+   signed and can be disabled.
 2. **No central infrastructure** — the bundled seed roster is only a first
    contact; afterwards the signed DHT and full peer-list gossip spread records.
-3. **Simple, auditable core** — account + nonce state, SHA3-256, P-256 ECDSA,
-   full replay validation on every start, one JSON block per line on disk.
+3. **Simple, auditable core** — account + nonce state, SHA-512 consensus hashes,
+   P-521 ECDSA over full SHA-512, full replay validation on every start, one JSON
+   block per line.
 4. **Usable locally** — a native desktop GUI, CLI wallet, CPU miner and a
-   browser dashboard all talk to the same local JSON RPC.
+   browser dashboard talk to the same token-authenticated local JSON RPC.
+5. **No silent distribution** — no premine, no automatic allocation and no
+   background mining; coins exist only after explicit manual mining.
 
 ## Components
 
 | Binary | Purpose |
 | --- | --- |
-| `svc-node` | Arti onion service, signed peer directory, gossip, chain sync, local JSON RPC |
-| `svc-wallet` | Create/unlock P-256 wallets, query balances, sign transfers and messages |
-| `svc-miner` | Pull templates from the node and submit proof-of-work blocks |
-| `svc-gui` | egui/eframe desktop app; auto-starts a node, syncs wallets and history |
+| `svc-node` | Arti/onion + clearnet peer listeners, signed DHT, gossip, chain sync, authenticated local JSON RPC |
+| `svc-wallet` | Create/unlock P-521 wallets, query balances, sign transfers and messages |
+| `svc-miner` | Pull templates from the node and submit proof-of-work blocks on request |
+| `svc-gui` | egui/eframe desktop app; auto-starts a node, syncs wallets/history, manual mining controls |
 
 The library is split into `core` (hash, merkle, transaction, chain),
 `net` (protocol, identity, DHT, seeds, peer store, Arti), `node` (RPC and
@@ -41,56 +50,46 @@ service), `miner`, and `wallet`. See [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 | Parameter | Value |
 | --- | --- |
-| Network id | `svc-tor-v1` |
-| Genesis hash | `00d873b5376822ffc2573d6e31abaa41874b86c3b67c1aae3df8adc2089542eb` |
-| Address | `svc1` + hex(SHA3-256(compressed P-256 public key)) |
+| Network id | `svc-v2` |
+| Genesis | deterministic fresh genesis, no allocation or premine |
+| Hash | SHA-512 (64 bytes) for blocks, transactions, addresses, DHT keys and PoW |
+| Address | `svc1` + hex(SHA-512(compressed P-521 public key)) = 128 hex chars |
 | Amounts | 1 SVC = 10^8 base units |
-| Signature | P-256 ECDSA over a domain-separated canonical byte string |
+| Signature | P-521 ECDSA over the full 64-byte SHA-512 digest of a domain-separated canonical byte string |
 | Proof of work | leading zero bits, difficulty 8–24, retarget every 10 blocks |
-| Block reward | 50 SVC plus transaction fees paid to the confirming miner |
+| Block subsidy | 100 SVC initially, halved every 210,000 blocks (Bitcoin-style) |
+| Total supply | 42,000,000 SVC hard cap (twice Bitcoin's 21 million) |
+| Block reward | Subsidy plus transaction fees paid to the confirming miner |
 | Automatic fee | 0.1 % of amount, rounded up (min 1 base unit) |
 | State | account balances + sequential nonces, full replay on startup |
 | Fork choice | first valid chain with strictly more blocks wins |
+| Wire protocol | version 2 |
 
-## Current published testnet instance
+## Fresh start
 
-A published node is running in this workspace:
-
-- Onion: `mup6lub7lvym4vjjcd64wuwgcq3kzrsp2eae6xao6v5sutynyhjckeqd.onion:80`
-- RPC: `127.0.0.1:9400`
-- Data: `data/node1` (chain, signed node identity, DHT, Arti state)
-- Primary wallet: `/home/user/home/bitcoin.json`, address
-  `svc14f37a0cd9a951f302ebee735c10c2ec821c01d9b66ff649025b1e9a4b2b9a689`
-  (1200 SVC)
-- Secondary wallet: `/home/user/home/newcoin.json`, address
-  `svc11e1e7c404a8daabfdde5365e9f0d2d6768eda8c2c0de56934e073db0c995a8d3`
-  (600 SVC)
-- Chain height at time of writing: 36 blocks after genesis.
-
-**Premine disclosure:** the chain was rebuilt with a deterministic 2:1 split:
-24 coinbase blocks to the primary wallet and 12 to the secondary wallet.
-Genesis keeps its fixed protocol address. This is testnet-only distribution
-with no value; any real launch must decide and disclose a different policy
-(see [`docs/PUBLISH.md`](docs/PUBLISH.md)).
-
-## Quick start
+Old `svc-tor-v1` and `svc-v1` chains, wallets and peer records are not
+compatible. Archive or delete their data directories, build the current release,
+then create new wallets and mine explicitly:
 
 ```bash
 cargo build --release
-./target/release/svc-node --data-dir data/node1 --rpc 127.0.0.1:9400
-./target/release/svc-gui            # connects, auto-starts a node, auto-mines
-./target/release/svc-wallet --wallet-dir /home/user/home list
-./target/release/svc-miner mine --address <svc1…> --blocks 1
+./target/release/svc-node --data-dir data/v2 --rpc 127.0.0.1:9400
+./target/release/svc-wallet --wallet-dir data/wallet-v2 new --name alice
+./target/release/svc-miner --data-dir data/v2 mine \
+  --address <alice-address> --node 127.0.0.1:9400 --blocks 1
+./target/release/svc-gui
 ```
 
-Full usage is in [`README.md`](README.md); wire format and RPC are in
-[`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+The GUI connects to `127.0.0.1:9400` if a node is already running, and otherwise
+starts its own with `data/node-gui`. No coins are created by startup; pressing a
+Miner-tab button or running `svc-miner` is the only way to produce blocks.
 
 ## Not yet solved
 
-Prototype consensus has no cumulative-work fork choice and no Sybil/Eclipse
-defense. Wallet encryption is unaudited. A joining node needs one onion
-invitation out of band. These and other launch tasks are tracked in
+Early-beta consensus has no cumulative-work fork choice, no Sybil/Eclipse
+defense and no audited cryptography. Wallet encryption, signature
+canonicalization and token auth are local hardening, not a security audit. A
+joining node needs one peer invitation out of band. Launch tasks are tracked in
 [`docs/PUBLISH.md`](docs/PUBLISH.md).
 
 ## License

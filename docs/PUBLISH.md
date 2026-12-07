@@ -1,18 +1,20 @@
 # Publishing the protocol and bringing the chain live
 
-Last updated: 2026-11-27. This is a planning document, not a promise.
+Last updated: 2026-11-28. This is a planning document, not a promise.
 
-SaveCoins is currently a **testnet prototype**. Publishing the protocol means
-making the wire format, consensus rules and reference implementation revieable
-and reproducible. Bringing it "live" means much more than inviting peers.
+SaveCoins is currently a **P-521/SHA-512 early beta** (`svc-v2`), with a fresh genesis,
+no premine, no automatic mining and token-authenticated local RPC. Publishing the
+protocol means making the wire format, consensus rules and reference
+implementation reviewable and reproducible. Bringing it "live" means much more
+than inviting peers.
 
 ## Part 1 — Protocol publication todo
 
-- [x] Write a versioned wire/RPC spec (`docs/PROTOCOL.md`, protocol v3).
+- [x] Write a versioned wire/RPC spec (`docs/PROTOCOL.md`, protocol v2).
 - [x] Document architecture and threat model basics (`ARCHITECTURE.md`).
 - [x] Add an MIT license so others may implement and cite the protocol.
-- [ ] Freeze protocol v3 into `docs/SPEC-v3.md` with:
-  - semantic version, date, and a changelog from v1;
+- [ ] Freeze protocol v2 into `docs/SPEC-v2.md` with:
+  - semantic version, date, and a changelog from the retired testnet;
   - canonical test vectors: peer-record signature, transaction id/signature,
     block hash, Merkle infohash, manifest encoding;
   - a conformance checklist another implementation can self-certify against.
@@ -28,7 +30,8 @@ and reproducible. Bringing it "live" means much more than inviting peers.
   so citations do not rot.
 - [ ] Write the announcement post: what SVC is, what it explicitly is **not**
   (no value, no audit, no Sybil protection), the premine disclosure, quick
-  start, and how to join with one onion invitation.
+  start, the no-premine/no-auto-mining policy, and how to join with one peer
+  invitation.
 - [ ] Ask for review **before** attaching any value: Tor/I2P protocol people,
   Bitcoin-style consensus people, and an independent cryptography review.
 
@@ -39,7 +42,7 @@ and reproducible. Bringing it "live" means much more than inviting peers.
 | Tor Forum, Arti category (`forum.torproject.org`) | Embedded Arti onion-service design and operations | Ask for protocol feedback, not promotion |
 | `tor-dev` mailing list and `#tor-dev` (OFTC) | Onion-service streams, descriptor reachability | Technical list; keep it narrow |
 | I2P dev forums (`forum.i2pd.xyz`, `zzz.i2p`) and `#i2p` (Libera) | Signed netDb/DHT design, Sybil/Eclipse lessons | The DHT is I2P-inspired; expect scrutiny |
-| Bitcointalk "Altcoin Discussion" / Bitcoin Stack Exchange | Account+nonce model, fork choice, fee policy | Disclose premine and reward schedule openly |
+| Bitcointalk "Altcoin Discussion" / Bitcoin Stack Exchange | Account+nonce model, fork choice, fee policy | Disclose the fresh-genesis, no-premine policy and reward schedule openly |
 | Hacker News "Show HN", Lobste.rs | Developer interest, early reviewers | Lead with the engineering, not the coin |
 | Reddit `r/Tor`, `r/I2P`, `r/rust`, `r/crypto` | Niche technical audiences | Respect each sub's anti-promotion rules |
 | Rust community (`users.rust-lang.org`, `r/rust`) | Reference implementation feedback | egui/eframe showcase threads for the GUI |
@@ -56,11 +59,11 @@ been an independent audit. There is nothing to speculate on yet.
   validation (median-past-time) and bounded difficulty retargeting.
 - Separate network ids/genesis checksums so test and future live chains cannot
   be mixed; add signed checkpoints or weak subjectivity for fast join.
-- Decide and freeze the emission schedule, supply cap, fee rules, and what
-  happens to the current 36-block 2:1 premine (disclose, burn, or keep as
-  explicitly testnet-only). v4 pays fees to the confirming miner and the GUI has
-  a Miner tab for auto-mining and bounded batches; if fees should instead be
-  split across all connected peers, add
+- Freeze and review the emission schedule, supply cap and fee rules. `svc-v2`
+  has no premine and no automatic mining: the 100 SVC initial subsidy (halved
+  every 210,000 blocks, hard cap 42,000,000 SVC) plus included fees are paid to
+  the miner only when a user explicitly requests a block. If fees
+  should instead be split across all connected peers, add
   Sybil-resistant identity or staking first, otherwise one operator can join
   with many identities and capture a larger share.
 - Add light-client verification (headers + Merkle proofs) and chain pruning so
@@ -70,8 +73,9 @@ been an independent audit. There is nothing to speculate on yet.
 
 ### Security
 
-- Independent audit of P-256 signature canonicalization/domain separation,
-  SHA3 usage, wallet PBKDF2+AES-GCM format, and replay validation.
+- Independent audit of P-521 signature canonicalization/domain separation,
+  full SHA-512 usage, wallet PBKDF2-HMAC-SHA512 + AES-GCM format, RPC
+  token auth, and replay validation.
 - Sybil/Eclipse defenses: identity-based record quotas, k-bucket diversity,
   multiple paths for DHT lookups, gossip attenuation, and peer scoring.
 - DoS hardening: per-peer rate limits, bounded queues and connection counts,
@@ -100,5 +104,5 @@ been an independent audit. There is nothing to speculate on yet.
 
 - Contributor/license policy, security disclosure process, frozen launch
   parameters, and a legal review of operating a coin-like network.
-- Explicit communication that testnet coins have no value and that no launch
+- Explicit communication that early-beta coins have no value and that no launch
   should claim otherwise before audit.

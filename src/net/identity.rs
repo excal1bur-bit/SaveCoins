@@ -1,6 +1,6 @@
 //! Persistent node identity used to authenticate peer-directory records.
 //!
-//! Tor authenticates the onion service itself; this separate P-256 key lets
+//! Tor authenticates the onion service itself; this separate P-521 key lets
 //! peers verify that a directory record was authored by the same node across
 //! restarts. It is deliberately independent from Arti's hidden-service key.
 
@@ -8,14 +8,21 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use p256::ecdsa::signature::{DigestSigner, DigestVerifier};
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p521::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
+use p521::ecdsa::{Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha3::{Digest, Sha3_256};
 
+use crate::core::hash::sha512;
 use crate::net::protocol::now;
 
 const IDENTITY_FILE: &str = "node-id.json";
+const IDENTITY_VERSION: u32 = 2;
+
+fn peer_prehash(canonical: &[u8]) -> [u8; 64] {
+    let mut payload = b"SVC-PEER-v2|".to_vec();
+    payload.extend_from_slice(canonical);
+    sha512(&payload)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct IdentityFile {
@@ -39,13 +46,13 @@ impl NodeIdentity {
                 fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
             let file: IdentityFile = serde_json::from_str(&contents)
                 .with_context(|| format!("parsing {}", path.display()))?;
-            if file.version != 1 {
+            if file.version != IDENTITY_VERSION {
                 anyhow::bail!("unsupported node identity version");
             }
             file
         } else {
             let file = IdentityFile {
-                version: 1,
+                version: IDENTITY_VERSION,
                 secret: hex::encode(Self::generate_signing_key()?.to_bytes()),
                 created: now(),
             };
@@ -62,16 +69,17 @@ impl NodeIdentity {
     }
 
     fn generate_signing_key() -> Result<SigningKey> {
-        use rand::RngCore;
-        let mut seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut seed);
-        SigningKey::from_bytes((&seed).into()).context("invalid generated identity key")
+        Ok(SigningKey::random(&mut rand::rngs::OsRng))
     }
 
     fn from_secret(secret_hex: &str) -> Result<Self> {
         let bytes = hex::decode(secret_hex.trim()).context("invalid identity key hex")?;
-        let signing = SigningKey::from_slice(&bytes).context("invalid P-256 identity key")?;
-        let public_hex = hex::encode(signing.verifying_key().to_encoded_point(true).as_bytes());
+        let signing = SigningKey::from_slice(&bytes).context("invalid P-521 identity key")?;
+        let public_hex = hex::encode(
+            VerifyingKey::from(&signing)
+                .to_encoded_point(true)
+                .as_bytes(),
+        );
         Ok(Self {
             signing,
             public_hex,
@@ -82,12 +90,13 @@ impl NodeIdentity {
         &self.public_hex
     }
 
-    /// Sign canonical record bytes with SHA3-256, matching chain signatures.
+    /// Sign canonical record bytes with full SHA-512, matching chain signatures.
     pub fn sign(&self, canonical: &[u8]) -> String {
-        let mut hasher = Sha3_256::new();
-        hasher.update(b"SVC-PEER-v1|");
-        hasher.update(canonical);
-        let signature: Signature = self.signing.sign_digest(hasher);
+        let prehash = peer_prehash(canonical);
+        let signature: Signature = self
+            .signing
+            .sign_prehash(&prehash)
+            .expect("P-521 prehash signing cannot fail");
         hex::encode(signature.to_bytes())
     }
 
@@ -96,10 +105,7 @@ impl NodeIdentity {
         let key = VerifyingKey::from_sec1_bytes(&public).context("invalid peer public key")?;
         let raw = hex::decode(signature_hex).context("invalid peer signature hex")?;
         let signature = Signature::from_slice(&raw).context("invalid peer signature")?;
-        let mut hasher = Sha3_256::new();
-        hasher.update(b"SVC-PEER-v1|");
-        hasher.update(canonical);
-        key.verify_digest(hasher, &signature)
+        key.verify_prehash(&peer_prehash(canonical), &signature)
             .context("peer record signature does not match")?;
         Ok(())
     }

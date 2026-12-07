@@ -14,8 +14,9 @@ use crate::core::chain::Manifest;
 use crate::core::tx::Transaction;
 pub use crate::net::endpoint::{PeerEndpoint, is_valid_onion};
 
-/// v4 adds signed clearnet endpoints alongside Arti onion services.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// v2 pairs full SHA-512 `H` with P-521 ECDSA, signed onion/clearnet endpoints
+/// and a fresh `svc-v2` genesis.
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_GOSSIP_HOPS: u8 = 6;
 pub const MAX_DHT_HOPS: u8 = 4;
@@ -34,7 +35,7 @@ pub struct PeerRecord {
     pub tip: String,
     pub last_seen: u64,
     pub version: u32,
-    /// Compressed SEC1 public key of the node's persistent directory identity.
+    /// Compressed SEC1 P-521 public key of the node's persistent directory identity.
     #[serde(default)]
     pub public_key: String,
     /// Signature over the canonical record fields (empty for first-contact hints).
@@ -313,10 +314,10 @@ mod tests {
     async fn frame_round_trip() {
         let (mut a, mut b) = duplex(64 * 1024);
         let onion = PeerEndpoint::onion(format!("{}.onion", "a".repeat(56)), 80).unwrap();
-        let mut peer = PeerRecord::new(onion, 7, "00".repeat(32));
+        let mut peer = PeerRecord::new(onion, 7, "00".repeat(64));
         let identity = crate::net::identity::NodeIdentity::generate().unwrap();
         peer.sign(&identity).unwrap();
-        write_message(&mut a, &Message::hello(peer.clone(), "11".repeat(32)))
+        write_message(&mut a, &Message::hello(peer.clone(), "11".repeat(64)))
             .await
             .unwrap();
         match read_message(&mut b).await.unwrap().unwrap() {
@@ -332,7 +333,7 @@ mod tests {
     fn clearnet_records_are_signed_and_validated() {
         let identity = crate::net::identity::NodeIdentity::generate().unwrap();
         let endpoint = PeerEndpoint::parse("127.0.0.1:9401").unwrap();
-        let mut peer = PeerRecord::new(endpoint, 3, "ab".repeat(32));
+        let mut peer = PeerRecord::new(endpoint, 3, "ab".repeat(64));
         assert!(peer.sign(&identity).is_ok());
         assert_eq!(peer.transport(), "clearnet");
         assert_eq!(peer.endpoint(), "127.0.0.1:9401");

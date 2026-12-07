@@ -1,23 +1,66 @@
-//! Account-based transactions with P-256 signatures over SHA3-256 digests.
+//! Account-based transactions with P-521 signatures over full SHA-512 digests.
 
 use anyhow::{Context, Result, anyhow, bail};
-use p256::ecdsa::signature::{DigestSigner, DigestVerifier};
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p521::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
+use p521::ecdsa::{Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha3::{Digest, Sha3_256};
 
-use crate::core::hash::{Hash, sha3_256, to_hex};
+use crate::core::hash::{Hash, sha512, to_hex};
 
 /// Network domain separator. Changing it creates a different, incompatible chain.
-pub const NETWORK: &str = "svc-tor-v1";
+pub const NETWORK: &str = "svc-v2";
 /// Smallest unit: 1 SVC = 100_000_000 units.
 pub const COIN: u64 = 100_000_000;
-pub const BLOCK_REWARD: u64 = 50 * COIN;
+/// Initial subsidy. Double Bitcoin's 50 coin reward, with the same halving cadence.
+pub const INITIAL_SUBSIDY: u64 = 100 * COIN;
+/// Bitcoin-style halving interval.
+pub const HALVING_INTERVAL: u64 = 210_000;
+/// Hard supply cap: 42 million SVC, twice Bitcoin's 21 million.
+pub const MAX_SUPPLY: u64 = 42_000_000 * COIN;
 pub const COINBASE: &str = "COINBASE";
-/// Creator's published wallet, used as the default first-contact/miner hint,
-/// not as a privileged fee collector. Fees follow proof of work.
-pub const CREATOR_ADDRESS: &str =
-    "svc16cfb9fedefe30004f2647299aaded0f3aaf7ed47c98ddc9c0bb8e5fb96bc04f9";
+
+/// Nominal subsidy for one halving epoch, before the supply-cap correction.
+fn epoch_subsidy(epoch: u64) -> u64 {
+    if epoch >= u64::BITS as u64 {
+        0
+    } else {
+        INITIAL_SUBSIDY >> epoch
+    }
+}
+
+/// Nominal subsidy emitted by every block before `epoch`.
+fn emitted_before_epoch(epoch: u64) -> u64 {
+    (0..epoch)
+        .map(|e| epoch_subsidy(e).saturating_mul(HALVING_INTERVAL))
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Bitcoin-style block subsidy: `INITIAL_SUBSIDY` halved every `HALVING_INTERVAL`.
+/// Transaction fees are added separately by the miner and never reduce the subsidy.
+///
+/// The nominal schedule sums to slightly less than [`MAX_SUPPLY`] because each
+/// integer halving truncates. The final emitting epoch spreads that remainder
+/// over its blocks, so total issuance lands exactly on the 42,000,000 SVC cap.
+pub fn block_subsidy(height: u64) -> u64 {
+    let epoch = height / HALVING_INTERVAL;
+    let nominal = epoch_subsidy(epoch);
+    if nominal == 0 {
+        return 0;
+    }
+    // This is the last epoch that emits anything: distribute the rounding
+    // remainder instead of leaving a few thousand base units unminted.
+    if epoch_subsidy(epoch + 1) == 0 {
+        let remaining = MAX_SUPPLY.saturating_sub(emitted_before_epoch(epoch));
+        let per_block = remaining / HALVING_INTERVAL;
+        let first_block_extra = if height.is_multiple_of(HALVING_INTERVAL) {
+            remaining % HALVING_INTERVAL
+        } else {
+            0
+        };
+        return per_block.saturating_add(first_block_extra);
+    }
+    nominal
+}
 /// 0.1 % fee, expressed in basis points.
 pub const FEE_BASIS_POINTS: u64 = 10;
 pub const BASIS_POINTS: u64 = 10_000;
@@ -30,9 +73,9 @@ pub struct Transaction {
     pub fee: u64,
     pub nonce: u64,
     pub timestamp: u64,
-    /// Compressed SEC1 encoded public key (empty for coinbase).
+    /// Compressed SEC1 encoded P-521 public key (empty for coinbase).
     pub public_key: String,
-    /// 64-byte compact ECDSA signature in hex (empty for coinbase).
+    /// Compact ECDSA signature in hex (empty for coinbase).
     pub signature: String,
 }
 
@@ -41,7 +84,7 @@ impl Transaction {
         Self {
             from: COINBASE.into(),
             to: miner.into(),
-            amount: BLOCK_REWARD,
+            amount: block_subsidy(height),
             fee: 0,
             nonce: height,
             timestamp,
@@ -72,27 +115,29 @@ impl Transaction {
     }
 
     pub fn id(&self) -> Hash {
-        sha3_256(&self.canonical())
+        sha512(&self.canonical())
     }
 
     pub fn id_hex(&self) -> String {
         to_hex(&self.id())
     }
 
-    fn signing_hasher(&self) -> Sha3_256 {
-        let mut hasher = Sha3_256::new();
-        hasher.update(b"SVC-SIGN-v1|");
-        hasher.update(self.canonical());
-        hasher
+    /// P-521 permits the full 64-byte SHA-512 digest without truncation.
+    fn signing_prehash(&self) -> [u8; 64] {
+        let mut payload = b"SVC-SIGN-v2|".to_vec();
+        payload.extend_from_slice(&self.canonical());
+        sha512(&payload)
     }
 
-    /// Sign this transaction with a hex-encoded P-256 private scalar.
+    /// Sign this transaction with a hex-encoded P-521 private scalar.
     pub fn sign(&mut self, private_key_hex: &str) -> Result<()> {
         let secret = hex::decode(private_key_hex.trim()).context("invalid private key hex")?;
-        let key = SigningKey::from_slice(&secret).context("invalid P-256 private key")?;
+        let key = SigningKey::from_slice(&secret).context("invalid P-521 private key")?;
         // The public key is part of the signed canonical payload, so set it first.
-        self.public_key = hex::encode(key.verifying_key().to_encoded_point(true).as_bytes());
-        let signature: Signature = key.sign_digest(self.signing_hasher());
+        self.public_key = hex::encode(VerifyingKey::from(&key).to_encoded_point(true).as_bytes());
+        let signature: Signature = key
+            .sign_prehash(&self.signing_prehash())
+            .context("could not sign transaction")?;
         self.signature = hex::encode(signature.to_bytes());
         Ok(())
     }
@@ -105,35 +150,35 @@ impl Transaction {
             return Ok(());
         }
         let public = hex::decode(&self.public_key).context("invalid public key hex")?;
-        let key = VerifyingKey::from_sec1_bytes(&public).context("invalid P-256 public key")?;
+        let key = VerifyingKey::from_sec1_bytes(&public).context("invalid P-521 public key")?;
         let raw = hex::decode(&self.signature).context("invalid signature hex")?;
         let signature = Signature::from_slice(&raw).context("invalid ECDSA signature")?;
-        key.verify_digest(self.signing_hasher(), &signature)
+        key.verify_prehash(&self.signing_prehash(), &signature)
             .context("transaction signature does not match")?;
         Ok(())
     }
 }
 
-/// Address = `svc1` + hex(SHA3-256(compressed public key)).
+/// Address = `svc1` + hex(SHA-512(compressed public key)).
 pub fn address_from_public_key(public_key_hex: &str) -> Result<String> {
     let bytes = hex::decode(public_key_hex).context("invalid public key hex")?;
-    let key = VerifyingKey::from_sec1_bytes(&bytes).context("invalid P-256 public key")?;
+    let key = VerifyingKey::from_sec1_bytes(&bytes).context("invalid P-521 public key")?;
     let compressed = key.to_encoded_point(true);
-    Ok(format!("svc1{}", to_hex(&sha3_256(compressed.as_bytes()))))
+    Ok(format!("svc1{}", to_hex(&sha512(compressed.as_bytes()))))
 }
 
 pub fn is_valid_address(address: &str) -> bool {
     let Some(hex_part) = address.strip_prefix("svc1") else {
         return false;
     };
-    hex_part.len() == 64
+    hex_part.len() == 128
         && hex_part
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 pub fn genesis_address() -> String {
-    format!("svc1{}", to_hex(&sha3_256(b"svc-tor-v1/genesis")))
+    format!("svc1{}", to_hex(&sha512(b"svc-v2/genesis")))
 }
 
 /// Automatically calculated fee: 0.1 % of the amount, rounded up to the next
@@ -173,7 +218,7 @@ pub fn check_transfer(tx: &Transaction) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p256::ecdsa::SigningKey;
+    use p521::ecdsa::SigningKey;
     use rand::rngs::OsRng;
 
     #[test]
@@ -184,7 +229,36 @@ mod tests {
         assert_eq!(auto_fee(1_000), 1);
         assert_eq!(auto_fee(1_001), 2);
         assert_eq!(auto_fee(COIN), COIN / 1_000);
-        assert!(is_valid_address(CREATOR_ADDRESS));
+        assert!(is_valid_address(&genesis_address()));
+    }
+
+    #[test]
+    fn subsidy_follows_bitcoin_halving_with_double_initial_amount() {
+        assert_eq!(block_subsidy(0), 100 * COIN);
+        assert_eq!(block_subsidy(HALVING_INTERVAL - 1), 100 * COIN);
+        assert_eq!(block_subsidy(HALVING_INTERVAL), 50 * COIN);
+        assert_eq!(block_subsidy(2 * HALVING_INTERVAL), 25 * COIN);
+        assert_eq!(block_subsidy(64 * HALVING_INTERVAL), 0);
+    }
+
+    #[test]
+    fn total_emission_is_exactly_42_million_coins() {
+        assert_eq!(MAX_SUPPLY, 42_000_000 * COIN);
+        let last_epoch = (0u64..u64::BITS as u64)
+            .find(|epoch| epoch_subsidy(epoch + 1) == 0)
+            .expect("the subsidy eventually reaches zero");
+        let total: u64 = (0..=last_epoch)
+            .map(|epoch| block_subsidy(epoch * HALVING_INTERVAL).saturating_mul(HALVING_INTERVAL))
+            .sum();
+        assert_eq!(total, MAX_SUPPLY);
+        // Nothing is minted after the cap has been reached.
+        assert_eq!(block_subsidy((last_epoch + 1) * HALVING_INTERVAL), 0);
+        // The correction is spread evenly over the final emitting epoch.
+        let start = last_epoch * HALVING_INTERVAL;
+        assert_eq!(
+            block_subsidy(start),
+            block_subsidy(start + HALVING_INTERVAL - 1)
+        );
     }
 
     #[test]
@@ -192,7 +266,7 @@ mod tests {
         let key = SigningKey::random(&mut OsRng);
         let secret = hex::encode(key.to_bytes());
         let address = address_from_public_key(&hex::encode(
-            key.verifying_key().to_encoded_point(true).as_bytes(),
+            VerifyingKey::from(&key).to_encoded_point(true).as_bytes(),
         ))
         .unwrap();
         let mut tx = Transaction {
@@ -206,6 +280,10 @@ mod tests {
             signature: String::new(),
         };
         tx.sign(&secret).unwrap();
+        // 67-byte compressed P-521 key and 132-byte compact signature.
+        assert_eq!(tx.public_key.len(), 134);
+        assert_eq!(tx.signature.len(), 264);
+        assert_eq!(address.len(), 132);
         assert_eq!(address_from_public_key(&tx.public_key).unwrap(), address);
         tx.verify_signature().unwrap();
         check_transfer(&tx).unwrap();

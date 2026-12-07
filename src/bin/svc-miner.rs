@@ -1,10 +1,11 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use clap::{Args as ClapArgs, Parser, Subcommand};
 use savecoins::miner;
-use savecoins::node::rpc::{DEFAULT_RPC, call};
+use savecoins::node::rpc::{DEFAULT_RPC, call, resolve_rpc_token};
 use savecoins::wallet::format_amount;
 use serde_json::Value;
 
@@ -14,6 +15,12 @@ use serde_json::Value;
     about = "SaveCoins CPU miner (node supplies the template)"
 )]
 struct Cli {
+    /// Node data directory holding rpc-token
+    #[arg(long, default_value = "data", global = true)]
+    data_dir: PathBuf,
+    /// RPC bearer token (default: read <data-dir>/rpc-token)
+    #[arg(long, global = true)]
+    rpc_token: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -56,9 +63,10 @@ async fn main() -> Result<()> {
         )
         .init();
     let cli = Cli::parse();
+    let token = resolve_rpc_token(&cli.data_dir, cli.rpc_token.as_deref())?;
     match cli.command {
         Command::Tip { node } => {
-            let tip: Value = call(&node, "GET", "/api/tip", None)?;
+            let tip: Value = call(&node, &token, "GET", "/api/tip", None)?;
             println!("{}", serde_json::to_string_pretty(&tip)?);
         }
         Command::Mine(args) => {
@@ -73,6 +81,7 @@ async fn main() -> Result<()> {
             });
             let blocks = miner::run(
                 &args.node,
+                &token,
                 &args.address,
                 args.blocks,
                 args.duration,

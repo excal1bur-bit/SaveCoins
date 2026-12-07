@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::net::{IpAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -18,7 +19,6 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use crate::core::chain::{Block, Chain, Manifest};
 use crate::core::hash::Hash;
 use crate::core::tx::{Transaction, check_transfer};
-use crate::miner::mine;
 use crate::net::arti::ArtiNetwork;
 use crate::net::dht::{self, Dht};
 use crate::net::endpoint::PeerEndpoint;
@@ -32,6 +32,8 @@ use crate::net::seeds;
 use crate::node::rpc::{self, DEFAULT_RPC, RpcContext};
 
 const MAX_MEMPOOL: usize = 4096;
+/// Default port for the automatic clearnet peer listener.
+pub const DEFAULT_CLEARNET_PORT: u16 = 9411;
 
 #[derive(Clone, Debug)]
 pub struct NodeConfig {
@@ -39,22 +41,25 @@ pub struct NodeConfig {
     pub rpc: String,
     /// Virtual port of the onion service (usually 80).
     pub onion_port: u16,
-    /// Clearnet endpoint advertised to peers, e.g. `203.0.113.7:9401`.
+    /// Explicit RPC bearer token; otherwise read/create `rpc-token` in data_dir.
+    pub rpc_token: Option<String>,
+    /// Clearnet endpoint advertised to peers. When absent, the default-route
+    /// local IPv4 address is detected and published on `clearnet_port`.
     pub clearnet: Option<String>,
-    /// Optional bind address when it differs from the advertised endpoint.
+    /// Bind address when it differs from the advertised endpoint. Without an
+    /// explicit `--clearnet`, its port is advertised with the detected IP.
     pub clearnet_bind: Option<String>,
+    /// Port used by the automatic clearnet listener when no endpoint is set.
+    pub clearnet_port: u16,
+    /// Disable the automatic clearnet listener entirely.
+    pub no_clearnet: bool,
     pub nickname: String,
     pub bootstrap: Vec<String>,
     /// Skip the bundled first-contact roster.
     pub no_default_seeds: bool,
     pub max_peers: usize,
-    /// Address that receives premined and future coinbase rewards.
+    /// Address advertised as this node's mining reward target.
     pub miner_address: Option<String>,
-    /// Mine up to this height on first start (0 disables premining).
-    pub premine_blocks: u64,
-    /// Weighted premine recipients, e.g. `[("svc1…", 3), ("svc1…", 1)]`.
-    /// Empty falls back to `miner_address` with weight 1.
-    pub premine_shares: Vec<(String, u64)>,
     /// Run RPC/mining without Tor (useful for local tests).
     pub no_tor: bool,
 }
@@ -65,18 +70,95 @@ impl Default for NodeConfig {
             data_dir: PathBuf::from("data"),
             rpc: DEFAULT_RPC.into(),
             onion_port: 80,
+            rpc_token: None,
             clearnet: None,
             clearnet_bind: None,
+            clearnet_port: DEFAULT_CLEARNET_PORT,
+            no_clearnet: false,
             nickname: "savecoins".into(),
             bootstrap: Vec::new(),
             no_default_seeds: false,
             max_peers: 24,
             miner_address: None,
-            premine_blocks: 0,
-            premine_shares: Vec::new(),
             no_tor: false,
         }
     }
+}
+
+/// Pick the IPv4 address of the interface that would reach the public internet.
+/// A UDP `connect` only selects a route; it does not send a packet or require a
+/// reachable host. This avoids pulling in an interface-enumeration dependency
+/// and gives a usable LAN/NAT address for the signed clearnet record.
+fn detect_local_clearnet_ip() -> Result<IpAddr> {
+    for target in ["8.8.8.8:80", "1.1.1.1:80", "9.9.9.9:80"] {
+        let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if socket.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(address) = socket.local_addr() {
+            let ip = address.ip();
+            if ip.is_ipv4() && !ip.is_loopback() && !ip.is_unspecified() {
+                return Ok(ip);
+            }
+        }
+    }
+    bail!("could not detect a non-loopback IPv4 address")
+}
+
+/// Resolve the advertised and bind endpoints. Explicit settings always win;
+/// otherwise the node listens on all interfaces and advertises the detected IP.
+fn resolve_clearnet(config: &NodeConfig) -> Result<(Option<PeerEndpoint>, Option<PeerEndpoint>)> {
+    resolve_clearnet_with_ip(config, detect_local_clearnet_ip().ok())
+}
+
+fn resolve_clearnet_with_ip(
+    config: &NodeConfig,
+    detected_ip: Option<IpAddr>,
+) -> Result<(Option<PeerEndpoint>, Option<PeerEndpoint>)> {
+    if config.no_clearnet {
+        if config.clearnet.is_some() || config.clearnet_bind.is_some() {
+            bail!("--no-clearnet cannot be combined with --clearnet or --clearnet-bind");
+        }
+        return Ok((None, None));
+    }
+    let advertised = config
+        .clearnet
+        .as_deref()
+        .map(PeerEndpoint::parse)
+        .transpose()?;
+    let bind = config
+        .clearnet_bind
+        .as_deref()
+        .map(PeerEndpoint::parse)
+        .transpose()?;
+    Ok(match (advertised, bind) {
+        (Some(endpoint), Some(bind)) => (Some(endpoint), Some(bind)),
+        (Some(endpoint), None) => {
+            let bind = endpoint.clone();
+            (Some(endpoint), Some(bind))
+        }
+        (None, Some(bind)) => {
+            let Some(ip) = detected_ip else {
+                bail!("could not detect a non-loopback IPv4 address");
+            };
+            (
+                Some(PeerEndpoint::clearnet(ip.to_string(), bind.port())?),
+                Some(bind),
+            )
+        }
+        (None, None) => {
+            let Some(ip) = detected_ip else {
+                bail!("could not detect a non-loopback IPv4 address");
+            };
+            let port = config.clearnet_port;
+            (
+                Some(PeerEndpoint::clearnet(ip.to_string(), port)?),
+                Some(PeerEndpoint::clearnet("0.0.0.0", port)?),
+            )
+        }
+    })
 }
 
 pub struct NodeState {
@@ -114,9 +196,23 @@ impl NodeState {
     }
 
     fn is_local_endpoint(&self, endpoint: &str) -> bool {
-        self.local_records()
+        let records = self.local_records();
+        if records.iter().any(|record| record.endpoint() == endpoint) {
+            return true;
+        }
+        // A public listener is also reachable via loopback on the same host.
+        // Treat that as local so the default seed roster cannot make a node
+        // connect to itself through a different alias.
+        let Ok(parsed) = PeerEndpoint::parse(endpoint) else {
+            return false;
+        };
+        if !parsed.is_clearnet() || !matches!(parsed.host(), "127.0.0.1" | "::1" | "localhost") {
+            return false;
+        }
+        records
             .iter()
-            .any(|record| record.endpoint() == endpoint)
+            .filter_map(|record| PeerEndpoint::parse(&record.endpoint()).ok())
+            .any(|local| local.is_clearnet() && local.port() == parsed.port())
     }
 
     fn note_height(&self, height: u64) {
@@ -151,6 +247,11 @@ impl NodeState {
 
 pub async fn run(config: NodeConfig) -> Result<()> {
     fs::create_dir_all(&config.data_dir)?;
+    let rpc_token = rpc::resolve_rpc_token(&config.data_dir, config.rpc_token.as_deref())?;
+    tracing::info!(
+        "RPC bearer token is in {}",
+        config.data_dir.join(rpc::RPC_TOKEN_FILE).display()
+    );
     let chain_path = config.data_dir.join("chain.jsonl");
     let peers_path = config.data_dir.join("peers.json");
     let chain = Arc::new(Mutex::new(Chain::load(&chain_path)?));
@@ -171,33 +272,19 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         .miner_address
         .clone()
         .unwrap_or_else(|| chain.lock().unwrap().tip().miner.clone());
-    let mut shares = config.premine_shares.clone();
-    if shares.is_empty() {
-        shares.push((miner_address.clone(), 1));
-    }
-    let premined = premine(&chain, &shares, config.premine_blocks)?;
-    if premined > 0 {
-        let allocation = shares
-            .iter()
-            .map(|(address, weight)| format!("{weight}×{address}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        tracing::info!(
-            "premined {premined} blocks ({allocation}); height is now {}",
-            chain.lock().unwrap().height()
-        );
-    }
 
-    let clearnet = match (&config.clearnet, &config.clearnet_bind) {
-        (None, Some(_)) => bail!("--clearnet-bind requires --clearnet"),
-        (None, None) => None,
-        (Some(endpoint), _) => Some(PeerEndpoint::parse(endpoint)?),
+    // Default to a public clearnet listener, but keep onion-only operation when
+    // no usable local IP exists. Explicit options are validated strictly.
+    let explicit_clearnet =
+        config.clearnet.is_some() || config.clearnet_bind.is_some() || config.no_clearnet;
+    let (clearnet, clearnet_bind) = match resolve_clearnet(&config) {
+        Ok(resolved) => resolved,
+        Err(error) if explicit_clearnet => return Err(error),
+        Err(error) => {
+            tracing::warn!("automatic clearnet disabled: {error}");
+            (None, None)
+        }
     };
-    let clearnet_bind = config
-        .clearnet_bind
-        .as_deref()
-        .map(PeerEndpoint::parse)
-        .transpose()?;
 
     let (network, onion) = if config.no_tor {
         (None, "offline.invalid".to_string())
@@ -336,7 +423,8 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         identity.public_key_hex().to_string(),
     )
     .with_seeds(&seeds_path)
-    .with_endpoint(state.local_endpoint());
+    .with_endpoint(state.local_endpoint())
+    .with_token(rpc_token);
     if let Some(endpoint) = &state.clearnet {
         context = context.with_clearnet(endpoint.endpoint());
     }
@@ -423,45 +511,6 @@ pub async fn run(config: NodeConfig) -> Result<()> {
     Ok(())
 }
 
-/// Build the first blocks of a fresh chain before the node joins the swarm.
-/// Existing blocks are never rewritten, so restarting is cheap and safe.
-/// Expand weighted recipients into a deterministic miner sequence. Each share
-/// contributes that many consecutive blocks per round, so `[A:2, B:1]` yields
-/// A, A, B, A, A, B, … and an exact 2:1 split over 36 blocks.
-fn premine_schedule(shares: &[(String, u64)]) -> Vec<String> {
-    let mut schedule = Vec::new();
-    for (address, weight) in shares {
-        for _ in 0..*weight {
-            schedule.push(address.clone());
-        }
-    }
-    schedule
-}
-
-fn premine(chain: &Mutex<Chain>, shares: &[(String, u64)], target_height: u64) -> Result<u64> {
-    let schedule = premine_schedule(shares);
-    if schedule.is_empty() {
-        bail!("premine requested without a recipient");
-    }
-    let mut mined = 0u64;
-    while chain.lock().unwrap().height() < target_height {
-        let miner = &schedule[(mined as usize) % schedule.len()];
-        let template = {
-            let chain = chain.lock().unwrap();
-            chain.template(miner, &[], now())?
-        };
-        let outcome = mine(template, Arc::new(AtomicBool::new(false)))
-            .ok_or_else(|| anyhow::anyhow!("premine interrupted"))?;
-        chain
-            .lock()
-            .unwrap()
-            .push(outcome.block, now(), true)
-            .context("saving premined block")?;
-        mined += 1;
-    }
-    Ok(mined)
-}
-
 /// Accept an Arti stream and run the peer protocol on it.
 async fn handle_connection<S>(
     state: Arc<NodeState>,
@@ -541,6 +590,12 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     })?;
                     continue;
                 }
+                if peer.public_key == state.identity.public_key_hex() {
+                    sender.send(Message::Error {
+                        message: "self connection".into(),
+                    })?;
+                    continue;
+                }
                 ingest_dht(state, std::slice::from_ref(&peer), MAX_DHT_HOPS, None);
                 state.peers.lock().unwrap().upsert(peer.clone());
                 state.note_height(peer.height);
@@ -571,7 +626,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 sender.send(Message::DhtGet {
                     target: hex::encode(state.self_key),
                 })?;
-                let mut random_key = [0u8; 32];
+                let mut random_key = [0u8; 64];
                 rand::rngs::OsRng.fill_bytes(&mut random_key);
                 sender.send(Message::DhtGet {
                     target: hex::encode(random_key),
@@ -583,9 +638,13 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 request_missing(state, sender)?;
             }
             Message::Peers { peers, hops } => {
+                let our_key = state.identity.public_key_hex().to_string();
                 let discovered = {
                     let mut store = state.peers.lock().unwrap();
                     merge_gossip(&mut store, &peers)
+                        .into_iter()
+                        .filter(|peer| peer.public_key != our_key)
+                        .collect::<Vec<_>>()
                 };
                 ingest_dht(state, &discovered, MAX_DHT_HOPS, None);
                 for peer in &discovered {
@@ -608,8 +667,8 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
             }
             Message::DhtGet { target } => {
                 let target = match hex::decode(&target) {
-                    Ok(bytes) if bytes.len() == 32 => {
-                        let mut hash = [0u8; 32];
+                    Ok(bytes) if bytes.len() == 64 => {
+                        let mut hash = [0u8; 64];
                         hash.copy_from_slice(&bytes);
                         hash
                     }
@@ -933,7 +992,7 @@ async fn maintenance(state: Arc<NodeState>) {
         // Random lookups keep the directory from freezing into isolated
         // neighborhoods: each node periodically explores another key range.
         if tick % 7 == 0 {
-            let mut random_key = [0u8; 32];
+            let mut random_key = [0u8; 64];
             rand::rngs::OsRng.fill_bytes(&mut random_key);
             broadcast(
                 &state,
@@ -1028,14 +1087,39 @@ mod tests {
     }
 
     #[test]
-    fn premine_schedule_respects_weighted_shares() {
-        let shares = vec![("A".to_string(), 2), ("B".to_string(), 1)];
-        let schedule = premine_schedule(&shares);
-        assert_eq!(schedule.len(), 3);
-        assert_eq!(schedule, vec!["A", "A", "B"]);
-        let blocks: Vec<String> = (0..36).map(|i| schedule[i % 3].clone()).collect();
-        assert_eq!(blocks.iter().filter(|miner| *miner == "A").count(), 24);
-        assert_eq!(blocks.iter().filter(|miner| *miner == "B").count(), 12);
+    fn clearnet_defaults_to_public_bind_with_detected_advertisement() {
+        let config = NodeConfig {
+            clearnet_port: 9501,
+            ..Default::default()
+        };
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let (advertised, bind) = resolve_clearnet_with_ip(&config, Some(ip)).unwrap();
+        assert_eq!(advertised.unwrap().endpoint(), "192.0.2.10:9501");
+        assert_eq!(bind.unwrap().endpoint(), "0.0.0.0:9501");
+    }
+
+    #[test]
+    fn clearnet_bind_without_advertisement_uses_its_port() {
+        let config = NodeConfig {
+            clearnet_bind: Some("0.0.0.0:9600".into()),
+            ..Default::default()
+        };
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let (advertised, bind) = resolve_clearnet_with_ip(&config, Some(ip)).unwrap();
+        assert_eq!(advertised.unwrap().endpoint(), "192.0.2.10:9600");
+        assert_eq!(bind.unwrap().endpoint(), "0.0.0.0:9600");
+    }
+
+    #[test]
+    fn no_clearnet_disables_both_endpoints() {
+        let config = NodeConfig {
+            no_clearnet: true,
+            ..Default::default()
+        };
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let (advertised, bind) = resolve_clearnet_with_ip(&config, Some(ip)).unwrap();
+        assert!(advertised.is_none());
+        assert!(bind.is_none());
     }
 
     #[test]

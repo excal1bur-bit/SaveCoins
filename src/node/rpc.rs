@@ -1,13 +1,16 @@
 //! Small local HTTP/JSON RPC used by the CLI, miner and the browser dashboard.
 //! It intentionally has no third-party HTTP dependencies.
 
+use std::collections::HashMap;
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use rand::RngCore;
 use serde_json::{Value, json};
 
 use crate::core::chain::{Block, Chain};
@@ -19,11 +22,62 @@ use crate::net::protocol::{PROTOCOL_VERSION, PeerRecord, now};
 use crate::net::seeds;
 
 pub const DEFAULT_RPC: &str = "127.0.0.1:9400";
+pub const RPC_TOKEN_FILE: &str = "rpc-token";
 const MAX_MEMPOOL: usize = 4096;
+/// Read-only endpoints used by the bundled dashboard without a token.
+const PUBLIC_GET: [&str; 5] = [
+    "/api/status",
+    "/api/tip",
+    "/api/blocks",
+    "/api/peers",
+    "/api/mempool",
+];
 
 pub type NotifyTx = Arc<dyn Fn(Transaction) + Send + Sync>;
 pub type NotifyBlock = Arc<dyn Fn(Block) + Send + Sync>;
 pub type NotifyPeer = Arc<dyn Fn(PeerRecord) + Send + Sync>;
+
+/// Use an explicit token when supplied; otherwise read or create a random
+/// 256-bit token in the node data directory. The file is mode 0600 on Unix.
+pub fn resolve_rpc_token(data_dir: &Path, explicit: Option<&str>) -> Result<String> {
+    if let Some(token) = explicit {
+        let token = token.trim();
+        if token.is_empty() {
+            bail!("RPC token cannot be empty");
+        }
+        return Ok(token.to_string());
+    }
+    fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
+    let path = data_dir.join(RPC_TOKEN_FILE);
+    if path.exists() {
+        let token =
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let token = token.trim().to_string();
+        if !token.is_empty() {
+            return Ok(token);
+        }
+        bail!("empty RPC token in {}", path.display());
+    }
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let token = hex::encode(bytes);
+    fs::write(&path, format!("{token}\n"))
+        .with_context(|| format!("writing {}", path.display()))?;
+    restrict_token_file(&path)?;
+    Ok(token)
+}
+
+#[cfg(unix)]
+fn restrict_token_file(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("securing {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn restrict_token_file(_path: &Path) -> Result<()> {
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct RpcContext {
@@ -38,6 +92,7 @@ pub struct RpcContext {
     pub clearnet: Option<String>,
     pub seeds_path: Option<PathBuf>,
     pub default_seeds_path: Option<PathBuf>,
+    token: String,
     on_tx: NotifyTx,
     on_block: NotifyBlock,
     on_peer: NotifyPeer,
@@ -65,6 +120,7 @@ impl RpcContext {
             clearnet: None,
             seeds_path: None,
             default_seeds_path: None,
+            token: String::new(),
             on_tx: Arc::new(|_| {}),
             on_block: Arc::new(|_| {}),
             on_peer: Arc::new(|_| {}),
@@ -91,6 +147,11 @@ impl RpcContext {
         self
     }
 
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = token.into();
+        self
+    }
+
     pub fn with_callbacks(
         mut self,
         on_tx: NotifyTx,
@@ -105,8 +166,11 @@ impl RpcContext {
 }
 
 pub fn serve(context: RpcContext, address: &str) -> Result<()> {
+    if context.token.is_empty() {
+        bail!("RPC token is required; pass --rpc-token or keep rpc-token in the data directory");
+    }
     let listener = TcpListener::bind(address)?;
-    tracing::info!("RPC listening on http://{address}");
+    tracing::info!("authenticated RPC listening on http://{address}");
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
@@ -130,18 +194,34 @@ fn handle_stream(stream: TcpStream, context: RpcContext) -> Result<()> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
     let target = parts.next().unwrap_or("/").to_string();
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
 
+    let mut headers = HashMap::new();
     let mut content_length = 0usize;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            content_length = value.trim().parse().unwrap_or(0);
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim().to_string();
+        if name == "content-length" {
+            content_length = value.parse().unwrap_or(0);
         }
+        headers.insert(name, value);
+    }
+
+    if requires_token(&method, path) && !token_matches(&context, &headers) {
+        write_response(
+            reader.get_mut(),
+            401,
+            "application/json",
+            &json!({ "error": "RPC token required or invalid" }).to_string(),
+        )?;
+        return Ok(());
     }
     if content_length > 16 * 1024 * 1024 {
         bail!("request body too large");
@@ -149,21 +229,45 @@ fn handle_stream(stream: TcpStream, context: RpcContext) -> Result<()> {
     let mut body = vec![0u8; content_length];
     reader.read_exact(&mut body)?;
 
-    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     let (status, content_type, payload) = route(&context, &method, path, query, &body);
+    write_response(reader.get_mut(), status, content_type, &payload)
+}
+
+fn requires_token(method: &str, path: &str) -> bool {
+    path.starts_with("/api/") && (method != "GET" || !PUBLIC_GET.contains(&path))
+}
+
+fn token_matches(context: &RpcContext, headers: &HashMap<String, String>) -> bool {
+    let supplied = headers
+        .get("authorization")
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+        })
+        .or_else(|| headers.get("x-svc-token").map(String::as_str));
+    supplied == Some(context.token.as_str())
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    payload: &str,
+) -> Result<()> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         _ => "Internal Server Error",
     };
     let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        payload.len(),
-        payload
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
     );
-    reader.get_mut().write_all(response.as_bytes())?;
+    stream.write_all(response.as_bytes())?;
     Ok(())
 }
 
@@ -278,7 +382,6 @@ fn status_json(context: &RpcContext) -> Result<Value> {
         "dht": context.dht.lock().unwrap().len(),
         "miner": miner,
         "fee_policy": "block_miner",
-        "creator_address": tx::CREATOR_ADDRESS,
         "fee_basis_points": tx::FEE_BASIS_POINTS,
         "mempool": context.mempool.lock().unwrap().len(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -587,12 +690,18 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Minimal synchronous HTTP client for the CLI binaries.
-pub fn call(address: &str, method: &str, path: &str, body: Option<&str>) -> Result<Value> {
+pub fn call(
+    address: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<Value> {
     let mut stream = TcpStream::connect(address)
         .map_err(|error| anyhow!("cannot reach node at {address}: {error}"))?;
     let payload = body.unwrap_or("");
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
     stream.write_all(request.as_bytes())?;
@@ -635,8 +744,8 @@ mod tests {
 
     #[test]
     fn next_nonce_accounts_for_pending_transactions() {
-        let from = format!("svc1{}", "a".repeat(64));
-        let to = format!("svc1{}", "b".repeat(64));
+        let from = format!("svc1{}", "a".repeat(128));
+        let to = format!("svc1{}", "b".repeat(128));
         let tx = |nonce| -> Transaction {
             serde_json::from_value(json!({
                 "from": from,
@@ -674,5 +783,49 @@ mod tests {
         assert_eq!(activity[0]["block"], 0);
         assert_eq!(activity[0]["coinbase"], true);
         assert_eq!(activity[0]["pending"], false);
+    }
+
+    #[test]
+    fn dashboard_reads_are_public_but_state_changes_are_not() {
+        assert!(!requires_token("GET", "/api/status"));
+        assert!(!requires_token("GET", "/api/mempool"));
+        assert!(requires_token("GET", "/api/balance?address=svc1"));
+        assert!(requires_token("POST", "/api/tx"));
+        assert!(requires_token("POST", "/api/peers"));
+        assert!(!requires_token("GET", "/app.js"));
+    }
+
+    #[test]
+    fn token_is_read_from_bearer_or_header() {
+        let context = RpcContext::new(
+            Arc::new(Mutex::new(Chain::new())),
+            Arc::new(Mutex::new(PeerStore::new(None))),
+            Arc::new(Mutex::new(Dht::new(20))),
+            Arc::new(Mutex::new(Vec::new())),
+            format!("{}.onion", "a".repeat(56)),
+            80,
+            "key".into(),
+        )
+        .with_token("secret");
+        let bearer = HashMap::from([("authorization".into(), "Bearer secret".into())]);
+        let header = HashMap::from([("x-svc-token".into(), "secret".into())]);
+        let wrong = HashMap::from([("authorization".into(), "Bearer nope".into())]);
+        assert!(token_matches(&context, &bearer));
+        assert!(token_matches(&context, &header));
+        assert!(!token_matches(&context, &wrong));
+        assert!(!token_matches(&context, &HashMap::new()));
+    }
+
+    #[test]
+    fn rpc_token_file_is_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = resolve_rpc_token(dir.path(), None).unwrap();
+        let second = resolve_rpc_token(dir.path(), None).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 64);
+        assert_eq!(
+            resolve_rpc_token(dir.path(), Some("chosen")).unwrap(),
+            "chosen"
+        );
     }
 }

@@ -1,4 +1,4 @@
-# Wire protocol and RPC
+# Wire protocol and RPC (`svc-v2`)
 
 ## Transport
 
@@ -6,37 +6,86 @@ Peer traffic runs over either Arti onion-service streams or ordinary clearnet
 TCP. An onion identity is `<56-char-base32>.onion:80`; a clearnet identity is a
 validated IPv4, bracketed IPv6, or DNS hostname with a non-zero port. Frames are
 newline-delimited UTF-8 JSON, maximum 4 MiB. Both ends may send at any time.
-Protocol version is **4**; v4 adds signed clearnet endpoints and keeps the
-pending-nonce/replace-by-fee rules, rounded-up minimum fees, editable default
-seed roster and full peer-list gossip from v3. Do not mix v3 and v4 peers.
+A node listens for clearnet peers on `0.0.0.0:9411` by default and signs a record
+for the detected default-route IPv4 address; `--no-clearnet` disables it. The
+JSON RPC remains bound to `127.0.0.1` and is not part of the peer transport.
 
-## Peer messages
+Protocol version is **2**. It uses SHA-512 consensus hashes, P-521 ECDSA over
+full SHA-512 digests, fresh `svc-v2` genesis, signed onion/clearnet endpoints,
+pending-nonce/replace-by-fee rules, rounded-up minimum fees, an editable default
+seed roster and full peer-list gossip. Do not mix v2 peers with the retired
+`svc-tor-v1` or `svc-v1` networks.
+
+## Cryptography and versioning
+
+`svc-v2` uses P-521 ECDSA with full SHA-512 prehashes. Unlike the old P-256
+build, no digest is truncated.
+
+| Item | Encoding |
+| --- | --- |
+| Curve | NIST P-521 (secp521r1) |
+| Public key | compressed SEC1, 67 bytes (134 hex chars) |
+| Signature | compact fixed-width ECDSA, 132 bytes (264 hex chars) |
+| Address | `svc1` + SHA-512(compressed public key), 128 hex chars |
+| Transaction id / prehash | SHA-512 over the canonical fields; signatures sign `SHA-512("SVC-SIGN-v2" \| canonical(tx))` |
+| Message prehash | `SHA-512("SVC-MESSAGE-v2" \| message)` |
+| Peer-record prehash | `SHA-512("SVC-PEER-v2" \| canonical(record))` |
+| Block id | `SHA-512("SVC-BLOCK-v2" \| block fields)` |
+
+The network id `svc-v2`, wire protocol **2**, wallet file version **3** and node
+identity file version **2** are bumped together. Old chains, wallets, node
+identities and peer records are rejected rather than migrated.
+
+## The big picture
+
+No node has authority. A new node does only five things:
+
+| Step | Plain-language job | Messages |
+| --- | --- | --- |
+| Meet | Paste one peer address, or use the bundled editable hint list. | endpoint string |
+| Verify | Both sides show a self-signed identity card and the same genesis hash. | `hello`, `error` |
+| Learn peers | Swap known-peer lists and store signed records in an XOR address book. | `peers`, `dht_put`, `dht_get`, `dht_data` |
+| Sync | Compare a short block list, then download only the missing blocks. | `manifest`, `have`, `request`, `piece` |
+| Trade | Broadcast new transfers; a snapshot repairs peers that were offline. | `tx`, `mempool` |
+
+`ping`/`pong` keep idle connections honest. Everything received is validated
+locally: signatures, genesis, block hashes, balances, nonces and fees. Seeds are
+hints, never rulers.
+
+## Message reference (grouped by job)
 
 ```jsonc
-{"type":"hello","version":4,"peer":{ /* PeerRecord */ },"genesis":"<hex>"}
-{"type":"peers","peers":[ /* PeerRecord… */ ],"hops":0}
-{"type":"dht_put","records":[ /* PeerRecord… */ ],"hops":0}
-{"type":"dht_get","target":"<32-byte hex key>"}
-{"type":"dht_data","records":[ /* PeerRecord… */ ]}
+// Verify — identity card + network choice
+{"type":"hello","version":2,"peer":{ /* PeerRecord */ },"genesis":"<128-hex-char SHA-512>"}
+{"type":"error","message":"…"}
 {"type":"ping","nonce":123}
 {"type":"pong","nonce":123}
+
+// Learn peers — gossip + XOR address book
+{"type":"peers","peers":[ /* PeerRecord… */ ],"hops":0}
+{"type":"dht_put","records":[ /* PeerRecord… */ ],"hops":0}
+{"type":"dht_get","target":"<64-byte hex key>"}
+{"type":"dht_data","records":[ /* PeerRecord… */ ]}
+
+// Sync — short block list, then only missing blocks
 {"type":"manifest","genesis":"…","tip":"…","height":42,"pieces":["…"],"infohash":"…"}
 {"type":"have","height":42,"hashes":["<tip hash>"]}
 {"type":"request","index":43}
 {"type":"piece","index":43,"data":"<base64 block JSON>"}
+
+// Trade — signed transfers and snapshot repair
 {"type":"tx","from":"svc1…","to":"svc1…","amount":1,"fee":0,"nonce":0,"timestamp":0,"public_key":"…","signature":"…"}
 {"type":"mempool","txs":[ /* Transaction… */ ]}
-{"type":"error","message":"…"}
 ```
 
 `PeerRecord` (all fields besides the signature are signed):
 
 ```jsonc
 {
-  "onion":"abc…onion","port":80,"host":"","height":42,"tip":"<hex>",
-  "last_seen":1760000000,"version":4,
-  "public_key":"<compressed SEC1 P-256 key>",
-  "signature":"<64-byte compact ECDSA signature>",
+  "onion":"abc…onion","port":80,"host":"","height":42,"tip":"<128 hex chars>",
+  "last_seen":1760000000,"version":2,
+  "public_key":"<compressed SEC1 P-521 key>",
+  "signature":"<132-byte compact ECDSA signature>",
   "miner_address":"svc1…"
 }
 ```
@@ -45,9 +94,10 @@ For a clearnet peer, `onion` is empty and `host` contains the IPv4 address, IPv6
 address (without brackets) or DNS name; `port` is the TCP listener port. The
 signature covers
 `SVC-NODE-v2|transport|endpoint_host|port|height|tip|last_seen|version|public_key|miner_address`
-hashed with SHA3-256, where `transport` is `onion` or `clearnet`. Unsigned or
-invalid-endpoint records are rejected by `hello`, gossip and the DHT. A node with
-both transports publishes two signed records under the same node identity.
+hashed with full SHA-512 (P-521 accepts the full 64-byte digest without
+truncation). Unsigned or invalid-endpoint records are rejected by `hello`,
+gossip and the DHT. A node with both transports publishes two signed records
+under the same node identity.
 
 ### Handshake
 
@@ -62,22 +112,22 @@ both transports publishes two signed records under the same node identity.
 - `peers` batches are merged and re-broadcast with `hops + 1` (limit 6).
 - `dht_put` stores records for which fewer than `k - 1` closer nodes are known
   and forwards them toward closer nodes (limit 4 hops).
-- `dht_get` asks for the `k = 20` closest records to a SHA3/XOR key; `dht_data`
-  returns them. Random lookups every 35 seconds discover nodes outside the
-  current neighborhood.
-- `seeds.default.txt` is an I2P-style bundled, editable first-contact roster
-  (currently the creator onion). `--bootstrap`, `seeds.txt` and
-  `--no-default-seeds` add to, replace, or disable it. Lines may be onion or
-  clearnet endpoints. Seeds have no consensus authority and are not stored in
-  the DHT unless their owner publishes a record.
-- Every node shares its bounded known-peer roster in `Peers` messages on each
+- `dht_get` asks for the `k = 20` closest records to a SHA-512/XOR key;
+  `dht_data` returns them. Random lookups every 35 seconds discover nodes
+  outside the current neighborhood.
+- `seeds.default.txt` is a bundled, editable first-contact roster. The `svc-v2`
+  template is empty so it cannot point at retired testnet peers; add one onion
+  or clearnet endpoint you trust, or use `--bootstrap`. `seeds.txt` and
+  `--no-default-seeds` add to or disable the roster. Seeds have no consensus
+  authority and are not stored in the DHT unless their owner publishes a record.
+- Every node shares its bounded known-peer roster in `peers` messages on each
   handshake and every 5-second maintenance tick, not only its own record.
 
 ### Piece and transaction sync
 
 - `request(index)` is answered with `piece(index, data)` if the block exists.
-- The receiver verifies the contiguous height, the hash from the sender's
-  manifest and full block validation before appending.
+- The receiver verifies the contiguous height, the SHA-512 hash from the
+  sender's manifest and full block validation before appending.
 - New signed transactions are broadcast as `tx`; `mempool` snapshots in the
   handshake repair knowledge for peers that missed earlier broadcasts.
 - Mempool is capped at 4,096 entries. Duplicate ids and invalid nonces are
@@ -89,55 +139,65 @@ both transports publishes two signed records under the same node identity.
 
 ### Initial distribution
 
-The current testnet starts from the deterministic genesis block, then 36 reward
-blocks split 2:1 between two configured wallets: 24 blocks (1200 SVC) to the
-primary and 12 blocks (600 SVC) to the secondary. `--premine-share` expands
-weights into a fixed miner sequence, so the allocation is reproducible without
-a central distributor. Genesis keeps its protocol-defined address and reward.
+There is **no premine, preset allocation or automatic mining**. A new data
+directory starts with only the deterministic `svc-v2` genesis. Coins enter
+circulation when a user explicitly mines a block; the Bitcoin-style 100 SVC
+subsidy (halved every 210,000 blocks) and all included fees go to the miner
+address in that block. Total issuance is capped at 42,000,000 SVC; fees only
+redistribute existing coins.
 
 ### Fees
 
 The minimum/automatic fee is `ceil(amount / 1000)`, floor 1 base unit for a
 non-zero transfer. `check_transfer` rejects any lower fee, but higher fees are
 allowed. The confirming block credits all included fees to its `miner` address
-in addition to the 50 SVC coinbase; there is no privileged fee collector.
+in addition to the current block subsidy; there is no privileged fee collector.
 
 ## Local HTTP JSON RPC
 
-Default bind: `127.0.0.1:9400`. Browser dashboard at `/`.
+Default bind: `127.0.0.1:9400` only. Public nodes run with `--no-rpc` and expose
+only the P2P listener; see `PUBLIC_NODE_API_REMOVAL.md`. Browser dashboard at `/`.
 
-| Method | Path | Description |
+The node creates a random 256-bit token in `<data-dir>/rpc-token` (0600 on
+Unix). All state-changing or wallet-facing `/api/*` requests require
+`Authorization: Bearer <token>` or `X-SVC-Token: <token>`. Only the read-only
+dashboard endpoints (`/api/status`, `/api/tip`, `/api/blocks`, `/api/peers`,
+`/api/mempool`) and static files are public. `svc-node`, `svc-wallet`,
+`svc-miner` and `svc-gui` read the token from `--data-dir` / `--rpc-data-dir`
+or accept `--rpc-token`.
+
+| Method | Path | Auth |
 | --- | --- | --- |
-| GET | `/api/status` | identity, height, bits, peers, DHT count, mempool, miner, fee policy |
-| GET | `/api/tip` | tip height/hash/bits and next difficulty |
-| GET | `/api/identity` | primary endpoint, transport, identity key, DHT key |
-| GET | `/api/manifest` | current torrent-style manifest |
-| GET | `/api/blocks?from=0&count=50` | block summaries (max 500) |
-| GET | `/api/block?index=N` | full block JSON |
-| GET | `/api/template?miner=svc1…` | unsigned mining template |
-| GET | `/api/peers` | known peer records |
-| GET | `/api/dht` | signed directory records |
-| GET | `/api/seeds` | active first-contact rosters (default + user) |
-| GET | `/api/mempool` | pending transactions (with computed ids) |
-| GET | `/api/balance?address=svc1…` | balance, confirmed nonce, `pending_nonce`, fee policy |
-| GET | `/api/activity?address=svc1…,svc1…` | confirmed + pending transactions for one or more addresses, newest first |
-| POST | `/api/tx` | submit signed transaction JSON |
-| POST | `/api/block` | submit mined block JSON |
-| POST | `/api/peers` | `{"endpoint":"<onion>:80"}` or `{"endpoint":"host:port"}` (also saved to `seeds.txt`) |
-| GET | `/api/help` | endpoint list |
+| GET | `/api/status` | public |
+| GET | `/api/tip` | public |
+| GET | `/api/identity` | token |
+| GET | `/api/manifest` | token |
+| GET | `/api/blocks?from=0&count=50` | public (max 500) |
+| GET | `/api/block?index=N` | token |
+| GET | `/api/template?miner=svc1…` | token |
+| GET | `/api/peers` | public |
+| GET | `/api/dht` | token |
+| GET | `/api/seeds` | token |
+| GET | `/api/mempool` | public |
+| GET | `/api/balance?address=svc1…` | token |
+| GET | `/api/activity?address=svc1…,svc1…` | token |
+| POST | `/api/tx` | token |
+| POST | `/api/block` | token |
+| POST | `/api/peers` | token |
+| GET | `/api/help` | token |
 
-Errors are HTTP 400 with `{"error":"…"}`. Body limit: 16 MiB.
+Errors are HTTP 400 for invalid requests, 401 for missing/invalid token.
+Body limit: 16 MiB.
 
 ## CLI examples
 
 ```bash
-svc-node --data-dir data/a --rpc 127.0.0.1:9400 --miner <primary> --premine 36 \
-  --premine-share <primary>:2 --premine-share <secondary>:1
-svc-node --data-dir data/b --rpc 127.0.0.1:9401 --bootstrap <a-onion>:80
-svc-node --data-dir data/c --rpc 127.0.0.1:9402 --clearnet 203.0.113.7:9401 \
-  --clearnet-bind 0.0.0.0:9401 --bootstrap <a-clearnet>:9401
-svc-node --data-dir data/d --rpc 127.0.0.1:9403 --no-default-seeds
-svc-wallet --wallet-dir /home/user/home new --name alice
-svc-miner mine --address <svc1…> --node 127.0.0.1:9400 --blocks 1
+svc-node --data-dir data/v2 --rpc 127.0.0.1:9400
+svc-node --data-dir data/v2b --rpc 127.0.0.1:9401 --bootstrap <a-onion>:80
+svc-node --data-dir data/v2c --rpc 127.0.0.1:9402 --clearnet 203.0.113.7:9411 \
+  --clearnet-bind 0.0.0.0:9411 --bootstrap <a-clearnet>:9411
+svc-node --data-dir data/v2d --rpc 127.0.0.1:9403 --no-default-seeds
+svc-wallet --wallet-dir data/wallet-v2 --rpc-data-dir data/v2 new --name alice
+svc-miner --data-dir data/v2 mine --address <svc1…> --node 127.0.0.1:9400 --blocks 1
 svc-gui
 ```

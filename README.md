@@ -1,29 +1,34 @@
-# SaveCoins (SVC) — Rust / Arti testnet
+# SaveCoins (SVC) — P-521/SHA-512 early beta
 
-> **Prototype, not a production system.** Test coins without market value or
-> backing, no audited cryptography, no Sybil/Eclipse protection.
+> **Early beta, not a production launch.** This build removes the old testnet
+> shortcuts (premine, auto-mining, demo allocation), but the consensus and
+> cryptography are still unaudited. Coins have no value. Do not store real value.
 
 This is a complete Rust rewrite. The legacy C# sources, binaries and chain data
-were removed from this directory. The Rust node starts from a deterministic
-fresh genesis block (`svc-tor-v1`); it never reads or migrates legacy data.
+were removed from this directory. The current `svc-v2` network starts from a
+clean deterministic genesis and **never reads or migrates** an `svc-tor-v1` or
+`svc-v1` chain or wallet. Old data directories and wallet files are intentionally
+incompatible.
 
 See [`PROJECT.md`](PROJECT.md) for a short project description,
-[`docs/WHITEPAPER.md`](docs/WHITEPAPER.md) for the research paper with code
-samples, and [`docs/PUBLISH.md`](docs/PUBLISH.md) for the publication plan and
-remaining work before a real launch.
+[`ARCHITECTURE.md`](ARCHITECTURE.md) for internals,
+[`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the wire/RPC format, and
+[`docs/PUBLISH.md`](docs/PUBLISH.md) for launch tasks that are still open.
+`docs/WHITEPAPER.md` is an older research draft and still describes the retired
+testnet rules; treat the code and this README as authoritative for `svc-v2`.
 
 ## What is here
 
 | Component | Implementation |
 | --- | --- |
-| Transport | embedded **Arti** v3 onion services plus optional clearnet TCP, no external Tor process or proxy |
+| Transport | embedded **Arti** v3 onion services plus a public clearnet TCP listener |
 | Peer discovery | signed peer records in an I2P-style **distributed directory (DHT)**, plus gossip |
-| First contact | I2P-style editable `seeds.default.txt` roster, plus `--bootstrap`/`seeds.txt`; disable with `--no-default-seeds` |
+| First contact | editable `seeds.default.txt` roster plus `--bootstrap` / `seeds.txt`; disable with `--no-default-seeds` |
 | Chain sync | torrent-style manifest / have / request / piece over onion or clearnet streams |
-| Consensus | SHA3-256, account + nonce state, P-256 ECDSA, PoW difficulty 8–24 bits |
-| Storage | `chain.jsonl` (replayed on every start), `peers.json`, `dht.json`, `node-id.json` |
-| Wallets | encrypted or plain P-256 key files, local signing only |
-| GUI | native **egui/eframe** desktop app plus a browser dashboard served by the node |
+| Consensus | SHA-512 hashes, account + nonce state, P-521 ECDSA over full SHA-512, PoW difficulty 8–24 bits |
+| Wallets | P-521 key files, encrypted with PBKDF2-HMAC-SHA512 + AES-256-GCM; session-only decrypted keys |
+| GUI | native **egui/eframe** desktop app plus a read-only browser dashboard |
+| RPC | loopback-only JSON RPC with a required bearer token |
 
 ## Requirements
 
@@ -41,18 +46,36 @@ cargo build --release
 
 Binaries: `svc-node`, `svc-wallet`, `svc-miner`, `svc-gui`.
 
+## Fresh chain and wallets
+
+There is no premine, no initial allocation and no automatic mining. A new data
+directory contains only the deterministic genesis block. Coins enter circulation
+only when a miner explicitly mines a block and earns the Bitcoin-style 100 SVC
+coinbase, halved every 210,000 blocks. The schedule has a hard cap of
+**42,000,000 SVC** (twice Bitcoin's 21 million).
+
+Archive or delete old `svc-tor-v1` and `svc-v1` data before starting. `svc-v2`
+uses 64-byte SHA-512 hashes, P-521 ECDSA over full SHA-512 digests and
+128-hex-character addresses, so old chains, wallets and node identities cannot
+be mixed in. Wallet files use version 3 with PBKDF2-HMAC-SHA512; older versions
+are rejected.
+
 ## Run a node
 
 ```bash
 ./target/release/svc-node --data-dir data/node1 --rpc 127.0.0.1:9400
 ```
 
+On first start the node writes a random 256-bit token to
+`data/node1/rpc-token` (mode `0600` on Unix) and logs its path. Every CLI and the
+GUI read that file automatically. Override it with `--rpc-token <token>` when
+connecting to a node with a different data directory.
+
 The node prints its v3 `.onion` address. Share `<onion>:80` with another person
-out of band (QR code, chat, forum). A node can also advertise a clearnet TCP
-endpoint in addition to its onion service. New nodes also start from the bundled
-`seeds.default.txt` roster — an I2P-style reseed hint, not an authority. Once
-connected, the node publishes its **signed peer record** into nearby nodes'
-DHTs and gossips its whole known peer list to every neighbor every 5 seconds.
+out of band. By default it also opens a clearnet peer listener on
+`0.0.0.0:9411` and advertises the detected default-route IPv4 address in a
+second signed record. JSON RPC stays bound to `127.0.0.1`; only peer traffic uses
+the public interface.
 
 ```bash
 ./target/release/svc-node --data-dir data/node2 --rpc 127.0.0.1:9401 \
@@ -60,11 +83,10 @@ DHTs and gossips its whole known peer list to every neighbor every 5 seconds.
 ```
 
 `--bootstrap` is repeatable and is saved to `<data-dir>/seeds.txt`. The bundled
-roster is copied to `<data-dir>/seeds.default.txt` on first run; edit it to add
-independent peers or use `--no-default-seeds` to skip it. Onion addresses are
-unguessable, so at least one reachable hint is needed before DHT/gossip
-autodiscovery takes over. `--no-tor` disables Tor for local RPC/mining tests.
-Clearnet bootstrap works the same way:
+roster template is copied to `<data-dir>/seeds.default.txt` on first run; it is
+empty for `svc-v2`, so edit it or use `--bootstrap` to add peers you trust.
+`--no-default-seeds` skips it entirely. `--no-tor` disables
+Tor for local RPC/mining tests. Clearnet bootstrap works the same way:
 
 ```bash
 svc-node --data-dir data/node3 --rpc 127.0.0.1:9402 \
@@ -72,40 +94,39 @@ svc-node --data-dir data/node3 --rpc 127.0.0.1:9402 \
   --bootstrap <other-clearnet-host>:<port> --no-default-seeds
 ```
 
-`--clearnet` is the signed endpoint advertised to peers; `--clearnet-bind` is
-optional when the listener can bind to the advertised address. Both onion and
+`--clearnet` overrides the detected endpoint with a public IP or DNS name;
+`--clearnet-bind` overrides the listener address and also sets the advertised
+port when no `--clearnet` is given. `--clearnet-port` changes the automatic port
+(default `9411`). Use `--no-clearnet` for onion-only operation. Both onion and
 clearnet endpoints are accepted by `--bootstrap`, `seeds.txt`, the GUI Add-peer
 field and `POST /api/peers`.
 
-### Distributed initial chain
+If you are behind NAT, forward `--clearnet-port` and pass your public IP/DNS
+name with `--clearnet` so peers can dial it.
 
-Genesis is followed by 36 premined reward blocks. Their rewards are split 2:1
-between two initial wallets: 24 blocks (1200 SVC) and 12 blocks (600 SVC). Each
-block still carries the 50 SVC coinbase; the genesis block keeps its
-deterministic protocol address. To rebuild a fresh chain with that allocation:
+## RPC authentication
+
+The local HTTP JSON RPC requires `Authorization: Bearer <token>` (or
+`X-SVC-Token`) for every `/api/*` endpoint that changes state or exposes wallet
+data. Only the read-only endpoints used by the bundled dashboard
+(`/api/status`, `/api/tip`, `/api/blocks`, `/api/peers`, `/api/mempool`) and the
+static dashboard files are public.
+
+The RPC bind is loopback-only. Public nodes should run with `--no-rpc` and expose
+only the P2P listener; see `docs/PUBLIC_NODE_API_REMOVAL.md`.
+
+The node creates the token file; the CLI tools and GUI find it via their data
+directory options:
 
 ```bash
-./target/release/svc-node --data-dir data/node1 --rpc 127.0.0.1:9400 \
-  --miner <primary-svc1...> --premine 36 \
-  --premine-share <primary-svc1...>:2 \
-  --premine-share <secondary-svc1...>:1
+svc-node status --data-dir data/node1
+svc-miner tip --data-dir data/node1 --node 127.0.0.1:9400
+svc-wallet --wallet-dir data/wallet1 --rpc-data-dir data/node1 balance --name alice
 ```
 
-`--premine-share ADDRESS:PARTS` is repeatable and deterministic: shares are
-expanded into a fixed miner sequence (`A,A,B,A,A,B,...` for 2:1). Premining only
-adds blocks below the requested height, so restarting never rewrites the chain.
-The primary address is included in the signed peer record and published to
-peers. The current published node uses:
-
-- onion: `mup6lub7lvym4vjjcd64wuwgcq3kzrsp2eae6xao6v5sutynyhjckeqd.onion:80`
-- primary: `/home/user/home/bitcoin.json` → `svc14f37a0cd9a951f302ebee735c10c2ec821c01d9b66ff649025b1e9a4b2b9a689` (1200 SVC)
-- secondary: `/home/user/home/newcoin.json` → `svc11e1e7c404a8daabfdde5365e9f0d2d6768eda8c2c0de56934e073db0c995a8d3` (600 SVC)
-
-Peers that connect download the whole chain piece by piece.
+Use `--rpc-token` on any of them to override the file.
 
 ## GUI
-
-### Native desktop app
 
 ```bash
 ./target/release/svc-gui
@@ -113,72 +134,79 @@ Peers that connect download the whole chain piece by piece.
 
 The GUI connects to `127.0.0.1:9400` if a node is already running. If not, it
 starts `svc-node` from the directory next to the GUI binary, uses
-`data/node-gui` for its data, premines 36 blocks 2:1 into the `bitcoin` and
-`newcoin` wallets in `~/home` when present, and waits for RPC before showing the
-window. Useful flags:
+`data/node-gui` for its data and token, and waits for RPC before showing the
+window. The auto-started node's console output is mirrored to the GUI's terminal
+and to `data/node-gui/gui-node.log`; the Overview tab also shows the last 30
+lines. Useful flags:
 
 ```bash
 svc-gui --rpc 127.0.0.1:9401 --data-dir data/other \
   --wallet-dir /path/to/wallets --node-bin /path/to/svc-node
+svc-gui --rpc-token <token>     # connect to a node with a different token
 svc-gui --clearnet 203.0.113.7:9402 --clearnet-bind 0.0.0.0:9402
-svc-gui --no-auto-node   # only connect to an already running node
-svc-gui --no-auto-mine   # do not mine in the background
-svc-gui --mine-interval 60 # one idle block per minute at most
+svc-gui --clearnet-port 9405    # change the auto-detected listener port
+svc-gui --no-clearnet           # keep the auto-started node onion-only
+svc-gui --no-auto-node          # only connect to an already running node
 ```
 
 The window has five tabs:
 
-- **Overview** — height, tip, difficulty, peers, DHT size, primary endpoint,
-  published miner address; one-click copy of the endpoint.
+- **Overview** — height, tip, difficulty, peers, DHT size, copyable LAN/clearnet
+  and Tor/onion endpoints, RPC address, published miner address, and a bounded
+  tail of the auto-started node's log.
 - **Network** — first-contact seeds, known/gossiped peers, signed DHT records,
   and an Add-peer field for onion or clearnet endpoints.
-- **Wallets** — all local wallets with balances/nonces synced from the node,
-  a Receive panel (full address, copy address, `svc:` payment URI), recent
-  confirmed and pending transactions, a local-wallet recipient picker, and
-  sign/broadcast transfers.
-- **Miner** — reward address, automatic mining pause/resume, a bounded
-  "Mine 1 block" / "Mine 36 blocks" batch, mining notice, chain progress and
-  recent blocks.
+- **Wallets** — local wallets with balances/nonces synced from the node,
+  encrypted-wallet creation with password confirmation, an unlock prompt and
+  session lock, controls to add/change/remove a password, a Receive panel,
+  transaction history, a recipient picker and sign/broadcast transfers.
+- **Miner** — reward address and explicit batch buttons. Nothing mines until you
+  press a button.
 - **Chain** — recent blocks and the live mempool.
 
 Wallet keys stay inside the GUI process; only signed transactions go to the
-node. Balances, nonces and history are synced from the node's replayed chain
-every two seconds via `/api/balance` and `/api/activity`.
+node. Encrypted wallets are unlocked with a masked password prompt; the decrypted
+key is held only for the current GUI session and can be locked again at any time.
+Balances, nonces and history are synced from the node's replayed chain every two
+seconds via authenticated `/api/balance` and `/api/activity`.
 
 ### Browser dashboard
 
-Open <http://127.0.0.1:9400/> while the node runs. It shows identity, peers,
-DHT records, blocks and mempool, and also has an Add-peer field.
+Open <http://127.0.0.1:9400/> while the node runs. It shows peers, blocks and
+mempool using only the public endpoints listed above. The Add-peer field needs
+the node's `rpc-token` pasted into the token box; all other dashboard data is
+read-only.
 
 ## Wallet CLI
 
 ```bash
-svc-wallet --wallet-dir /home/user/home new --name alice
-svc-wallet --wallet-dir /home/user/home new --name bob --password secret123
-svc-wallet --wallet-dir /home/user/home list
-svc-wallet --wallet-dir /home/user/home address --name alice
-svc-wallet --wallet-dir /home/user/home balance --name alice --node 127.0.0.1:9400
-svc-wallet --wallet-dir /home/user/home transfer --from alice --to <svc1...> \
-  --amount 1.5 --node 127.0.0.1:9400
+svc-wallet --wallet-dir data/wallet1 new --name alice
+svc-wallet --wallet-dir data/wallet1 new --name bob --password secret123
+svc-wallet --wallet-dir data/wallet1 list
+svc-wallet --wallet-dir data/wallet1 address --name alice
+svc-wallet --wallet-dir data/wallet1 --rpc-data-dir data/node1 balance --name alice
+svc-wallet --wallet-dir data/wallet1 --rpc-data-dir data/node1 transfer \
+  --from alice --to <svc1...> --amount 1.5
 ```
 
 Amounts are decimal SVC (`1 SVC = 10^8` base units). The fee is automatically
 calculated as 0.1 % of the amount, rounded up (minimum one unit), and is paid to
-the miner that confirms the transfer. Because every GUI auto-mines, fee income
-is distributed by work rather than to a fixed privileged address. Encrypted
-wallets use PBKDF2-HMAC-SHA256 (200k rounds) plus AES-256-GCM.
+the miner that confirms the transfer. Encrypted wallets use
+PBKDF2-HMAC-SHA512 (200k rounds) plus AES-256-GCM; the format is unaudited.
 
 ## Miner CLI
 
 ```bash
-svc-miner mine --address <svc1...> --node 127.0.0.1:9400 --blocks 5
-svc-miner mine --address <svc1...> --node 127.0.0.1:9400 --duration 3600
-svc-miner mine --address <svc1...> --node 127.0.0.1:9400 --loop
-svc-miner tip --node 127.0.0.1:9400
+svc-miner --data-dir data/node1 mine --address <svc1...> --node 127.0.0.1:9400 --blocks 5
+svc-miner --data-dir data/node1 mine --address <svc1...> --node 127.0.0.1:9400 --duration 3600
+svc-miner --data-dir data/node1 mine --address <svc1...> --node 127.0.0.1:9400 --loop
+svc-miner --data-dir data/node1 tip --node 127.0.0.1:9400
 ```
 
 The node builds a template from its mempool; the miner supplies proof of work
-and submits the block. Reward: 50 SVC per block.
+and submits the block. Reward: the current block subsidy (100 SVC initially,
+halved every 210,000 blocks) plus included fees, paid to the address you pass
+with `--address`.
 
 ## Transactions across nodes
 
@@ -188,32 +216,30 @@ and submits the block. Reward: 50 SVC per block.
   payments survive disconnects and reach nodes that joined later.
 - Miners pull templates from their local node; once a block arrives, its
   transactions are removed from the mempool and the chain is seeded to peers.
+- Nothing confirms a transfer until a miner explicitly mines a block.
 
 ## Chain rules (short)
 
-- Address: `svc1` + hex(SHA3-256(compressed P-256 public key)).
-- Transaction id: SHA3-256 over canonical fields; signature covers the same
-  canonical bytes with a domain prefix.
+- Address: `svc1` + hex(SHA-512(compressed P-521 public key)) — 128 hex chars.
+- Transaction id: SHA-512 over canonical fields. Signatures are P-521 ECDSA
+  over the full 64-byte SHA-512 digest, with no truncation.
 - Account state: `balance`, `nonce`; strict sequential nonces, no double spends.
-- Coinbase: exactly one per block, reward bound to miner address and height.
+- Coinbase: exactly one per block; subsidy starts at 100 SVC, halves every 210,000 blocks, and is bound to the miner address and height.
+- Supply: hard cap of 42,000,000 SVC total, reached by the halving schedule; transaction fees only redistribute existing coins.
 - Fork choice: first valid chain with strictly more blocks wins.
 - Full replay validation on startup; no trust in stored account state.
 
-See [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`docs/PROTOCOL.md`](docs/PROTOCOL.md)
-for details.
-
 ## Known limits
 
-- Prototype consensus: no cumulative-work fork choice, no Sybil/Eclipse protection.
+- Early-beta consensus: no cumulative-work fork choice, no Sybil/Eclipse protection.
 - DHT records are signed by their own node key, but identity is still only as
   strong as the onion address; record spam is bounded by store size and hop limit.
-- The bundled seed roster is only a first-contact hint; today it contains one
-  live peer, so add more independent onions for resilience. Onion addresses are
-  unguessable, so zero hints cannot be discovered. Per-peer fee splitting would
-  require Sybil-resistant identity or staking, which is not implemented.
-- Single-threaded CPU miner; difficulty is intentionally low for testnet use.
+- The bundled seed roster is only a first-contact hint. Add independent peers
+  for resilience; zero hints cannot be discovered.
+- Single-threaded CPU miner. Difficulty is not a security guarantee.
+- Wallet encryption and signature canonicalization are unaudited.
 - Arti descriptor downloads may be blocked by restrictive networks/sandboxes;
-  all sync logic is covered by in-process stream tests in that case.
+  sync logic is covered by in-process stream tests in that case.
 
 ## Tests
 

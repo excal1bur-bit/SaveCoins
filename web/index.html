@@ -8,8 +8,8 @@
 </head>
 <body>
   <header>
-    <h1>SaveCoins <span>svc-tor-v1</span></h1>
-    <p class="sub">Fresh testnet &middot; onion + clearnet peers &middot; torrent-style sync</p>
+    <h1>SaveCoins <span>svc-v2</span></h1>
+    <p class="sub">SHA-512 early beta &middot; onion + clearnet peers &middot; torrent-style sync</p>
   </header>
   <main>
     <section id="stats" class="cards"></section>
@@ -19,6 +19,7 @@
       <code id="endpoint">connecting…</code>
       <div class="row">
         <input id="peer-input" placeholder="other-node.onion:80 or 203.0.113.7:9401" spellcheck="false">
+        <input id="rpc-token" type="password" placeholder="rpc-token" spellcheck="false">
         <button id="add-peer">Add peer</button>
       </div>
       <p id="notice" class="notice"></p>

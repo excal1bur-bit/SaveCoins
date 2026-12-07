@@ -2,9 +2,11 @@
 //!
 //! The GUI talks to a local `svc-node` over its JSON RPC. Wallet keys never
 //! leave this process: transactions are signed here and submitted as signed
-//! JSON. Mining can be started and stopped without leaving the window.
+//! JSON. Password-encrypted wallets are decrypted only in memory for the current
+//! session. Mining can be started and stopped without leaving the window.
 
 use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,14 +17,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use eframe::egui;
-use savecoins::core::tx::{genesis_address, is_valid_address, minimum_fee};
+use savecoins::core::tx::{is_valid_address, minimum_fee};
 use savecoins::miner;
-use savecoins::node::rpc::{DEFAULT_RPC, call};
+use savecoins::node::rpc::{DEFAULT_RPC, call, resolve_rpc_token};
+use savecoins::node::service::DEFAULT_CLEARNET_PORT;
 use savecoins::wallet::{Wallet, format_amount, parse_amount};
 use serde_json::{Value, json};
 
 const TABS: [&str; 5] = ["Overview", "Network", "Wallets", "Miner", "Chain"];
-const AUTO_PREMINE: u64 = 36;
+const BLOCK_WINDOW: u64 = 50;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -33,15 +36,24 @@ struct GuiArgs {
     /// RPC address of the node to connect to
     #[arg(long = "rpc", alias = "node", default_value = DEFAULT_RPC)]
     node: String,
+    /// RPC bearer token (default: read/create <data-dir>/rpc-token)
+    #[arg(long)]
+    rpc_token: Option<String>,
     /// Data directory used when the GUI has to start its own node
     #[arg(long, default_value = "data/node-gui")]
     data_dir: PathBuf,
-    /// Clearnet endpoint advertised by an auto-started node
+    /// Clearnet endpoint advertised by an auto-started node (default: detected local IP)
     #[arg(long)]
     clearnet: Option<String>,
     /// Clearnet bind address when different from --clearnet
     #[arg(long)]
     clearnet_bind: Option<String>,
+    /// Port for the automatic public clearnet listener
+    #[arg(long, default_value_t = DEFAULT_CLEARNET_PORT)]
+    clearnet_port: u16,
+    /// Disable the automatic public clearnet listener for auto-started nodes
+    #[arg(long)]
+    no_clearnet: bool,
     /// Wallet directory (defaults to ~/home when it exists)
     #[arg(long)]
     wallet_dir: Option<PathBuf>,
@@ -51,12 +63,6 @@ struct GuiArgs {
     /// Do not start a node automatically when RPC is unreachable
     #[arg(long)]
     no_auto_node: bool,
-    /// Do not mine blocks in the background
-    #[arg(long)]
-    no_auto_mine: bool,
-    /// Minimum seconds between automatic blocks while the mempool is empty
-    #[arg(long, default_value_t = 30)]
-    mine_interval: u64,
 }
 
 #[derive(Clone, Default)]
@@ -70,39 +76,43 @@ struct Snapshot {
     mempool: Option<Value>,
     accounts: Option<Value>,
     activity: Option<Value>,
+    /// Bounded plain-text tail of the node log written by an auto-started node.
+    log: Option<String>,
     error: Option<String>,
 }
 
 struct App {
     rpc: String,
+    rpc_token: String,
     wallet_dir: PathBuf,
     data_dir: PathBuf,
     node_bin: PathBuf,
     clearnet: Option<String>,
     clearnet_bind: Option<String>,
+    clearnet_port: u16,
+    no_clearnet: bool,
     node_child: Option<Child>,
     node_pid: Option<u32>,
     auto_node: bool,
     next_start: Instant,
     snapshot: Arc<Mutex<Snapshot>>,
     fetching: Arc<AtomicBool>,
-    /// Automatic background mining is enabled.
-    mining: Arc<AtomicBool>,
-    /// Inverted stop flag passed to `miner::run` (true means stop now).
-    stop_mining: Arc<AtomicBool>,
-    /// One-shot request to mine immediately (e.g. after a transfer).
-    mine_now: Arc<AtomicBool>,
-    /// A bounded manual batch is running (auto-mining is paused meanwhile).
+    /// A bounded manual batch is running.
     manual_mining: Arc<AtomicBool>,
-    mine_interval: Duration,
     notice: Arc<Mutex<String>>,
     next_poll: Instant,
     tab: usize,
     new_name: String,
     new_password: String,
+    new_password_confirm: String,
     wallets: Vec<String>,
     selected: Option<String>,
+    /// Password typed for the selected wallet's unlock prompt.
     password: String,
+    /// Decrypted wallet held only for this GUI session.
+    unlocked: Option<(String, Wallet)>,
+    manage_password: String,
+    manage_password_confirm: String,
     recipient: Option<String>,
     to: String,
     amount: String,
@@ -134,6 +144,53 @@ fn local_node_binary(explicit: Option<PathBuf>) -> Result<PathBuf> {
         return Ok(sibling);
     }
     Ok(PathBuf::from("svc-node"))
+}
+
+/// Return the last `max_lines` lines of a log without reading it all into
+/// memory. If the byte window starts mid-line, that partial line is dropped.
+fn tail_lines(path: &Path, max_lines: usize, max_bytes: u64) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let length = file.metadata()?.len();
+    let start = length.saturating_sub(max_bytes);
+    let skip_partial = if start == 0 {
+        false
+    } else {
+        file.seek(SeekFrom::Start(start - 1))?;
+        let mut previous = [0u8; 1];
+        file.read_exact(&mut previous)?;
+        previous[0] != b'\n'
+    };
+    file.seek(SeekFrom::Start(start))?;
+    let mut lines = Vec::new();
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        if index == 0 && skip_partial {
+            continue;
+        }
+        lines.push(strip_ansi(&line?));
+    }
+    let first = lines.len().saturating_sub(max_lines);
+    Ok(lines[first..].join("\n"))
+}
+
+/// Node logs contain ANSI color codes even when redirected to a file.
+fn strip_ansi(line: &str) -> String {
+    let mut clean = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            clean.push(ch);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            for code in chars.by_ref() {
+                if code.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+    }
+    clean
 }
 
 /// Read wallet addresses straight from their files: addresses are public, so
@@ -190,14 +247,23 @@ fn miner_address(wallet_dir: &Path) -> Option<String> {
         .map(|(_, address)| address)
 }
 
-/// Default initial distribution: primary wallet gets two parts, secondary one
-/// part. A single wallet receives the whole premine.
-fn premine_shares(wallet_dir: &Path) -> Vec<(String, u64)> {
-    match initial_wallets(wallet_dir).as_slice() {
-        [] => Vec::new(),
-        [only] => vec![(only.1.clone(), 1)],
-        [primary, secondary, ..] => {
-            vec![(primary.1.clone(), 2), (secondary.1.clone(), 1)]
+#[derive(Clone, Copy)]
+struct ClearnetLaunch<'a> {
+    endpoint: Option<&'a str>,
+    bind: Option<&'a str>,
+    port: u16,
+    disabled: bool,
+}
+
+/// Copy an auto-started node's output to both its log file and the GUI's own
+/// terminal, so `./svc-gui` shows the same startup lines as `./svc-node`.
+fn mirror_node_output<R: Read + Send + 'static>(stream: R, log: Arc<Mutex<File>>, is_stderr: bool) {
+    for line in BufReader::new(stream).lines().map_while(Result::ok) {
+        let _ = writeln!(log.lock().unwrap(), "{line}");
+        if is_stderr {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
         }
     }
 }
@@ -206,48 +272,43 @@ fn premine_shares(wallet_dir: &Path) -> Vec<(String, u64)> {
 /// wait until its RPC accepts connections. This makes the GUI self-contained.
 fn ensure_node(
     rpc: &str,
+    token: &str,
     data_dir: &PathBuf,
     node_bin: &PathBuf,
-    wallet_dir: &Path,
-    clearnet: Option<&str>,
-    clearnet_bind: Option<&str>,
+    clearnet: &ClearnetLaunch<'_>,
 ) -> Result<Option<Child>> {
-    if call(rpc, "GET", "/api/status", None).is_ok() {
+    if call(rpc, token, "GET", "/api/status", None).is_ok() {
         return Ok(None);
     }
     fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
     let log_path = data_dir.join("gui-node.log");
-    let log =
-        File::create(&log_path).with_context(|| format!("creating {}", log_path.display()))?;
+    let log = Arc::new(Mutex::new(
+        File::create(&log_path).with_context(|| format!("creating {}", log_path.display()))?,
+    ));
     let mut command = Command::new(node_bin);
     command
         .arg("--data-dir")
         .arg(data_dir)
         .arg("--rpc")
-        .arg(rpc);
-    if let Some(endpoint) = clearnet {
+        .arg(rpc)
+        .arg("--rpc-token")
+        .arg(token);
+    if let Some(endpoint) = clearnet.endpoint {
         command.arg("--clearnet").arg(endpoint);
     }
-    if let Some(bind) = clearnet_bind {
+    if let Some(bind) = clearnet.bind {
         command.arg("--clearnet-bind").arg(bind);
     }
-    let shares = premine_shares(wallet_dir);
-    if let Some((primary, _)) = shares.first() {
-        command
-            .arg("--miner")
-            .arg(primary)
-            .arg("--premine")
-            .arg(AUTO_PREMINE.to_string());
-        for (address, parts) in &shares {
-            command
-                .arg("--premine-share")
-                .arg(format!("{address}:{parts}"));
-        }
+    command
+        .arg("--clearnet-port")
+        .arg(clearnet.port.to_string());
+    if clearnet.disabled {
+        command.arg("--no-clearnet");
     }
     command
         .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log));
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = command.spawn().with_context(|| {
         format!(
             "starting {} (see {})",
@@ -255,10 +316,18 @@ fn ensure_node(
             log_path.display()
         )
     })?;
+    if let Some(stdout) = child.stdout.take() {
+        let log = log.clone();
+        thread::spawn(move || mirror_node_output(stdout, log, false));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let log = log.clone();
+        thread::spawn(move || mirror_node_output(stderr, log, true));
+    }
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        if call(rpc, "GET", "/api/status", None).is_ok() {
+        if call(rpc, token, "GET", "/api/status", None).is_ok() {
             return Ok(Some(child));
         }
         if let Some(status) = child.try_wait()? {
@@ -273,16 +342,19 @@ fn ensure_node(
 }
 
 impl App {
-    fn new(args: GuiArgs, node_child: Option<Child>) -> Self {
+    fn new(args: GuiArgs, token: String, node_child: Option<Child>) -> Self {
         let auto_node = !args.no_auto_node;
         let rpc = args.node;
         let clearnet = args.clearnet.clone();
         let clearnet_bind = args.clearnet_bind.clone();
+        let clearnet_port = args.clearnet_port;
+        let no_clearnet = args.no_clearnet;
         let wallet_dir = args.wallet_dir.unwrap_or_else(default_wallet_dir);
         let wallets = Wallet::list(&wallet_dir).unwrap_or_default();
         let pid = node_child.as_ref().map(|child| child.id());
         Self {
             rpc: rpc.clone(),
+            rpc_token: token,
             wallet_dir: wallet_dir.clone(),
             data_dir: args.data_dir,
             node_bin: args.node_bin.unwrap_or_else(|| {
@@ -290,17 +362,15 @@ impl App {
             }),
             clearnet,
             clearnet_bind,
+            clearnet_port,
+            no_clearnet,
             node_child,
             node_pid: pid,
             auto_node,
             next_start: Instant::now() + Duration::from_secs(10),
             snapshot: Arc::new(Mutex::new(Snapshot::default())),
             fetching: Arc::new(AtomicBool::new(false)),
-            mining: Arc::new(AtomicBool::new(!args.no_auto_mine)),
-            stop_mining: Arc::new(AtomicBool::new(args.no_auto_mine)),
-            mine_now: Arc::new(AtomicBool::new(false)),
             manual_mining: Arc::new(AtomicBool::new(false)),
-            mine_interval: Duration::from_secs(args.mine_interval.max(1)),
             notice: Arc::new(Mutex::new(match pid {
                 Some(pid) => format!("Started local node (pid {pid}); connected to {rpc}"),
                 None => format!("Connected to running node at {rpc}"),
@@ -309,9 +379,13 @@ impl App {
             tab: 0,
             new_name: String::new(),
             new_password: String::new(),
+            new_password_confirm: String::new(),
             wallets,
             selected: None,
             password: String::new(),
+            unlocked: None,
+            manage_password: String::new(),
+            manage_password_confirm: String::new(),
             recipient: None,
             to: String::new(),
             amount: String::new(),
@@ -325,7 +399,7 @@ impl App {
     }
 
     /// Reward address reported by the connected node; local wallet fallback.
-    fn reward_address(&self) -> String {
+    fn reward_address(&self) -> Option<String> {
         let from_node = {
             let snapshot = self.snapshot.lock().unwrap();
             snapshot
@@ -336,9 +410,7 @@ impl App {
                 .filter(|address| is_valid_address(address))
                 .map(str::to_string)
         };
-        from_node
-            .or_else(|| miner_address(&self.wallet_dir))
-            .unwrap_or_else(genesis_address)
+        from_node.or_else(|| miner_address(&self.wallet_dir))
     }
 
     fn start_node(&mut self) {
@@ -347,13 +419,18 @@ impl App {
             return;
         }
         self.next_start = Instant::now() + Duration::from_secs(15);
+        let launch = ClearnetLaunch {
+            endpoint: self.clearnet.as_deref(),
+            bind: self.clearnet_bind.as_deref(),
+            port: self.clearnet_port,
+            disabled: self.no_clearnet,
+        };
         match ensure_node(
             &self.rpc,
+            &self.rpc_token,
             &self.data_dir,
             &self.node_bin,
-            &self.wallet_dir,
-            self.clearnet.as_deref(),
-            self.clearnet_bind.as_deref(),
+            &launch,
         ) {
             Ok(child) => {
                 self.node_pid = child.as_ref().map(|child| child.id());
@@ -374,6 +451,120 @@ impl App {
         {
             self.selected = self.wallets.first().cloned();
         }
+        if let Some(name) = &self.selected
+            && self
+                .unlocked
+                .as_ref()
+                .is_some_and(|(unlocked, _)| unlocked != name)
+        {
+            self.unlocked = None;
+            self.password.clear();
+        }
+    }
+
+    fn select_wallet(&mut self, name: String) {
+        if self.selected.as_deref() == Some(name.as_str()) {
+            return;
+        }
+        self.selected = Some(name);
+        self.unlocked = None;
+        self.password.clear();
+        self.manage_password.clear();
+        self.manage_password_confirm.clear();
+    }
+
+    /// Return a decrypted wallet for signing, unlocking it on demand.
+    fn wallet_for_signing(&mut self) -> Option<Wallet> {
+        let Some(name) = self.selected.clone() else {
+            self.notify("Create or select a wallet first");
+            return None;
+        };
+        if self
+            .unlocked
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == &name)
+        {
+            return self.unlocked.as_ref().map(|(_, wallet)| wallet.clone());
+        }
+        let password = (!self.password.is_empty()).then_some(self.password.as_str());
+        let wallet = match Wallet::load(&self.wallet_dir, &name, password) {
+            Ok(wallet) => wallet,
+            Err(error) => {
+                self.notify(format!("Could not unlock {name}: {error}"));
+                return None;
+            }
+        };
+        let was_encrypted = wallet.is_encrypted();
+        self.unlocked = Some((name.clone(), wallet.clone()));
+        self.password.clear();
+        if was_encrypted {
+            self.notify(format!("Unlocked wallet {name} for this session"));
+        }
+        Some(wallet)
+    }
+
+    fn unlock_wallet(&mut self) {
+        if self.wallet_for_signing().is_some() {
+            self.next_poll = Instant::now();
+        }
+    }
+
+    fn lock_wallet(&mut self) {
+        self.unlocked = None;
+        self.password.clear();
+        self.manage_password.clear();
+        self.manage_password_confirm.clear();
+        if let Some(name) = &self.selected {
+            self.notify(format!("Locked wallet {name}"));
+        }
+    }
+
+    /// Encrypt or re-password the selected wallet without sending keys to the node.
+    fn set_wallet_password(&mut self, password: &str) {
+        let Some(name) = self.selected.clone() else {
+            self.notify("Create or select a wallet first");
+            return;
+        };
+        if password.is_empty() {
+            self.notify("Enter a new password");
+            return;
+        }
+        if password != self.manage_password_confirm {
+            self.notify("New passwords do not match");
+            return;
+        }
+        let Some(mut wallet) = self.wallet_for_signing() else {
+            return;
+        };
+        match wallet.set_password(Some(password)) {
+            Ok(()) => {
+                self.unlocked = Some((name.clone(), wallet));
+                self.manage_password.clear();
+                self.manage_password_confirm.clear();
+                self.password.clear();
+                self.notify(format!("Wallet {name} is encrypted with the new password"));
+            }
+            Err(error) => self.notify(format!("Could not encrypt {name}: {error}")),
+        }
+    }
+
+    fn remove_wallet_password(&mut self) {
+        let Some(name) = self.selected.clone() else {
+            self.notify("Create or select a wallet first");
+            return;
+        };
+        let Some(mut wallet) = self.wallet_for_signing() else {
+            return;
+        };
+        match wallet.set_password(None) {
+            Ok(()) => {
+                self.unlocked = Some((name.clone(), wallet));
+                self.manage_password.clear();
+                self.manage_password_confirm.clear();
+                self.notify(format!("Password removed from wallet {name}"));
+            }
+            Err(error) => self.notify(format!("Could not decrypt {name}: {error}")),
+        }
     }
 
     fn poll(&mut self) {
@@ -382,20 +573,52 @@ impl App {
         }
         self.next_poll = Instant::now() + Duration::from_secs(2);
         let rpc = self.rpc.clone();
+        let token = self.rpc_token.clone();
         let snapshot = self.snapshot.clone();
         let fetching = self.fetching.clone();
+        let log_path = self
+            .node_child
+            .is_some()
+            .then(|| self.data_dir.join("gui-node.log"));
         let wallets = wallet_addresses(&self.wallet_dir);
         thread::spawn(move || {
             let mut next = Snapshot::default();
-            fetch_field(&rpc, "/api/status", &mut next, |s, v| s.status = Some(v));
-            fetch_field(&rpc, "/api/identity", &mut next, |s, v| {
+            fetch_field(&rpc, &token, "/api/status", &mut next, |s, v| {
+                s.status = Some(v)
+            });
+            fetch_field(&rpc, &token, "/api/identity", &mut next, |s, v| {
                 s.identity = Some(v)
             });
-            fetch_field(&rpc, "/api/peers", &mut next, |s, v| s.peers = Some(v));
-            fetch_field(&rpc, "/api/dht", &mut next, |s, v| s.dht = Some(v));
-            fetch_field(&rpc, "/api/seeds", &mut next, |s, v| s.seeds = Some(v));
-            fetch_field(&rpc, "/api/blocks", &mut next, |s, v| s.blocks = Some(v));
-            fetch_field(&rpc, "/api/mempool", &mut next, |s, v| s.mempool = Some(v));
+            fetch_field(&rpc, &token, "/api/peers", &mut next, |s, v| {
+                s.peers = Some(v)
+            });
+            fetch_field(&rpc, &token, "/api/dht", &mut next, |s, v| s.dht = Some(v));
+            fetch_field(&rpc, &token, "/api/seeds", &mut next, |s, v| {
+                s.seeds = Some(v)
+            });
+            let height = next
+                .status
+                .as_ref()
+                .and_then(|status| status.get("height"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let from = height.saturating_sub(BLOCK_WINDOW - 1);
+            fetch_field(
+                &rpc,
+                &token,
+                &format!("/api/blocks?from={from}&count={BLOCK_WINDOW}"),
+                &mut next,
+                |s, v| s.blocks = Some(v),
+            );
+            fetch_field(&rpc, &token, "/api/mempool", &mut next, |s, v| {
+                s.mempool = Some(v)
+            });
+            if let Some(path) = log_path {
+                next.log = Some(match tail_lines(&path, 30, 64 * 1024) {
+                    Ok(tail) => tail,
+                    Err(error) => format!("Log unavailable: {error:#}"),
+                });
+            }
 
             // Wallet state comes from the node's replayed chain, so balances,
             // nonces and history stay in sync with what every peer sees.
@@ -403,7 +626,9 @@ impl App {
             let mut addresses = Vec::new();
             for (name, address, plain) in wallets {
                 let mut account = json!({ "name": name, "address": address, "plain": plain });
-                if let Some(value) = fetch_value(&rpc, &format!("/api/balance?address={address}")) {
+                if let Some(value) =
+                    fetch_value(&rpc, &token, &format!("/api/balance?address={address}"))
+                {
                     account["balance"] = value.get("balance").cloned().unwrap_or(json!(0));
                     account["nonce"] = value.get("nonce").cloned().unwrap_or(json!(0));
                 }
@@ -413,7 +638,7 @@ impl App {
             next.accounts = Some(json!(accounts));
             if !addresses.is_empty() {
                 let path = format!("/api/activity?address={}", addresses.join(","));
-                if let Some(value) = fetch_value(&rpc, &path) {
+                if let Some(value) = fetch_value(&rpc, &token, &path) {
                     next.activity = Some(value);
                 }
             }
@@ -429,7 +654,13 @@ impl App {
             return;
         }
         let body = json!({ "endpoint": endpoint }).to_string();
-        match call(&self.rpc, "POST", "/api/peers", Some(&body)) {
+        match call(
+            &self.rpc,
+            &self.rpc_token,
+            "POST",
+            "/api/peers",
+            Some(&body),
+        ) {
             Ok(_) => {
                 self.notify(format!("Added {endpoint} as a first-contact seed"));
                 self.peer_input.clear();
@@ -442,13 +673,29 @@ impl App {
     fn create_wallet(&mut self) {
         let name = self.new_name.trim().to_string();
         let password = self.new_password.clone();
+        if password != self.new_password_confirm {
+            self.notify("Wallet passwords do not match");
+            return;
+        }
         let password = (!password.is_empty()).then_some(password.as_str());
         match Wallet::create(&self.wallet_dir, &name, password) {
             Ok(wallet) => {
-                self.notify(format!("Created wallet {name}: {}", wallet.address()));
-                self.selected = Some(name);
+                let label = if password.is_some() {
+                    "Created encrypted wallet"
+                } else {
+                    "Created wallet"
+                };
+                self.notify(format!("{label} {name}: {}", wallet.address()));
+                self.selected = Some(name.clone());
+                if password.is_some() {
+                    self.unlocked = Some((name, wallet));
+                } else {
+                    self.unlocked = None;
+                }
+                self.password.clear();
                 self.new_name.clear();
                 self.new_password.clear();
+                self.new_password_confirm.clear();
             }
             Err(error) => self.notify(format!("Could not create wallet: {error}")),
         }
@@ -457,7 +704,8 @@ impl App {
 
     fn balance(&self, address: &str) -> Result<(u64, u64, u64), String> {
         let path = format!("/api/balance?address={address}");
-        let value = call(&self.rpc, "GET", &path, None).map_err(|e| e.to_string())?;
+        let value =
+            call(&self.rpc, &self.rpc_token, "GET", &path, None).map_err(|e| e.to_string())?;
         let balance = value
             .get("balance")
             .and_then(Value::as_u64)
@@ -474,17 +722,8 @@ impl App {
     }
 
     fn send(&mut self) {
-        let Some(name) = self.selected.clone() else {
-            self.notify("Create or select a wallet first");
+        let Some(wallet) = self.wallet_for_signing() else {
             return;
-        };
-        let password = (!self.password.is_empty()).then_some(self.password.as_str());
-        let wallet = match Wallet::load(&self.wallet_dir, &name, password) {
-            Ok(wallet) => wallet,
-            Err(error) => {
-                self.notify(format!("Could not unlock {name}: {error}"));
-                return;
-            }
         };
         let (balance, _, pending_nonce) = match self.balance(wallet.address()) {
             Ok(value) => value,
@@ -538,7 +777,7 @@ impl App {
                 return;
             }
         };
-        match call(&self.rpc, "POST", "/api/tx", Some(&body)) {
+        match call(&self.rpc, &self.rpc_token, "POST", "/api/tx", Some(&body)) {
             Ok(value) if value.get("duplicate").and_then(Value::as_bool) == Some(true) => {
                 self.notify(format!("Transfer {} was already broadcast", tx.id_hex()));
             }
@@ -555,63 +794,50 @@ impl App {
         self.next_poll = Instant::now();
     }
 
-    fn toggle_mining(&mut self) {
-        let enabled = !self.mining.load(Ordering::Relaxed);
-        self.mining.store(enabled, Ordering::Relaxed);
-        self.stop_mining.store(!enabled, Ordering::Relaxed);
-        if enabled {
-            self.mine_now.store(true, Ordering::Relaxed);
-        }
-        self.notify(format!(
-            "Automatic mining {}",
-            if enabled { "enabled" } else { "paused" }
-        ));
-    }
-
-    fn request_mining(&mut self) {
-        self.mining.store(true, Ordering::Relaxed);
-        self.stop_mining.store(false, Ordering::Relaxed);
-        self.mine_now.store(true, Ordering::Relaxed);
-        self.notify("Mining a block now; pending transfers will be confirmed");
-    }
-
-    /// Mine a bounded batch from the Miner tab. Auto-mining is paused while the
-    /// batch runs and restored afterwards, so only one miner submits at a time.
+    /// Mine a bounded batch only when the user asks for it. There is no
+    /// background miner: blocks and rewards are an explicit action.
     fn mine_blocks(&mut self, count: u64) {
         if self.manual_mining.load(Ordering::Relaxed) {
             self.notify("A manual mining batch is already running");
             return;
         }
-        let was_enabled = self.mining.swap(false, Ordering::Relaxed);
-        self.stop_mining.store(true, Ordering::Relaxed);
+        let Some(address) = self.reward_address() else {
+            self.notify("Open or create a wallet before mining");
+            return;
+        };
         self.manual_mining.store(true, Ordering::Relaxed);
 
         let rpc = self.rpc.clone();
-        let address = self.reward_address();
+        let token = self.rpc_token.clone();
         let notice = self.notice.clone();
         let manual = self.manual_mining.clone();
-        let mining = self.mining.clone();
-        let stop_mining = self.stop_mining.clone();
-        let mine_now = self.mine_now.clone();
         *notice.lock().unwrap() = format!("Mining {count} block(s) to {address}…");
 
         thread::spawn(move || {
             let stop = Arc::new(AtomicBool::new(false));
-            let result = miner::run(&rpc, &address, Some(count), None, stop, |outcome, mined| {
-                let fees: u64 = outcome
-                    .block
-                    .transactions
-                    .iter()
-                    .skip(1)
-                    .map(|tx| tx.fee)
-                    .sum();
-                *notice.lock().unwrap() = format!(
-                    "Mined {mined}/{count}: block #{} ({:.0} hashes, {} tx fees)",
-                    outcome.block.index,
-                    outcome.hashes as f64,
-                    format_amount(fees)
-                );
-            });
+            let result = miner::run(
+                &rpc,
+                &token,
+                &address,
+                Some(count),
+                None,
+                stop,
+                |outcome, mined| {
+                    let fees: u64 = outcome
+                        .block
+                        .transactions
+                        .iter()
+                        .skip(1)
+                        .map(|tx| tx.fee)
+                        .sum();
+                    *notice.lock().unwrap() = format!(
+                        "Mined {mined}/{count}: block #{} ({:.0} hashes, {} tx fees)",
+                        outcome.block.index,
+                        outcome.hashes as f64,
+                        format_amount(fees)
+                    );
+                },
+            );
             match result {
                 Ok(mined) => {
                     *notice.lock().unwrap() =
@@ -621,84 +847,21 @@ impl App {
                     *notice.lock().unwrap() = format!("Manual mining failed: {error}");
                 }
             }
-            if was_enabled {
-                mining.store(true, Ordering::Relaxed);
-                stop_mining.store(false, Ordering::Relaxed);
-            }
-            mine_now.store(false, Ordering::Relaxed);
             manual.store(false, Ordering::Relaxed);
         });
         self.next_poll = Instant::now();
     }
-
-    /// One background miner per GUI. It confirms pending transfers immediately
-    /// and otherwise mines a block at most once per `mine_interval`, so every
-    /// GUI participates without turning the testnet into a CPU burner.
-    fn start_auto_miner(&self) {
-        let rpc = self.rpc.clone();
-        let enabled = self.mining.clone();
-        let stop = self.stop_mining.clone();
-        let mine_now = self.mine_now.clone();
-        let notice = self.notice.clone();
-        let address = miner_address(&self.wallet_dir).unwrap_or_else(genesis_address);
-        let interval = self.mine_interval;
-        thread::spawn(move || {
-            eprintln!(
-                "auto-miner started for {address} (interval {}s, enabled {})",
-                interval.as_secs(),
-                enabled.load(Ordering::Relaxed)
-            );
-            let mut last_attempt = Instant::now();
-            loop {
-                if !enabled.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_secs(1));
-                    continue;
-                }
-                let pending = fetch_value(&rpc, "/api/status")
-                    .and_then(|status| status.get("mempool").and_then(Value::as_u64))
-                    .unwrap_or(0)
-                    > 0;
-                let immediate = mine_now.swap(false, Ordering::Relaxed);
-                if !pending && !immediate && last_attempt.elapsed() < interval {
-                    thread::sleep(Duration::from_secs(1));
-                    continue;
-                }
-                let result =
-                    miner::run(&rpc, &address, Some(1), None, stop.clone(), |outcome, _| {
-                        let fees: u64 = outcome
-                            .block
-                            .transactions
-                            .iter()
-                            .skip(1)
-                            .map(|tx| tx.fee)
-                            .sum();
-                        *notice.lock().unwrap() = format!(
-                            "Auto-mined block {} with {} tx fees {} SVC paid to this miner",
-                            outcome.block.index,
-                            outcome.block.transactions.len() - 1,
-                            format_amount(fees)
-                        );
-                    });
-                last_attempt = Instant::now();
-                if let Err(error) = result {
-                    eprintln!("auto-mining attempt failed: {error:#}");
-                    *notice.lock().unwrap() = format!("Auto-mining will retry: {error}");
-                    thread::sleep(Duration::from_secs(2));
-                }
-            }
-        });
-    }
 }
 
-fn fetch_value(rpc: &str, path: &str) -> Option<Value> {
-    call(rpc, "GET", path, None).ok()
+fn fetch_value(rpc: &str, token: &str, path: &str) -> Option<Value> {
+    call(rpc, token, "GET", path, None).ok()
 }
 
-fn fetch_field<F>(rpc: &str, path: &str, next: &mut Snapshot, field: F)
+fn fetch_field<F>(rpc: &str, token: &str, path: &str, next: &mut Snapshot, field: F)
 where
     F: FnOnce(&mut Snapshot, Value),
 {
-    match call(rpc, "GET", path, None) {
+    match call(rpc, token, "GET", path, None) {
         Ok(value) => field(next, value),
         Err(error) => next.error = Some(error.to_string()),
     }
@@ -749,7 +912,7 @@ impl eframe::App for App {
         egui::Frame::central_panel(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("SaveCoins");
-                ui.label("svc-tor-v1 · onion + clearnet testnet");
+                ui.label("svc-v2 · P-521/SHA-512 early beta");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     for (index, tab) in TABS.iter().enumerate() {
                         if ui.selectable_label(self.tab == index, *tab).clicked() {
@@ -817,18 +980,44 @@ impl App {
             }
         });
         ui.separator();
-        ui.heading("Your identity");
+        ui.heading("Node endpoints / log");
         if let Some(pid) = self.node_pid {
             ui.label(format!("Local node running as pid {pid}"));
         }
         if let Some(identity) = &snapshot.identity {
-            let endpoint = field(identity, "endpoint");
+            let onion = field(identity, "endpoint");
+            let clearnet = field(identity, "clearnet");
             ui.horizontal(|ui| {
-                ui.monospace(endpoint);
-                if ui.button("Copy").clicked() {
-                    ui.ctx().copy_text(endpoint.to_string());
+                ui.label("LAN / clearnet");
+                ui.monospace(clearnet);
+                if ui
+                    .add_enabled(clearnet != "—", egui::Button::new("Copy"))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(clearnet.to_string());
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("Tor / onion");
+                ui.monospace(onion);
+                if ui
+                    .add_enabled(onion != "—", egui::Button::new("Copy"))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(onion.to_string());
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("RPC (local only)");
+                ui.monospace(&self.rpc);
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(self.rpc.clone());
+                }
+            });
+            ui.small(
+                "On another device, paste one of the endpoint lines into Network → Add peer. Do not use the RPC address as a peer endpoint.",
+            );
+            ui.separator();
             ui.horizontal(|ui| {
                 ui.label("directory key");
                 ui.monospace(short(field(identity, "dht_key"), 12));
@@ -841,9 +1030,32 @@ impl App {
                 ui.label("published miner");
                 ui.monospace(short(field(status, "miner"), 12));
             });
-            ui.label("Share this endpoint out of band; peers exchange the rest automatically.");
         } else {
             ui.label("Identity unavailable");
+        }
+        ui.separator();
+        if self.node_pid.is_some() {
+            ui.horizontal(|ui| {
+                ui.strong("Auto-started node log");
+                if ui.button("Copy tail").clicked() {
+                    ui.ctx().copy_text(snapshot.log.clone().unwrap_or_default());
+                }
+            });
+            ui.small(format!(
+                "File: {}",
+                self.data_dir.join("gui-node.log").display()
+            ));
+            ui.collapsing("Show last 30 lines", |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        ui.monospace(snapshot.log.as_deref().unwrap_or("Waiting for log…"));
+                    });
+            });
+        } else {
+            ui.small(
+                "Node log is shown only for nodes started by this GUI. For an existing node, use that node's console or log file.",
+            );
         }
     }
 
@@ -926,9 +1138,17 @@ impl App {
             ui.label("password (optional)");
             ui.add_sized(
                 [240.0, 20.0],
-                egui::TextEdit::singleline(&mut self.new_password),
+                egui::TextEdit::singleline(&mut self.new_password).password(true),
             );
         });
+        ui.horizontal(|ui| {
+            ui.label("confirm password");
+            ui.add_sized(
+                [240.0, 20.0],
+                egui::TextEdit::singleline(&mut self.new_password_confirm).password(true),
+            );
+        });
+        ui.small("Leave both blank for an unencrypted wallet. Encrypted keys are sealed with PBKDF2 + AES-GCM.");
         ui.separator();
 
         ui.heading(format!("Wallets ({})", self.wallets.len()));
@@ -943,6 +1163,7 @@ impl App {
                 ui.strong("address");
                 ui.strong("balance");
                 ui.strong("nonce");
+                ui.strong("key");
                 ui.end_row();
                 for account in array(&snapshot.accounts) {
                     let name = field(account, "name");
@@ -950,7 +1171,7 @@ impl App {
                         .selectable_label(self.selected.as_deref() == Some(name), name)
                         .clicked()
                     {
-                        self.selected = Some(name.to_string());
+                        self.select_wallet(name.to_string());
                     }
                     ui.monospace(short(field(account, "address"), 8));
                     if let Some(balance) = account.get("balance").and_then(Value::as_u64) {
@@ -959,6 +1180,12 @@ impl App {
                         ui.small("syncing…");
                     }
                     ui.monospace(number(account, "nonce"));
+                    let encrypted = account
+                        .get("plain")
+                        .and_then(Value::as_bool)
+                        .map(|plain| !plain)
+                        .unwrap_or(false);
+                    ui.label(if encrypted { "encrypted" } else { "plain" });
                     ui.end_row();
                 }
             });
@@ -967,17 +1194,66 @@ impl App {
         };
         let account = array(&snapshot.accounts)
             .iter()
-            .find(|account| field(account, "name") == selected);
-        let password = (!self.password.is_empty()).then_some(self.password.as_str());
-        let wallet = match Wallet::load(&self.wallet_dir, &selected, password) {
-            Ok(wallet) => wallet,
-            Err(error) => {
-                ui.colored_label(egui::Color32::YELLOW, format!("Unlock needed: {error}"));
-                ui.horizontal(|ui| {
-                    ui.label("password");
-                    ui.text_edit_singleline(&mut self.password);
-                });
-                return;
+            .find(|account| field(account, "name") == selected.as_str());
+        let encrypted = account
+            .and_then(|account| account.get("plain").and_then(Value::as_bool))
+            .map(|plain| !plain)
+            .unwrap_or_else(|| {
+                wallet_addresses(&self.wallet_dir)
+                    .iter()
+                    .find(|(name, _, _)| name == &selected)
+                    .is_some_and(|(_, _, plain)| !plain)
+            });
+        let unlocked = self
+            .unlocked
+            .as_ref()
+            .filter(|(owner, _)| owner == &selected)
+            .map(|(_, wallet)| wallet.clone());
+
+        ui.separator();
+        ui.heading(format!("Selected: {selected}"));
+        ui.horizontal(|ui| {
+            ui.label(if encrypted {
+                "encrypted"
+            } else {
+                "unencrypted"
+            });
+            if unlocked.is_some() {
+                ui.colored_label(egui::Color32::GREEN, "unlocked for this session");
+                if ui.button("Lock").clicked() {
+                    self.lock_wallet();
+                }
+            } else if encrypted {
+                ui.colored_label(egui::Color32::YELLOW, "locked");
+            } else {
+                ui.colored_label(egui::Color32::GREEN, "ready to sign");
+            }
+        });
+        if encrypted && unlocked.is_none() {
+            ui.label("Enter the wallet password to sign or change encryption.");
+            ui.horizontal(|ui| {
+                ui.label("password");
+                let response = ui.add_sized(
+                    [240.0, 20.0],
+                    egui::TextEdit::singleline(&mut self.password).password(true),
+                );
+                if ui.button("Unlock").clicked()
+                    || (response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                {
+                    self.unlock_wallet();
+                }
+            });
+            ui.small("The decrypted key stays in this GUI session and is never sent to the node.");
+            return;
+        }
+        let wallet = match unlocked {
+            Some(wallet) => wallet,
+            None => {
+                let Some(wallet) = self.wallet_for_signing() else {
+                    return;
+                };
+                wallet
             }
         };
         ui.horizontal(|ui| {
@@ -993,6 +1269,38 @@ impl App {
             ));
             ui.small("Refreshed from the node every 2 seconds.");
         }
+
+        ui.separator();
+        ui.heading("Wallet encryption");
+        ui.horizontal(|ui| {
+            ui.label("new password");
+            ui.add_sized(
+                [240.0, 20.0],
+                egui::TextEdit::singleline(&mut self.manage_password).password(true),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("confirm password");
+            ui.add_sized(
+                [240.0, 20.0],
+                egui::TextEdit::singleline(&mut self.manage_password_confirm).password(true),
+            );
+        });
+        ui.horizontal(|ui| {
+            let label = if encrypted {
+                "Change password"
+            } else {
+                "Encrypt wallet"
+            };
+            if ui.button(label).clicked() {
+                let password = self.manage_password.clone();
+                self.set_wallet_password(&password);
+            }
+            if encrypted && ui.button("Remove password").clicked() {
+                self.remove_wallet_password();
+            }
+        });
+        ui.small("The saved wallet file is rewritten locally; keys are never uploaded.");
         ui.separator();
         ui.heading("Receive");
         let mut display_address = wallet.address().to_string();
@@ -1099,8 +1407,8 @@ impl App {
             if ui.button("Sign and broadcast").clicked() {
                 self.send();
             }
-            if ui.button("Mine pending now").clicked() {
-                self.request_mining();
+            if ui.button("Mine 1 block").clicked() {
+                self.mine_blocks(1);
             }
         });
         ui.separator();
@@ -1109,54 +1417,36 @@ impl App {
 
     fn miner_tab(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         ui.heading("Miner");
-        let address = self.reward_address();
-        ui.horizontal(|ui| {
-            ui.label("reward address");
-            ui.monospace(short(&address, 18));
-            if ui.button("Copy").clicked() {
-                ui.ctx().copy_text(address.clone());
+        let manual = self.manual_mining.load(Ordering::Relaxed);
+        match self.reward_address() {
+            Some(address) => {
+                ui.horizontal(|ui| {
+                    ui.label("reward address");
+                    ui.monospace(short(&address, 18));
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(address.clone());
+                    }
+                });
             }
-        });
+            None => {
+                ui.label("No wallet available; create or unlock a wallet to mine.");
+            }
+        }
         ui.small("Block rewards and all included transaction fees are paid to this wallet.");
 
         ui.separator();
-        let enabled = self.mining.load(Ordering::Relaxed);
-        let manual = self.manual_mining.load(Ordering::Relaxed);
-        ui.horizontal(|ui| {
-            ui.label(if manual {
-                "Manual batch running (auto-mining paused)"
-            } else if enabled {
-                "Auto-mining enabled"
-            } else {
-                "Auto-mining paused"
-            });
-            if !manual
-                && ui
-                    .button(if enabled {
-                        "Pause auto-mining"
-                    } else {
-                        "Resume auto-mining"
-                    })
-                    .clicked()
-            {
-                self.toggle_mining();
-            }
-        });
+        ui.label("Mining is manual: nothing is mined unless you press a button.");
         ui.horizontal(|ui| {
             if !manual && ui.button("Mine 1 block").clicked() {
                 self.mine_blocks(1);
             }
-            if !manual && ui.button("Mine 36 blocks").clicked() {
-                self.mine_blocks(36);
+            if !manual && ui.button("Mine 10 blocks").clicked() {
+                self.mine_blocks(10);
             }
             if manual {
                 ui.label("Please wait for the current batch…");
             }
         });
-        ui.label(format!(
-            "Idle auto-mining waits at least {}s between blocks; pending transfers mine immediately.",
-            self.mine_interval.as_secs()
-        ));
 
         ui.separator();
         if let Some(status) = &snapshot.status {
@@ -1228,18 +1518,24 @@ fn main() -> eframe::Result<()> {
     let mut args = GuiArgs::parse();
     let node_bin =
         local_node_binary(args.node_bin.clone()).unwrap_or_else(|_| PathBuf::from("svc-node"));
-    let wallet_dir = args.wallet_dir.clone().unwrap_or_else(default_wallet_dir);
+    let token = match resolve_rpc_token(&args.data_dir, args.rpc_token.as_deref()) {
+        Ok(token) => token,
+        Err(error) => {
+            eprintln!("GUI could not resolve RPC token: {error:#}");
+            let error = std::io::Error::other(error.to_string());
+            return Err(eframe::Error::AppCreation(Box::new(error)));
+        }
+    };
     let child = if args.no_auto_node {
         None
     } else {
-        match ensure_node(
-            &args.node,
-            &args.data_dir,
-            &node_bin,
-            &wallet_dir,
-            args.clearnet.as_deref(),
-            args.clearnet_bind.as_deref(),
-        ) {
+        let launch = ClearnetLaunch {
+            endpoint: args.clearnet.as_deref(),
+            bind: args.clearnet_bind.as_deref(),
+            port: args.clearnet_port,
+            disabled: args.no_clearnet,
+        };
+        match ensure_node(&args.node, &token, &args.data_dir, &node_bin, &launch) {
             Ok(child) => child,
             Err(error) => {
                 eprintln!("GUI could not auto-start svc-node: {error:#}");
@@ -1248,8 +1544,7 @@ fn main() -> eframe::Result<()> {
         }
     };
     args.node_bin = Some(node_bin);
-    let app = App::new(args, child);
-    app.start_auto_miner();
+    let app = App::new(args, token, child);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SaveCoins")
@@ -1257,4 +1552,33 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("SaveCoins", options, Box::new(move |_| Ok(Box::new(app))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_ansi_removes_color_codes() {
+        assert_eq!(strip_ansi("\u{1b}[2mhello\u{1b}[0m"), "hello");
+    }
+
+    #[test]
+    fn tail_lines_drops_a_partial_first_line() {
+        let path = std::env::temp_dir().join(format!("svc-gui-tail-{}.log", std::process::id()));
+        fs::write(&path, "first\nsecond\nthird\nfourth\n").unwrap();
+        let tail = tail_lines(&path, 2, 18).unwrap();
+        assert_eq!(tail, "third\nfourth");
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn tail_lines_keeps_a_line_at_the_byte_boundary() {
+        let path =
+            std::env::temp_dir().join(format!("svc-gui-boundary-{}.log", std::process::id()));
+        fs::write(&path, "first\nsecond\nthird\nfourth\n").unwrap();
+        let tail = tail_lines(&path, 2, 13).unwrap();
+        assert_eq!(tail, "third\nfourth");
+        fs::remove_file(&path).unwrap();
+    }
 }

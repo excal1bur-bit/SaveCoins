@@ -10,10 +10,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::core::hash::{Hash, ZERO, hash_hex, hash_vec_hex, meets_difficulty, sha3_256, to_hex};
+use crate::core::hash::{Hash, ZERO, hash_hex, hash_vec_hex, meets_difficulty, sha512, to_hex};
 use crate::core::merkle::merkle_root;
 use crate::core::tx::{
-    BLOCK_REWARD, Transaction, check_transfer, genesis_address, is_valid_address,
+    Transaction, block_subsidy, check_transfer, genesis_address, is_valid_address,
 };
 
 pub const GENESIS_TIMESTAMP: u64 = 1_764_000_000;
@@ -40,7 +40,7 @@ impl Block {
     pub fn canonical(&self) -> Vec<u8> {
         let txids: Vec<String> = self.transactions.iter().map(Transaction::id_hex).collect();
         format!(
-            "SVC-BLOCK-v1|{}|{}|{}|{}|{}|{}|{}",
+            "SVC-BLOCK-v2|{}|{}|{}|{}|{}|{}|{}",
             self.index,
             to_hex(&self.previous_hash),
             self.timestamp,
@@ -53,7 +53,7 @@ impl Block {
     }
 
     pub fn hash(&self) -> Hash {
-        sha3_256(&self.canonical())
+        sha512(&self.canonical())
     }
 
     pub fn hash_hex(&self) -> String {
@@ -155,7 +155,7 @@ impl Chain {
         accounts.insert(
             genesis.miner.clone(),
             Account {
-                balance: BLOCK_REWARD,
+                balance: block_subsidy(0),
                 nonce: 0,
             },
         );
@@ -252,7 +252,7 @@ impl Chain {
             self.accounts.insert(
                 block.miner.clone(),
                 Account {
-                    balance: BLOCK_REWARD,
+                    balance: block_subsidy(block.index),
                     nonce: 0,
                 },
             );
@@ -440,7 +440,7 @@ pub fn validate_block(
     }
     let coinbase = &block.transactions[0];
     if coinbase.to != block.miner
-        || coinbase.amount != BLOCK_REWARD
+        || coinbase.amount != block_subsidy(block.index)
         || coinbase.fee != 0
         || coinbase.nonce != block.index
         || coinbase.timestamp != block.timestamp
@@ -451,7 +451,7 @@ pub fn validate_block(
     }
 
     let mut state = accounts.clone();
-    credit(&mut state, &block.miner, BLOCK_REWARD);
+    credit(&mut state, &block.miner, block_subsidy(block.index));
     let mut seen = HashSet::new();
     for tx in block.transactions.iter().skip(1) {
         if !seen.insert(tx.id()) {
@@ -505,7 +505,7 @@ fn apply_transfer(accounts: &mut HashMap<String, Account>, tx: &Transaction, min
 mod tests {
     use super::*;
     use crate::core::tx::{COIN, minimum_fee};
-    use p256::ecdsa::SigningKey;
+    use p521::ecdsa::{SigningKey, VerifyingKey};
     use rand::rngs::OsRng;
 
     fn signed_tx(
@@ -526,16 +526,7 @@ mod tests {
             public_key: String::new(),
             signature: String::new(),
         };
-        // Deterministic RFC6979 signature via the `Signer` trait (SHA-256 based)
-        // is not what consensus uses; use the explicit SHA3 digest signer instead.
-        use p256::ecdsa::signature::DigestSigner;
-        use sha3::{Digest, Sha3_256};
-        tx.public_key = hex::encode(key.verifying_key().to_encoded_point(true).as_bytes());
-        let mut hasher = Sha3_256::new();
-        hasher.update(b"SVC-SIGN-v1|");
-        hasher.update(tx.canonical());
-        let signature: p256::ecdsa::Signature = key.sign_digest(hasher);
-        tx.signature = hex::encode(signature.to_bytes());
+        tx.sign(&hex::encode(key.to_bytes())).unwrap();
         tx
     }
 
@@ -553,11 +544,30 @@ mod tests {
     }
 
     #[test]
+    fn genesis_has_only_the_coinbase_subsidy() {
+        let chain = Chain::new();
+        assert_eq!(chain.blocks.len(), 1);
+        assert_eq!(chain.accounts.len(), 1);
+        assert_eq!(chain.accounts[&genesis_address()].balance, block_subsidy(0));
+    }
+
+    #[test]
+    fn rejects_coinbase_with_wrong_subsidy() {
+        let mut chain = Chain::new();
+        let miner = genesis_address();
+        let mut block = chain.template(&miner, &[], GENESIS_TIMESTAMP + 10).unwrap();
+        // A miner cannot write an arbitrary amount into its own coinbase.
+        block.transactions[0].amount += 1;
+        let block = mine(block);
+        assert!(chain.push(block, GENESIS_TIMESTAMP + 10, false).is_err());
+    }
+
+    #[test]
     fn valid_transfer_block_updates_balances() {
         let mut chain = Chain::new();
         let key = SigningKey::random(&mut OsRng);
         let address = crate::core::tx::address_from_public_key(&hex::encode(
-            key.verifying_key().to_encoded_point(true).as_bytes(),
+            VerifyingKey::from(&key).to_encoded_point(true).as_bytes(),
         ))
         .unwrap();
         // Fund the test account directly (normally it would receive a coinbase).
@@ -594,7 +604,7 @@ mod tests {
         let mut chain = Chain::new();
         let key = SigningKey::random(&mut OsRng);
         let address = crate::core::tx::address_from_public_key(&hex::encode(
-            key.verifying_key().to_encoded_point(true).as_bytes(),
+            VerifyingKey::from(&key).to_encoded_point(true).as_bytes(),
         ))
         .unwrap();
         chain.accounts.insert(
@@ -605,7 +615,6 @@ mod tests {
             },
         );
         let miner = genesis_address();
-        assert_ne!(miner, crate::core::tx::CREATOR_ADDRESS);
         let tx = signed_tx(&key, &address, &miner, COIN, 0, GENESIS_TIMESTAMP + 10);
         let template = chain
             .template(&miner, &[tx], GENESIS_TIMESTAMP + 10)
@@ -613,17 +622,11 @@ mod tests {
         let block = mine(template);
         assert_eq!(block.miner, miner);
         chain.push(block, GENESIS_TIMESTAMP + 10, false).unwrap();
-        // The miner receives the 50 SVC reward plus this transfer's fee.
+        // The miner receives both coinbases plus this transfer's fee.
         assert_eq!(
             chain.accounts.get(&miner).unwrap().balance,
-            2 * BLOCK_REWARD + COIN + minimum_fee(COIN)
+            2 * block_subsidy(0) + COIN + minimum_fee(COIN)
         );
-        let creator_balance = chain
-            .accounts
-            .get(crate::core::tx::CREATOR_ADDRESS)
-            .map(|account| account.balance)
-            .unwrap_or(0);
-        assert_eq!(creator_balance, 0);
     }
 
     #[test]
@@ -631,7 +634,7 @@ mod tests {
         let mut chain = Chain::new();
         let key = SigningKey::random(&mut OsRng);
         let address = crate::core::tx::address_from_public_key(&hex::encode(
-            key.verifying_key().to_encoded_point(true).as_bytes(),
+            VerifyingKey::from(&key).to_encoded_point(true).as_bytes(),
         ))
         .unwrap();
         chain.accounts.insert(

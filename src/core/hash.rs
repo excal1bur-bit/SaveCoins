@@ -1,28 +1,28 @@
 //! Hashing helpers shared by the chain, transactions and the peer protocol.
 //!
-//! SaveCoins uses SHA3-256 (FIPS 202) for every hash: block ids, transaction
+//! SaveCoins v2 uses SHA-512 for every consensus hash: block ids, transaction
 //! ids, addresses, piece hashes and proof of work.
 
 use serde::{Deserialize, Deserializer, Serializer};
-use sha3::{Digest, Sha3_256};
+use sha2::{Digest, Sha512};
 
-/// A 32-byte SHA3-256 digest.
-pub type Hash = [u8; 32];
+/// A 64-byte SHA-512 digest.
+pub type Hash = [u8; 64];
 
-pub const ZERO: Hash = [0u8; 32];
+pub const ZERO: Hash = [0u8; 64];
 
-pub fn sha3_256(data: &[u8]) -> Hash {
-    let mut hasher = Sha3_256::new();
+pub fn sha512(data: &[u8]) -> Hash {
+    let mut hasher = Sha512::new();
     hasher.update(data);
     hasher.finalize().into()
 }
 
 /// Hash two digests into one (used by the piece Merkle tree).
 pub fn hash_pair(left: &Hash, right: &Hash) -> Hash {
-    let mut buf = [0u8; 64];
-    buf[..32].copy_from_slice(left);
-    buf[32..].copy_from_slice(right);
-    sha3_256(&buf)
+    let mut buf = [0u8; 128];
+    buf[..64].copy_from_slice(left);
+    buf[64..].copy_from_slice(right);
+    sha512(&buf)
 }
 
 pub fn to_hex(hash: &Hash) -> String {
@@ -32,7 +32,7 @@ pub fn to_hex(hash: &Hash) -> String {
 pub fn from_hex(s: &str) -> Result<Hash, hex::FromHexError> {
     let bytes = hex::decode(s)?;
     let mut out = ZERO;
-    if bytes.len() != 32 {
+    if bytes.len() != 64 {
         return Err(hex::FromHexError::InvalidStringLength);
     }
     out.copy_from_slice(&bytes);
@@ -110,11 +110,11 @@ mod tests {
     }
 
     #[test]
-    fn known_sha3_vector() {
-        // NIST SHA3-256("abc")
+    fn known_sha512_vector() {
+        // NIST SHA-512("abc")
         assert_eq!(
-            to_hex(&sha3_256(b"abc")),
-            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+            to_hex(&sha512(b"abc")),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
         );
     }
 }

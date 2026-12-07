@@ -1,8 +1,7 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
-use savecoins::core::tx::is_valid_address;
-use savecoins::node::rpc::{DEFAULT_RPC, call};
-use savecoins::node::service::{self, NodeConfig};
+use savecoins::node::rpc::{DEFAULT_RPC, call, resolve_rpc_token};
+use savecoins::node::service::{self, DEFAULT_CLEARNET_PORT, NodeConfig};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -12,20 +11,29 @@ struct Args {
     command: Option<Command>,
 
     /// Node data directory (chain, peers, wallet keys, Arti state)
-    #[arg(long, default_value = "data")]
+    #[arg(long, default_value = "data", global = true)]
     data_dir: PathBuf,
     /// Local JSON RPC address
     #[arg(long, default_value = DEFAULT_RPC)]
     rpc: String,
+    /// RPC bearer token (default: read/create <data-dir>/rpc-token)
+    #[arg(long, global = true)]
+    rpc_token: Option<String>,
     /// Virtual onion-service port exposed to peers
     #[arg(long, default_value_t = 80)]
     onion_port: u16,
-    /// Clearnet endpoint advertised to peers, e.g. 203.0.113.7:9401
+    /// Clearnet endpoint advertised to peers; defaults to the detected local IP
     #[arg(long)]
     clearnet: Option<String>,
-    /// Bind address when different from --clearnet, e.g. 0.0.0.0:9401
+    /// Bind address when different from --clearnet; its port is advertised by default
     #[arg(long)]
     clearnet_bind: Option<String>,
+    /// Port for the automatic public clearnet listener
+    #[arg(long, default_value_t = DEFAULT_CLEARNET_PORT)]
+    clearnet_port: u16,
+    /// Disable the automatic public clearnet listener (onion only)
+    #[arg(long)]
+    no_clearnet: bool,
     /// Onion service nickname (identity is derived from the data directory)
     #[arg(long, default_value = "savecoins")]
     nickname: String,
@@ -40,12 +48,6 @@ struct Args {
     /// Address that receives coinbase rewards; published in the signed peer record
     #[arg(long)]
     miner: Option<String>,
-    /// Mine the first N blocks on first start (0 disables; never rewrites existing blocks)
-    #[arg(long, default_value_t = 0)]
-    premine: u64,
-    /// Premine recipient as ADDRESS:PARTS (repeatable; parts are block weights)
-    #[arg(long, value_name = "ADDRESS:PARTS")]
-    premine_share: Vec<String>,
     /// Disable Tor (RPC/mining only; useful for local tests)
     #[arg(long)]
     no_tor: bool,
@@ -70,40 +72,27 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    let token = resolve_rpc_token(&args.data_dir, args.rpc_token.as_deref())?;
     if let Some(Command::Status { rpc }) = args.command {
-        let status = call(&rpc, "GET", "/api/status", None)?;
+        let status = call(&rpc, &token, "GET", "/api/status", None)?;
         println!("{}", serde_json::to_string_pretty(&status)?);
         return Ok(());
-    }
-
-    let mut premine_shares = Vec::new();
-    for share in &args.premine_share {
-        let Some((address, parts)) = share.rsplit_once(':') else {
-            bail!("premine share must be ADDRESS:PARTS, got '{share}'");
-        };
-        let parts = parts.parse::<u64>()?;
-        if parts == 0 {
-            bail!("premine share parts must be positive, got '{share}'");
-        }
-        if !is_valid_address(address) {
-            bail!("invalid premine address '{address}'");
-        }
-        premine_shares.push((address.to_string(), parts));
     }
 
     let config = NodeConfig {
         data_dir: args.data_dir,
         rpc: args.rpc,
         onion_port: args.onion_port,
+        rpc_token: Some(token),
         clearnet: args.clearnet,
         clearnet_bind: args.clearnet_bind,
+        clearnet_port: args.clearnet_port,
+        no_clearnet: args.no_clearnet,
         nickname: args.nickname,
         bootstrap: args.bootstrap,
         no_default_seeds: args.no_default_seeds,
         max_peers: args.max_peers,
         miner_address: args.miner,
-        premine_blocks: args.premine,
-        premine_shares,
         no_tor: args.no_tor,
     };
     service::run(config).await

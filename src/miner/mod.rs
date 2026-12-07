@@ -38,20 +38,27 @@ pub fn mine(mut template: Block, stop: Arc<AtomicBool>) -> Option<MineOutcome> {
     None
 }
 
-fn fetch_template(rpc: &str, miner: &str) -> Result<Block> {
-    let value: Value = call(rpc, "GET", &format!("/api/template?miner={miner}"), None)?;
+fn fetch_template(rpc: &str, token: &str, miner: &str) -> Result<Block> {
+    let value: Value = call(
+        rpc,
+        token,
+        "GET",
+        &format!("/api/template?miner={miner}"),
+        None,
+    )?;
     Ok(serde_json::from_value(value)?)
 }
 
-fn submit(rpc: &str, block: &Block) -> Result<()> {
+fn submit(rpc: &str, token: &str, block: &Block) -> Result<()> {
     let body = serde_json::to_string(block)?;
-    call(rpc, "POST", "/api/block", Some(&body))?;
+    call(rpc, token, "POST", "/api/block", Some(&body))?;
     Ok(())
 }
 
 /// Mine blocks until one of the limits is reached.
 pub fn run(
     rpc: &str,
+    token: &str,
     miner: &str,
     blocks: Option<u64>,
     duration: Option<u64>,
@@ -75,11 +82,11 @@ pub fn run(
         {
             break;
         }
-        let template = fetch_template(rpc, &address)?;
+        let template = fetch_template(rpc, token, &address)?;
         let Some(outcome) = mine(template, stop.clone()) else {
             break;
         };
-        submit(rpc, &outcome.block)?;
+        submit(rpc, token, &outcome.block)?;
         mined += 1;
         progress(&outcome, mined);
     }

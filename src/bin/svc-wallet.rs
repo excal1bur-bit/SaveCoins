@@ -4,19 +4,25 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use savecoins::core::tx::Transaction;
-use savecoins::node::rpc::{DEFAULT_RPC, call};
+use savecoins::node::rpc::{DEFAULT_RPC, call, resolve_rpc_token};
 use savecoins::wallet::{Wallet, format_amount, parse_amount};
 use serde_json::Value;
 
 #[derive(Parser, Debug)]
 #[command(
     name = "svc-wallet",
-    about = "SaveCoins wallet (P-256 keys, no legacy import)"
+    about = "SaveCoins wallet (P-521 keys, no legacy import)"
 )]
 struct Args {
     /// Wallet directory
     #[arg(long, default_value = "data/wallet")]
     wallet_dir: PathBuf,
+    /// Node data directory holding rpc-token
+    #[arg(long, default_value = "data", global = true)]
+    rpc_data_dir: PathBuf,
+    /// RPC bearer token (default: read <rpc-data-dir>/rpc-token)
+    #[arg(long, global = true)]
+    rpc_token: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -111,6 +117,7 @@ enum Command {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let token = resolve_rpc_token(&args.rpc_data_dir, args.rpc_token.as_deref())?;
     let directory = args.wallet_dir.as_path();
     match args.command {
         Command::New { name, password } => {
@@ -158,6 +165,7 @@ fn main() -> Result<()> {
             let address = urlencode(wallet.address());
             let result: Value = call(
                 &node,
+                &token,
                 "GET",
                 &format!("/api/balance?address={address}"),
                 None,
@@ -169,7 +177,7 @@ fn main() -> Result<()> {
             );
             println!("nonce:   {}", result["nonce"].as_u64().unwrap_or(0));
             println!(
-                "pending: {}",
+                "next nonce: {}",
                 result["pending_nonce"]
                     .as_u64()
                     .unwrap_or_else(|| { result["nonce"].as_u64().unwrap_or(0) })
@@ -191,6 +199,7 @@ fn main() -> Result<()> {
             let address = urlencode(wallet.address());
             let account: Value = call(
                 &node,
+                &token,
                 "GET",
                 &format!("/api/balance?address={address}"),
                 None,
@@ -208,16 +217,26 @@ fn main() -> Result<()> {
                 println!("{json}");
             }
             if broadcast {
-                let response: Value =
-                    call(&node, "POST", "/api/tx", Some(&serde_json::to_string(&tx)?))?;
+                let response: Value = call(
+                    &node,
+                    &token,
+                    "POST",
+                    "/api/tx",
+                    Some(&serde_json::to_string(&tx)?),
+                )?;
                 println!("broadcast: {}", response["id"]);
             }
         }
         Command::Broadcast { file, node } => {
             let contents = fs::read_to_string(&file)?;
             let tx: Transaction = serde_json::from_str(&contents)?;
-            let response: Value =
-                call(&node, "POST", "/api/tx", Some(&serde_json::to_string(&tx)?))?;
+            let response: Value = call(
+                &node,
+                &token,
+                "POST",
+                "/api/tx",
+                Some(&serde_json::to_string(&tx)?),
+            )?;
             println!("broadcast: {}", response["id"]);
         }
         Command::Sign {

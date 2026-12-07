@@ -1,18 +1,12 @@
 # SaveCoins: A Tor-Native and Clearnet Testnet Cash System
 
 **Version 0.2 — 27 November 2026**  
-**Network:** `svc-tor-v1` · **Protocol:** 4 · **Status:** experimental testnet
-
-> This paper describes an experimental testnet implementation. It is not a
-> production mainnet proposal, not audited, and not financial advice. The
-> document is written in the classical cryptocurrency-whitepaper format: a
-> problem statement, a concrete protocol, a state transition rule, and an
-> explicit list of limitations.
+**Network:** `svc-v2` · **Protocol:** 2 · **Status:** experimental testnet
 
 ## Abstract
 
-We propose SaveCoins, an account-based electronic cash testnet whose peer-to-peer
-layer runs over embedded Arti v3 onion services and, optionally, ordinary
+We propose SaveCoins, an account-based electronic cash  whose peer-to-peer
+layer runs over embedded Arti v3 onion services or
 clearnet TCP. Peers are identified by signed onion or clearnet endpoints and
 publish directory records into an XOR-distance distributed hash table (DHT).
 First contact is supplied by an editable, I2P-style roster; after one successful
@@ -24,14 +18,15 @@ The ledger is a sequence of blocks containing one coinbase transaction followed
 by signed transfers. Accounts carry a balance and a strictly increasing send
 nonce. The automatic fee is `ceil(amount / 1000)`, with a floor of one base
 unit, and is credited to the miner of the block that confirms the transfer.
-Because the reference GUI runs a throttled background miner, fee income follows
+Coins are produced only by explicit mining requests, so fee income follows
 proof of work rather than a privileged collector.
 
-The current testnet begins with a deterministic genesis block followed by 36
-premined reward blocks, split 2:1 between two initial wallets: 1200 SVC and 600
-SVC. We describe the data structures, consensus rules, network protocol, fee
-policy, and implementation, and we identify the work still required before any
-public live launch.
+The `svc-v2` chain begins with a deterministic genesis block and has no
+premine, preset allocation, or automatic mining. The subsidy is Bitcoin-style:
+100 SVC per block, halved every 210,000 blocks, with a hard cap of 42,000,000
+SVC. We describe the data structures,
+consensus rules, network protocol, fee policy, and implementation, and we
+identify the work still required before any public live launch.
 
 ---
 
@@ -61,16 +56,20 @@ dedicated Miner tab for auto-mining controls and bounded manual mining batches.
 
 ## 2. Definitions
 
-Let `H(x)` denote SHA3-256.
+Let `H(x)` denote SHA-512.
 
 - **Coin:** `1 SVC = 10^8` base units.
-- **Address:** `A = "svc1" || H(compressed P-256 public key)`.
+- **Address:** `A = "svc1" || H(compressed P-521 public key)`.
 - **Transaction id:** `txid = H(network | from | to | amount | fee | nonce | timestamp | public_key)`.
-- **Signature:** P-256 ECDSA over `H("SVC-SIGN-v1" | canonical(tx))`.
+- **Signature:** P-521 ECDSA over the full 64-byte `H("SVC-SIGN-v2" | canonical(tx))` digest.
 - **Account state:** `(balance, nonce)`.
 - **Chain state:** the map `S: Address -> Account` obtained by replaying every
   block from genesis.
-- **Block reward:** `R = 50 SVC` per block.
+- **Block subsidy:** `R(h) = (100 * 10^8) >> floor(h / 210000)` base units
+  (100 SVC initially, halved every 210,000 blocks, Bitcoin-style), subject to
+  `sum R(h) = 42,000,000 * 10^8` base units.
+- **Block reward:** subsidy `R(h)` plus included transaction fees, paid to
+  `block.miner`.
 - **Automatic fee:** `f(a) = max(1, ceil(a / 1000))` base units for `a > 0`.
 
 A transaction is valid only if its signature verifies, its fee is at least
@@ -97,7 +96,7 @@ pub struct Transaction {
     pub nonce: u64,
     pub timestamp: u64,
     pub public_key: String, // compressed SEC1 hex; empty for coinbase
-    pub signature: String,  // 64-byte compact ECDSA hex; empty for coinbase
+    pub signature: String,  // 132-byte compact ECDSA hex; empty for coinbase
 }
 
 impl Transaction {
@@ -110,7 +109,7 @@ impl Transaction {
     }
 
     pub fn id(&self) -> Hash {
-        sha3_256(&self.canonical())
+        sha512(&self.canonical())
     }
 }
 ```
@@ -122,8 +121,8 @@ Example transaction:
 
 ```json
 {
-  "from": "svc14f37a0cd9a951f302ebee735c10c2ec821c01d9b66ff649025b1e9a4b2b9a689",
-  "to":   "svc11e1e7c404a8daabfdde5365e9f0d2d6768eda8c2c0de56934e073db0c995a8d3",
+  "from": "svc17c9177a79afefb7ff68bb25de80af088a5a865ca0b23a690a0c2867a380f3f2169ee55db1f7248aa2a87120a36f087da22de497796a13e7109448f6b2b4d1b8a",
+  "to":   "svc1064be66510b529912f18102afd32d53227dce8cca54b02f507faecc4ca957c86395e0ddb15e40a139e6448c86f52b216a6a85832b656fe36cde60a3494aa09f2",
   "amount": 100000000,
   "fee": 100000,
   "nonce": 0,
@@ -197,9 +196,9 @@ if !is_valid_address(&block.miner) { return Err(InvalidMiner); }
 if !block.transactions[0].is_coinbase() { return Err(NoCoinbase); }
 ```
 
-The coinbase must pay exactly `50 SVC` to `block.miner`, use the block height as
-its nonce, and use the block timestamp. This binds the reward to both the miner
-and the block.
+The coinbase must pay exactly `R(block.index)` to `block.miner`, use the block
+height as its nonce, and use the block timestamp. This binds the subsidy to both
+the miner and the block; extra proof-of-work zeros never change the amount.
 
 ### 4.3 State transition
 
@@ -427,53 +426,37 @@ The local JSON RPC is the boundary between the node and user-facing tools:
 
 ## 9. Initial distribution
 
-The current testnet chain was rebuilt with a deterministic 2:1 allocation over
-36 reward blocks following genesis.
+There is **no premine, preset allocation, or automatic mining** in `svc-v2`. A
+fresh data directory contains only the deterministic genesis block. Coins enter
+circulation solely when a miner explicitly builds and submits a block; the
+subsidy starts at 100 SVC and halves every 210,000 blocks, for a total hard cap
+of 42,000,000 SVC.
 
-| Recipient | Wallet file | Blocks | Amount |
-| --- | --- | ---: | ---: |
-| primary (`bitcoin`) | `/home/user/home/bitcoin.json` | 24 | 1200 SVC |
-| secondary (`newcoin`) | `/home/user/home/newcoin.json` | 12 | 600 SVC |
-| genesis protocol address | deterministic | 1 | 50 SVC |
+| Source | Recipient | Amount |
+| --- | --- | --- |
+| Genesis coinbase | deterministic genesis address | `R(0)` = 100 SVC |
+| Explicitly mined block at height `h` | address supplied by the miner | `R(h)` |
 
-Total supply at genesis + premine: `1850 SVC` in base units. The two initial
-wallets receive `1800 SVC`, split exactly `1200:600 = 2:1`.
+No wallet starts with a balance. The genesis address has no published key, so
+its coins are not spendable unless that key is known. The old `--premine`,
+`--premine-share`, weighted miner schedule, and GUI auto-mining were removed
+from `svc-v2`; the previous test allocation is not part of this chain.
 
-The distribution is generated by a weighted miner schedule:
-
-```rust
-// src/node/service.rs (abridged)
-fn premine_schedule(shares: &[(String, u64)]) -> Vec<String> {
-    let mut schedule = Vec::new();
-    for (address, weight) in shares {
-        for _ in 0..*weight {
-            schedule.push(address.clone());
-        }
-    }
-    schedule
-}
-```
-
-With shares `[(bitcoin, 2), (newcoin, 1)]`, the sequence is
-`bitcoin, bitcoin, newcoin, …` repeated nine times, giving 24 and 12 blocks.
-
-Reproduction command:
+Reproduction command for a fresh v1 node:
 
 ```bash
-PRIMARY=svc14f37a0cd9a951f302ebee735c10c2ec821c01d9b66ff649025b1e9a4b2b9a689
-SECONDARY=svc11e1e7c404a8daabfdde5365e9f0d2d6768eda8c2c0de56934e073db0c995a8d3
-
 ./target/release/svc-node \
-  --data-dir data/node1 \
+  --data-dir data/v2 \
   --rpc 127.0.0.1:9400 \
-  --miner "$PRIMARY" \
-  --premine 36 \
-  --premine-share "$PRIMARY:2" \
-  --premine-share "$SECONDARY:1"
+  --no-tor --no-clearnet --no-default-seeds
 ```
 
-The labels `bitcoin` and `newcoin` are wallet names in this SaveCoins testnet,
-not external Bitcoin addresses.
+Create coins only by an explicit mining request:
+
+```bash
+./target/release/svc-miner --data-dir data/v2 \
+  mine --address <svc1...> --node 127.0.0.1:9400 --blocks 1
+```
 
 ---
 
@@ -488,7 +471,7 @@ nonce is accepted.
 
 ### Forgery
 
-Addresses are hashes of compressed P-256 public keys. `check_transfer` requires
+Addresses are hashes of compressed P-521 public keys. `check_transfer` requires
 that the public key hash to the sender address and that the ECDSA signature
 verifies over the domain-separated canonical payload.
 
@@ -516,9 +499,10 @@ but blocking issues for a live network.
 
 ### Economic centralization
 
-Two wallets hold the entire premine. This is disclosed explicitly. A public
-launch would need a different allocation, independent miners, and a transparent
-emission schedule.
+No wallet holds a premine or privileged allocation. Supply comes only from
+block subsidies and fees paid to miners who submit valid blocks. A public
+launch still needs independent miners and broad adoption to avoid concentration
+in the earliest miners.
 
 ---
 
@@ -537,8 +521,8 @@ emission schedule.
    store the full `chain.jsonl`.
 6. **Formal review.** Fuzz the wire decoder, audit cryptographic code paths,
    and publish reproducible signed binaries.
-7. **Genesis policy.** Decide whether the testnet premine is disclosed, burned,
-   or replaced by a fresh live genesis before any production launch.
+7. **Emission review.** The subsidy is fixed at 100 SVC with a halving every
+   210,000 blocks; review this schedule before any production launch.
 
 ---
 
@@ -547,8 +531,9 @@ emission schedule.
 SaveCoins demonstrates a compact electronic cash testnet with onion and
 clearnet transports, signed distributed peer discovery, torrent-style block
 sync, account-based transfers, automatic miner-paid fees, and a GUI with a
-dedicated Miner tab. The current chain is a transparent 2:1 testnet distribution
-over two initial wallets.
+dedicated Miner tab. `svc-v2` has no premine or preset allocation; coins are
+created only by explicit proof-of-work mining and issuance stops at 42,000,000
+SVC.
 
 The system is usable as a research and development network. It is not yet a
 production currency. The remaining work is mostly in consensus hardening,
@@ -564,7 +549,7 @@ in the basic ledger mechanics.
    Onion Router*. USENIX Security Symposium, 2004.
 3. The Arti Project. *Arti: A Rust Tor Implementation*. Tor Project documentation.
 4. I2P Project. *Network Layer and Reseed Documentation*.
-5. NIST. *FIPS 202: SHA-3 Standard*. 2015.
+5. NIST. *FIPS 180-4: Secure Hash Standard (SHS)*. 2015.
 6. NIST. *FIPS 186-5: Digital Signature Standard (DSS)*. 2023.
 
 ---
@@ -575,12 +560,13 @@ in the basic ledger mechanics.
 # Build
 cargo build --release
 
-# Run a node with the published 2:1 distribution
-PRIMARY=svc14f37a0cd9a951f302ebee735c10c2ec821c01d9b66ff649025b1e9a4b2b9a689
-SECONDARY=svc11e1e7c404a8daabfdde5365e9f0d2d6768eda8c2c0de56934e073db0c995a8d3
-./target/release/svc-node --data-dir data/node1 --rpc 127.0.0.1:9400 \
-  --miner "$PRIMARY" --premine 36 \
-  --premine-share "$PRIMARY:2" --premine-share "$SECONDARY:1"
+# Run a fresh node (genesis only, no premine)
+./target/release/svc-node --data-dir data/v2 --rpc 127.0.0.1:9400 \
+  --no-tor --no-clearnet --no-default-seeds
+
+# Create coins only by an explicit mining request
+./target/release/svc-miner --data-dir data/v2 \
+  mine --address <svc1...> --node 127.0.0.1:9400 --blocks 1
 
 # Optional: advertise a clearnet endpoint in addition to the onion service
 ./target/release/svc-node --data-dir data/clear --rpc 127.0.0.1:9401 \

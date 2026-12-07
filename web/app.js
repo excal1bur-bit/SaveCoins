@@ -46,8 +46,13 @@ $('add-peer').addEventListener('click', async () => {
   const endpoint = $('peer-input').value.trim();
   $('notice').textContent = 'adding…';
   try {
+    const token = $('rpc-token').value.trim();
+    if (!token) throw new Error('enter the node rpc-token to add a peer');
     const result = await api('/api/peers', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint }),
+      method: 'POST', headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      }, body: JSON.stringify({ endpoint }),
     });
     $('notice').textContent = result.message;
     $('peer-input').value = '';
