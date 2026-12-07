@@ -2,7 +2,8 @@
 
 ## Crate layout
 
-Single Cargo package `savecoins`: one library and four binaries.
+Single Cargo package `savecoins`: one library and four binaries, plus a separate
+native Android project in `android/`.
 
 | Path | Responsibility |
 | --- | --- |
@@ -17,12 +18,13 @@ Single Cargo package `savecoins`: one library and four binaries.
 | `src/net/seeds.rs` | I2P-style default seed roster plus user-maintained `seeds.txt` |
 | `src/net/peers.rs` | Peer store, persistence, gossip merge |
 | `src/net/arti.rs` | Embedded Arti client, onion service lifecycle, inbound/outbound streams |
-| `src/node/rpc.rs` | Loopback HTTP JSON RPC with bearer-token auth + read-only browser dashboard |
+| `src/node/rpc.rs` | Loopback HTTP JSON RPC with bearer-token auth, optional payment allowlist (`--public-api`) + read-only browser dashboard |
 | `src/node/service.rs` | Node orchestration, connections, gossip, DHT, piece/mempool sync |
 | `src/wallet/` | Key files, PBKDF2-HMAC-SHA512 encryption, transfer/message signing |
 | `src/miner/` | Explicit template mining loop |
 | `src/bin/` | `svc-node`, `svc-wallet`, `svc-miner`, `svc-gui` |
 | `web/` | Browser dashboard assets (embedded at compile time) |
+| `android/app/src/main/java/eu/savecoin/wallet/` | Android GUI, P-521 wallet/signer, HTTPS node client, Keystore storage |
 
 ## Startup flow
 
@@ -44,9 +46,12 @@ Single Cargo package `savecoins`: one library and four binaries.
    endpoint under the same identity. `seeds.default.txt`, `--bootstrap` and
    `seeds.txt` accept onion or clearnet first-contact hints;
    `--no-default-seeds` skips the bundled roster.
-6. Local RPC starts for the CLIs, the browser dashboard and the native GUI.
-   State-changing and wallet-facing endpoints require the bearer token; the
-   dashboard uses a small public read-only subset.
+6. Local RPC starts for the CLIs, the browser dashboard, the native GUI and
+   mobile clients. State-changing and wallet-facing endpoints require the
+   bearer token; the dashboard uses a small public read-only subset. With
+   `--public-api`, a TLS-fronted node additionally allows payment reads and
+   rate-limited `POST /api/tx`, while block/peer/template/identity/DHT/seed
+   control stays token-only.
 7. Async loops accept onion streams and public clearnet TCP streams, then
    run 5-second maintenance: re-advertise signed records, share the full known
    peer roster, issue DHT lookups, reconnect to known/nearby peers, ping.
@@ -135,6 +140,33 @@ Wallets live wherever `--wallet-dir` points. Wallet files are version 3, hold a
 P-521 private scalar, and use PBKDF2-HMAC-SHA512 + AES-256-GCM when a password is
 set.
 
+## Android client
+
+`android/` is a standalone Gradle project. It does not embed a node or a chain;
+it is a key holder and signer plus a thin HTTPS client:
+
+- `SvcWallet` mirrors `core::tx` and `wallet`: P-521 key generation/import,
+  compressed SEC1 public keys, `svc1` addresses, the exact canonical transaction
+  string, the `SVC-SIGN-v2` domain separator, and fixed-width `r || s`
+  signatures. BouncyCastle supplies the curve arithmetic; no platform EC
+  provider is assumed.
+- `WalletStore` seals the 66-byte private scalar with an AES-256-GCM key in the
+  Android Keystore. `allowBackup=false` keeps the sealed blob out of cloud
+  backups; the user must export the plaintext wallet JSON for recovery.
+- `NodeClient` talks to `/api/health`, `/api/status`, `/api/blocks`,
+  `/api/balance`, `/api/activity` and `POST /api/tx`, with an optional bearer
+  token for private nodes.
+- `MainActivity` is the GUI: create/import/export, balance/nonce, recent
+  activity, and a send form that signs locally and only transmits the signed
+  transaction.
+
+Trust model: the node is trusted for chain reads (no SPV proofs yet), so it can
+lie or censor, but it never receives the private key and cannot forge the
+signature. The public API deliberately omits peer/block/template/identity/DHT
+control, and the reverse proxy should expose only the payment allowlist. See
+[`docs/ANDROID.md`](docs/ANDROID.md) and
+[`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md).
+
 ## Security notes
 
 - Onion services hide node locations. Peer records additionally carry a
@@ -142,7 +174,9 @@ set.
 - Blocks and transactions are fully validated; the account model prevents
   double spends and nonce reuse.
 - The RPC is loopback-only and token-authenticated. The public dashboard has a
-  deliberately small read-only endpoint set.
+  deliberately small read-only endpoint set. A public payment node adds only the
+  wallet-read and signed-transaction routes, rate-limits `POST /api/tx`, and
+  must sit behind a TLS reverse proxy; the RPC port itself is never exposed.
 - Proof of work is not a security guarantee yet; forks use block count, not
   accumulated work. Cumulative-work fork choice and Sybil/Eclipse defenses are
   still open launch tasks.

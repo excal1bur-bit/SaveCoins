@@ -28,8 +28,10 @@ authoritative description of `svc-v2`.
 3. **Simple, auditable core** — account + nonce state, SHA-512 consensus hashes,
    P-521 ECDSA over full SHA-512, full replay validation on every start, one JSON
    block per line.
-4. **Usable locally** — a native desktop GUI, CLI wallet, CPU miner and a
-   browser dashboard talk to the same token-authenticated local JSON RPC.
+4. **Usable locally and on mobile** — a native desktop GUI, CLI wallet, CPU
+   miner and browser dashboard talk to the same token-authenticated local JSON
+   RPC. A native Android wallet signs P-521 transfers on the phone and reads a
+   public node over HTTPS; the key never reaches the server.
 5. **No silent distribution** — no premine, no automatic allocation and no
    background mining; coins exist only after explicit manual mining.
 
@@ -41,10 +43,13 @@ authoritative description of `svc-v2`.
 | `svc-wallet` | Create/unlock P-521 wallets, query balances, sign transfers and messages |
 | `svc-miner` | Pull templates from the node and submit proof-of-work blocks on request |
 | `svc-gui` | egui/eframe desktop app; auto-starts a node, syncs wallets/history, manual mining controls |
+| `android/` | native Android wallet: local P-521 keys, Keystore sealing, HTTPS node client, send/receive GUI |
 
 The library is split into `core` (hash, merkle, transaction, chain),
 `net` (protocol, identity, DHT, seeds, peer store, Arti), `node` (RPC and
-service), `miner`, and `wallet`. See [`ARCHITECTURE.md`](ARCHITECTURE.md).
+service), `miner`, and `wallet`. The Android app in `android/` reimplements only
+the wallet/signing and node-client layers in Java. See
+[`ARCHITECTURE.md`](ARCHITECTURE.md) and [`docs/ANDROID.md`](docs/ANDROID.md).
 
 ## Chain parameters
 
@@ -84,12 +89,30 @@ The GUI connects to `127.0.0.1:9400` if a node is already running, and otherwise
 starts its own with `data/node-gui`. No coins are created by startup; pressing a
 Miner-tab button or running `svc-miner` is the only way to produce blocks.
 
+## Public payment node
+
+A node that serves the Android wallet keeps RPC on loopback and starts with
+`--public-api`. Only health/status/tip/manifest/blocks/block/balance/activity/help
+reads and `POST /api/tx` become unauthenticated; block submission, peer
+management, templates, identity, DHT and seed endpoints still require the
+bearer token. `POST /api/tx` is limited to 30 submissions per source IP per
+minute. Put the node behind a TLS reverse proxy and expose only those routes.
+The full walkthrough for `savecoin.eu` is in
+[`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md); the Android build
+and backup flow is in [`docs/ANDROID.md`](docs/ANDROID.md).
+
 ## Not yet solved
 
 Early-beta consensus has no cumulative-work fork choice, no Sybil/Eclipse
 defense and no audited cryptography. Wallet encryption, signature
 canonicalization and token auth are local hardening, not a security audit. A
-joining node needs one peer invitation out of band. Launch tasks are tracked in
+joining node needs one peer invitation out of band.
+
+The Android app is a hot wallet, not an SPV client: it trusts the configured
+node for balances, history and tips. A malicious node can lie or censor, but it
+cannot forge a P-521 signature or spend without the phone's key. Use a node you
+operate or trust, keep only spending funds on the phone, and export the wallet
+backup before uninstalling. Launch tasks are tracked in
 [`docs/PUBLISH.md`](docs/PUBLISH.md).
 
 ## License

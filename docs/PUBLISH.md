@@ -1,6 +1,6 @@
 # Publishing the protocol and bringing the chain live
 
-Last updated: 2026-11-28. This is a planning document, not a promise.
+Last updated: 2026-12-08. This is a planning document, not a promise.
 
 SaveCoins is currently a **P-521/SHA-512 early beta** (`svc-v2`), with a fresh genesis,
 no premine, no automatic mining and token-authenticated local RPC. Publishing the
@@ -99,6 +99,30 @@ been an independent audit. There is nothing to speculate on yet.
   estimation, offline signing, and clear address-reuse guidance.
 - Packaged installers for Linux/Windows/macOS with signed updates.
 - Human-readable transaction history and payment requests in the GUI.
+
+### Android wallet and public payment node
+
+- [x] Native Android wallet with local P-521 signing, Android Keystore
+  sealing, wallet v3 export/import, balance/nonce/activity and send/receive UI.
+- [x] `--public-api` payment allowlist: chain reads plus rate-limited
+  `POST /api/tx`, with block/peer/template/identity/DHT/seed control still
+  token-only.
+- [x] Deployment walkthrough for DNS, TLS, reverse proxy, systemd, firewall,
+  mining and backups (`docs/DEPLOY_PUBLIC_NODE.md`).
+- [ ] Produce a release-signed APK with a documented, reproducible build and a
+  published SHA-256 checksum. Do not ship the debug key.
+- [ ] Add QR receive/scan, an address book, multi-account support and optional
+  offline signing.
+- [ ] Replace node-trusted reads with header/Merkle-proof verification (SPV), or
+  query several independent nodes and compare.
+- [ ] Add an edge rate limit and abuse monitoring for the public payment API;
+  the node's 30 tx/min/IP is only a backstop.
+- [ ] Decide whether a public payment node should accept only fee-above-floor
+  transactions during spam, and document the policy.
+- [ ] Test the app on a physical device against a real HTTPS deployment,
+  including certificate renewal and network switching.
+- [ ] Independent review of the Java signer against the Rust reference,
+  especially scalar padding, DER/fixed-width conversion and address derivation.
 
 ### Governance and legal
 

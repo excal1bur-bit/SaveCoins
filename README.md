@@ -12,10 +12,13 @@ incompatible.
 
 See [`PROJECT.md`](PROJECT.md) for a short project description,
 [`ARCHITECTURE.md`](ARCHITECTURE.md) for internals,
-[`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the wire/RPC format, and
-[`docs/PUBLISH.md`](docs/PUBLISH.md) for launch tasks that are still open.
-`docs/WHITEPAPER.md` is an older research draft and still describes the retired
-testnet rules; treat the code and this README as authoritative for `svc-v2`.
+[`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the wire/RPC format,
+[`docs/ANDROID.md`](docs/ANDROID.md) for the mobile wallet, and
+[`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md) for a public
+`savecoin.eu` deployment. [`docs/PUBLISH.md`](docs/PUBLISH.md) lists launch
+tasks that are still open. `docs/WHITEPAPER.md` is an older research draft and
+still describes the retired testnet rules; treat the code and this README as
+authoritative for `svc-v2`.
 
 ## What is here
 
@@ -28,7 +31,8 @@ testnet rules; treat the code and this README as authoritative for `svc-v2`.
 | Consensus | SHA-512 hashes, account + nonce state, P-521 ECDSA over full SHA-512, PoW difficulty 8–24 bits |
 | Wallets | P-521 key files, encrypted with PBKDF2-HMAC-SHA512 + AES-256-GCM; session-only decrypted keys |
 | GUI | native **egui/eframe** desktop app plus a read-only browser dashboard |
-| RPC | loopback-only JSON RPC with a required bearer token |
+| Android | native P-521 wallet app that signs locally and reads a public node over HTTPS |
+| RPC | loopback JSON RPC with a required bearer token; `--public-api` exposes only payment reads and `POST /api/tx` |
 
 ## Requirements
 
@@ -112,8 +116,22 @@ data. Only the read-only endpoints used by the bundled dashboard
 (`/api/status`, `/api/tip`, `/api/blocks`, `/api/peers`, `/api/mempool`) and the
 static dashboard files are public.
 
-The RPC bind is loopback-only. Public nodes should run with `--no-rpc` and expose
-only the P2P listener; see `docs/PUBLIC_NODE_API_REMOVAL.md`.
+The RPC bind is loopback by default. A public payment node keeps it on loopback
+and starts with `--public-api`; a TLS reverse proxy then exposes only the
+payment routes. That flag makes these unauthenticated:
+
+- reads: `/api/health`, `/api/status`, `/api/tip`, `/api/manifest`,
+  `/api/blocks`, `/api/block`, `/api/balance`, `/api/activity`, `/api/help`;
+- `POST /api/tx` for signed transactions, limited to 30 submissions per source
+  IP per minute.
+
+Everything else still requires the bearer token, including `POST /api/block`,
+`POST /api/peers`, `/api/template`, `/api/identity`, `/api/dht` and
+`/api/seeds`. Never expose the RPC port directly. See
+[`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md) for the DNS, TLS,
+firewall, systemd and reverse-proxy example, and
+[`docs/PUBLIC_NODE_API_REMOVAL.md`](docs/PUBLIC_NODE_API_REMOVAL.md) for the
+threat model behind the allowlist.
 
 The node creates the token file; the CLI tools and GUI find it via their data
 directory options:
@@ -125,6 +143,31 @@ svc-wallet --wallet-dir data/wallet1 --rpc-data-dir data/node1 balance --name al
 ```
 
 Use `--rpc-token` on any of them to override the file.
+
+## Android wallet
+
+The `android/` directory contains a native Java wallet with a single-screen GUI:
+node and chain status, a P-521 wallet created on the phone, balance and nonce,
+recent activity, and locally signed transfers. The private key is sealed with
+an Android Keystore AES-256-GCM key and never leaves the device; only signed
+transactions reach the node.
+
+```bash
+cd android
+export JAVA_HOME=/path/to/jdk-21
+export ANDROID_HOME=/path/to/android-sdk
+./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Set the node URL to `https://savecoin.eu`, create a wallet, **export the JSON
+backup**, and test with a small amount. Exported backups use the same wallet
+version 3 JSON as `svc-wallet`, so the two clients can share a key.
+
+The app needs a node started with `--public-api` behind HTTPS. See
+[`docs/ANDROID.md`](docs/ANDROID.md) for build, signing, backup and security
+details, and [`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md) for the
+server walkthrough.
 
 ## GUI
 

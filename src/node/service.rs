@@ -62,6 +62,9 @@ pub struct NodeConfig {
     pub miner_address: Option<String>,
     /// Run RPC/mining without Tor (useful for local tests).
     pub no_tor: bool,
+    /// Allow payment-wallet reads and signed transaction submission without
+    /// the RPC bearer token. Intended behind a TLS reverse proxy.
+    pub public_api: bool,
 }
 
 impl Default for NodeConfig {
@@ -81,6 +84,7 @@ impl Default for NodeConfig {
             max_peers: 24,
             miner_address: None,
             no_tor: false,
+            public_api: false,
         }
     }
 }
@@ -424,7 +428,8 @@ pub async fn run(config: NodeConfig) -> Result<()> {
     )
     .with_seeds(&seeds_path)
     .with_endpoint(state.local_endpoint())
-    .with_token(rpc_token);
+    .with_token(rpc_token)
+    .with_public_api(config.public_api);
     if let Some(endpoint) = &state.clearnet {
         context = context.with_clearnet(endpoint.endpoint());
     }

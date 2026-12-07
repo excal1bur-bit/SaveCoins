@@ -51,6 +51,11 @@ struct Args {
     /// Disable Tor (RPC/mining only; useful for local tests)
     #[arg(long)]
     no_tor: bool,
+    /// Expose payment-wallet reads and signed transaction submission without
+    /// the RPC token. Put this behind a TLS reverse proxy. Node-control
+    /// endpoints (peers, block submission, templates) still require the token.
+    #[arg(long)]
+    public_api: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -94,6 +99,7 @@ async fn main() -> Result<()> {
         max_peers: args.max_peers,
         miner_address: args.miner,
         no_tor: args.no_tor,
+        public_api: args.public_api,
     };
     service::run(config).await
 }

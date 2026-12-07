@@ -4,10 +4,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rand::RngCore;
@@ -24,14 +25,34 @@ use crate::net::seeds;
 pub const DEFAULT_RPC: &str = "127.0.0.1:9400";
 pub const RPC_TOKEN_FILE: &str = "rpc-token";
 const MAX_MEMPOOL: usize = 4096;
-/// Read-only endpoints used by the bundled dashboard without a token.
-const PUBLIC_GET: [&str; 5] = [
+/// Public transaction submissions allowed per source IP per minute when
+/// `--public-api` is enabled. Wallets normally send one transaction at a time.
+const PUBLIC_TX_PER_MINUTE: u32 = 30;
+/// Read-only endpoints that are always public.
+const PUBLIC_GET: [&str; 6] = [
+    "/api/health",
     "/api/status",
     "/api/tip",
     "/api/blocks",
     "/api/peers",
     "/api/mempool",
 ];
+/// Extra read-only endpoints unlocked by `--public-api` for payment wallets.
+/// They expose chain history and account balances but never node control.
+const PUBLIC_PAYMENT_GET: [&str; 6] = [
+    "/api/block",
+    "/api/manifest",
+    "/api/balance",
+    "/api/activity",
+    "/api/health",
+    "/api/help",
+];
+
+#[derive(Default)]
+struct RateWindow {
+    started: Option<Instant>,
+    count: u32,
+}
 
 pub type NotifyTx = Arc<dyn Fn(Transaction) + Send + Sync>;
 pub type NotifyBlock = Arc<dyn Fn(Block) + Send + Sync>;
@@ -93,6 +114,10 @@ pub struct RpcContext {
     pub seeds_path: Option<PathBuf>,
     pub default_seeds_path: Option<PathBuf>,
     token: String,
+    /// When true, chain reads and signed transaction submission work without
+    /// the bearer token. Node-control endpoints stay authenticated.
+    public_api: bool,
+    public_tx_rate: Arc<Mutex<HashMap<IpAddr, RateWindow>>>,
     on_tx: NotifyTx,
     on_block: NotifyBlock,
     on_peer: NotifyPeer,
@@ -121,6 +146,8 @@ impl RpcContext {
             seeds_path: None,
             default_seeds_path: None,
             token: String::new(),
+            public_api: false,
+            public_tx_rate: Arc::new(Mutex::new(HashMap::new())),
             on_tx: Arc::new(|_| {}),
             on_block: Arc::new(|_| {}),
             on_peer: Arc::new(|_| {}),
@@ -152,6 +179,48 @@ impl RpcContext {
         self
     }
 
+    /// Expose payment-wallet reads and `POST /api/tx` without the bearer
+    /// token. Intended for a node behind a TLS reverse proxy; administrative
+    /// endpoints still require the token.
+    pub fn with_public_api(mut self, public: bool) -> Self {
+        self.public_api = public;
+        self
+    }
+
+    /// Fixed one-minute window per source IP. Returns false when the caller
+    /// has exceeded the public transaction budget.
+    fn allow_public_tx(&self, peer: Option<IpAddr>) -> bool {
+        if !self.public_api {
+            return true;
+        }
+        let Some(peer) = peer else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut windows = self.public_tx_rate.lock().unwrap();
+        if windows.len() > 4096 {
+            windows.retain(|_, window| {
+                window
+                    .started
+                    .is_none_or(|start| now.duration_since(start) < Duration::from_secs(120))
+            });
+        }
+        let window = windows.entry(peer).or_default();
+        match window.started {
+            Some(start) if now.duration_since(start) < Duration::from_secs(60) => {
+                if window.count >= PUBLIC_TX_PER_MINUTE {
+                    return false;
+                }
+                window.count += 1;
+            }
+            _ => {
+                window.started = Some(now);
+                window.count = 1;
+            }
+        }
+        true
+    }
+
     pub fn with_callbacks(
         mut self,
         on_tx: NotifyTx,
@@ -170,7 +239,13 @@ pub fn serve(context: RpcContext, address: &str) -> Result<()> {
         bail!("RPC token is required; pass --rpc-token or keep rpc-token in the data directory");
     }
     let listener = TcpListener::bind(address)?;
-    tracing::info!("authenticated RPC listening on http://{address}");
+    if context.public_api {
+        tracing::info!(
+            "RPC listening on http://{address} (public payment API enabled; admin endpoints still require the token)"
+        );
+    } else {
+        tracing::info!("authenticated RPC listening on http://{address}");
+    }
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
@@ -188,6 +263,7 @@ pub fn serve(context: RpcContext, address: &str) -> Result<()> {
 }
 
 fn handle_stream(stream: TcpStream, context: RpcContext) -> Result<()> {
+    let peer = stream.peer_addr().ok().map(|address| address.ip());
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
@@ -214,12 +290,39 @@ fn handle_stream(stream: TcpStream, context: RpcContext) -> Result<()> {
         headers.insert(name, value);
     }
 
-    if requires_token(&method, path) && !token_matches(&context, &headers) {
+    let cors = context.public_api;
+    if method == "OPTIONS" && cors {
+        write_response(reader.get_mut(), 204, "text/plain", "", true)?;
+        return Ok(());
+    }
+    if requires_token(context.public_api, &method, path) && !token_matches(&context, &headers) {
         write_response(
             reader.get_mut(),
             401,
             "application/json",
             &json!({ "error": "RPC token required or invalid" }).to_string(),
+            cors,
+        )?;
+        return Ok(());
+    }
+    // Only trust a forwarding header when the direct peer is the local reverse
+    // proxy. A direct remote caller cannot spoof its way out of the limit.
+    let rate_peer = if peer.is_some_and(|address| address.is_loopback()) {
+        forwarded_ip(&headers).or(peer)
+    } else {
+        peer
+    };
+    if context.public_api
+        && method == "POST"
+        && path == "/api/tx"
+        && !context.allow_public_tx(rate_peer)
+    {
+        write_response(
+            reader.get_mut(),
+            429,
+            "application/json",
+            &json!({ "error": "too many transaction submissions; retry in a minute" }).to_string(),
+            cors,
         )?;
         return Ok(());
     }
@@ -230,11 +333,40 @@ fn handle_stream(stream: TcpStream, context: RpcContext) -> Result<()> {
     reader.read_exact(&mut body)?;
 
     let (status, content_type, payload) = route(&context, &method, path, query, &body);
-    write_response(reader.get_mut(), status, content_type, &payload)
+    write_response(
+        reader.get_mut(),
+        status,
+        content_type,
+        &payload,
+        context.public_api,
+    )
 }
 
-fn requires_token(method: &str, path: &str) -> bool {
-    path.starts_with("/api/") && (method != "GET" || !PUBLIC_GET.contains(&path))
+fn requires_token(public_api: bool, method: &str, path: &str) -> bool {
+    if !path.starts_with("/api/") {
+        return false;
+    }
+    if public_api {
+        if method == "GET" && (PUBLIC_GET.contains(&path) || PUBLIC_PAYMENT_GET.contains(&path)) {
+            return false;
+        }
+        if method == "POST" && path == "/api/tx" {
+            return false;
+        }
+    }
+    method != "GET" || !PUBLIC_GET.contains(&path)
+}
+
+/// Client address supplied by a local TLS reverse proxy. Caddy and nginx both
+/// emit `X-Forwarded-For`; `X-Real-IP` is accepted as a fallback.
+fn forwarded_ip(headers: &HashMap<String, String>) -> Option<IpAddr> {
+    if let Some(value) = headers.get("x-forwarded-for")
+        && let Some(first) = value.split(',').next()
+        && let Ok(address) = first.trim().parse()
+    {
+        return Some(address);
+    }
+    headers.get("x-real-ip")?.trim().parse().ok()
 }
 
 fn token_matches(context: &RpcContext, headers: &HashMap<String, String>) -> bool {
@@ -254,17 +386,25 @@ fn write_response(
     status: u16,
     content_type: &str,
     payload: &str,
+    cors: bool,
 ) -> Result<()> {
     let reason = match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        429 => "Too Many Requests",
         _ => "Internal Server Error",
     };
+    let cors_headers = if cors {
+        "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-SVC-Token\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    } else {
+        ""
+    };
     let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cors_headers}Connection: close\r\n\r\n{payload}",
         payload.len()
     );
     stream.write_all(response.as_bytes())?;
@@ -300,6 +440,12 @@ fn route(
                 include_str!("../../web/app.js").into(),
             );
         }
+        ("GET", "/api/health") => Ok(json!({
+            "ok": true,
+            "network": tx::NETWORK,
+            "protocol": PROTOCOL_VERSION,
+            "height": context.chain.lock().unwrap().height(),
+        })),
         ("GET", "/api/status") => status_json(context),
         ("GET", "/api/tip") => tip_json(context),
         ("GET", "/api/manifest") => Ok(json!(context.chain.lock().unwrap().manifest())),
@@ -672,13 +818,14 @@ pub fn parse_endpoint(endpoint: &str) -> Result<PeerEndpoint> {
 fn help_json() -> Value {
     json!({
         "endpoints": [
-            "GET /api/status", "GET /api/tip", "GET /api/manifest",
+            "GET /api/health", "GET /api/status", "GET /api/tip", "GET /api/manifest",
             "GET /api/blocks?from=0&count=50", "GET /api/block?index=1",
             "GET /api/peers", "GET /api/identity", "GET /api/dht", "GET /api/seeds",
             "GET /api/mempool", "GET /api/balance?address=svc1… (balance, nonce, pending_nonce, fee_policy)",
             "GET /api/activity?address=svc1…,svc1…",
             "POST /api/tx", "POST /api/block", "POST /api/peers {\"endpoint\":\"onion:80 | host:port\"}"
-        ]
+        ],
+        "public_api": "With --public-api: GET health/status/tip/manifest/blocks/block/peers/mempool/balance/activity/help and POST tx work without a token; node-control endpoints still require it."
     })
 }
 
@@ -787,12 +934,38 @@ mod tests {
 
     #[test]
     fn dashboard_reads_are_public_but_state_changes_are_not() {
-        assert!(!requires_token("GET", "/api/status"));
-        assert!(!requires_token("GET", "/api/mempool"));
-        assert!(requires_token("GET", "/api/balance?address=svc1"));
-        assert!(requires_token("POST", "/api/tx"));
-        assert!(requires_token("POST", "/api/peers"));
-        assert!(!requires_token("GET", "/app.js"));
+        assert!(!requires_token(false, "GET", "/api/health"));
+        assert!(!requires_token(false, "GET", "/api/status"));
+        assert!(!requires_token(false, "GET", "/api/mempool"));
+        assert!(requires_token(false, "GET", "/api/balance"));
+        assert!(requires_token(false, "POST", "/api/tx"));
+        assert!(requires_token(false, "POST", "/api/peers"));
+        assert!(!requires_token(false, "GET", "/app.js"));
+    }
+
+    #[test]
+    fn public_api_unlocks_payment_wallet_routes_only() {
+        assert!(!requires_token(true, "GET", "/api/balance"));
+        assert!(!requires_token(true, "GET", "/api/activity"));
+        assert!(!requires_token(true, "GET", "/api/blocks"));
+        assert!(!requires_token(true, "POST", "/api/tx"));
+        // Node control remains authenticated even in public mode.
+        assert!(requires_token(true, "POST", "/api/block"));
+        assert!(requires_token(true, "POST", "/api/peers"));
+        assert!(requires_token(true, "GET", "/api/template"));
+    }
+
+    #[test]
+    fn forwarded_addresses_are_parsed_for_rate_limiting() {
+        let forwarded =
+            HashMap::from([("x-forwarded-for".into(), "203.0.113.9, 127.0.0.1".into())]);
+        assert_eq!(
+            forwarded_ip(&forwarded),
+            Some("203.0.113.9".parse().unwrap())
+        );
+        let real = HashMap::from([("x-real-ip".into(), "198.51.100.4".into())]);
+        assert_eq!(forwarded_ip(&real), Some("198.51.100.4".parse().unwrap()));
+        assert_eq!(forwarded_ip(&HashMap::new()), None);
     }
 
     #[test]

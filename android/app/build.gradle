@@ -1,0 +1,47 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'eu.savecoin.wallet'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "eu.savecoin.wallet"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "1.0"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packagingOptions {
+        resources.excludes += [
+            'META-INF/versions/9/OSGI-INF/MANIFEST.MF',
+            'META-INF/DEPENDENCIES',
+            'META-INF/LICENSE*',
+            'META-INF/NOTICE*'
+        ]
+    }
+
+    lint {
+        abortOnError false
+    }
+}
+
+dependencies {
+    // P-521 (secp521r1) ECDSA. Android's platform provider is not consistent
+    // across devices, so the wallet ships its own curve implementation.
+    implementation 'org.bouncycastle:bcprov-jdk15to18:1.78.1'
+}

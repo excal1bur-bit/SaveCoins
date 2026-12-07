@@ -292,8 +292,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let identity = NodeIdentity::generate().unwrap();
         let mut dht = Dht::with_store(8, dir.path().join(DHT_FILE));
-        let mut record = signed("a", &identity, 5);
-        record.last_seen = now();
+        let record = signed_at("a", &identity, now());
         assert!(dht.insert(record));
         let loaded = Dht::load(8, dir.path()).unwrap();
         assert_eq!(loaded.len(), 1);

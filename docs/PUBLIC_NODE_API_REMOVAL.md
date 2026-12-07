@@ -1,10 +1,34 @@
 # Public-node API removal map
 
+## Status (2026-12-08)
+
+The mobile wallet introduced a deliberate, narrow exception to the pure
+P2P-only target below. A public node can now start with `--public-api` and put a
+TLS reverse proxy in front of **only** the payment routes:
+
+- public: `/api/health`, `/api/status`, `/api/tip`, `/api/manifest`,
+  `/api/blocks`, `/api/block`, `/api/balance`, `/api/activity`, `/api/help`;
+- public with a per-IP limit: `POST /api/tx` (30/minute);
+- token-only: `/api/template`, `/api/identity`, `/api/dht`, `/api/seeds`,
+  `POST /api/block`, `POST /api/peers`.
+
+The RPC listener remains on `127.0.0.1`, the token remains required for node
+control, and the reverse proxy must return 404 for everything outside the
+allowlist. The full deployment walkthrough is in
+[`DEPLOY_PUBLIC_NODE.md`](DEPLOY_PUBLIC_NODE.md). The rest of this document is
+the threat model and the remaining plan for operators who want a pure P2P-only
+profile or a future split RPC design. In particular, the `--no-rpc` flag
+described below is **not implemented**; use `--public-api` with a proxy
+allowlist, or keep RPC loopback-only and do not expose it.
+
 ## Scope
 
 This map applies to the rewritten `svc-v2` P-521/SHA-512 code in this working tree. It does **not** apply to the retired `svc-tor-v1` / protocol-4 or `svc-v1` chains.
 
-Goal: a public server exposes **only the P2P protocol**. The JSON/dashboard layer becomes a local operator concern, never a WWW-facing service.
+Goal for a pure P2P-only profile: a public server exposes **only the P2P
+protocol**. The JSON/dashboard layer becomes a local operator concern, never a
+WWW-facing service. The implemented payment profile is the narrow exception
+described above.
 
 ---
 

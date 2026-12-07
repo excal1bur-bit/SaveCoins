@@ -1,0 +1,405 @@
+# Deploying a public SaveCoins payment node on `savecoin.eu`
+
+This is the operational walkthrough for a **`svc-v2`** node that serves the
+Android wallet over HTTPS while keeping node-control RPC private. It assumes a
+fresh Debian 12 or Ubuntu 24.04 server with a public IPv4 address. Commands use
+`/opt/savecoins` for binaries and `/var/lib/savecoins` for chain data.
+
+> **Beta warning.** `svc-v2` consensus and cryptography are unaudited. Do not
+> treat this deployment as a bank. Start with a small wallet and keep an offline
+> backup of every key.
+
+## 0. What you are building
+
+```
+Android wallet  ──HTTPS 443──►  Caddy / nginx  ──HTTP 127.0.0.1:9500──►  svc-node
+                                                                         │
+other svc-v2 peers ◄──────────── clearnet TCP 9411 ──────────────────────┘
+```
+
+- **P2P** listens on `0.0.0.0:9411` and is advertised as `savecoin.eu:9411`.
+- **RPC** stays on loopback. `--public-api` unlocks only the payment endpoints:
+  chain reads, balances, activity and signed transaction submission.
+- **Admin** endpoints (`POST /api/block`, `POST /api/peers`, `/api/template`,
+  `/api/identity`, `/api/dht`, `/api/seeds`) still require the 256-bit bearer
+  token in `/var/lib/savecoins/rpc-token`.
+- **TLS** is terminated by Caddy or nginx. Never expose port 9500 directly.
+
+## 1. Prerequisites
+
+- A VPS with at least 2 GB RAM, 20 GB disk, and a static public IPv4 address.
+- Control of the `savecoin.eu` DNS zone.
+- Ports **22**, **80**, **443**, and **9411/tcp** open. Do **not** open 9500.
+- A dedicated non-root Unix user for the node.
+- Optionally an IPv6 address; publish an `AAAA` record if you have one.
+
+## 2. DNS
+
+Create these records at your registrar or DNS host:
+
+| Name | Type | Value | Proxy |
+| --- | --- | --- | --- |
+| `savecoin.eu` | `A` | your VPS IPv4 | **DNS only** |
+| `savecoin.eu` | `AAAA` | your VPS IPv6 (optional) | **DNS only** |
+| `www.savecoin.eu` | `CNAME` | `savecoin.eu` | optional |
+
+If you use Cloudflare, set the records to **DNS only** (grey cloud). Cloudflare's
+normal proxy does not forward the P2P port 9411, and the node advertises the
+DNS name to other peers. You can still put a separate hostname such as
+`api.savecoin.eu` behind a proxy later, but keep the P2P hostname direct.
+
+Wait for `dig +short savecoin.eu` to return the VPS address before requesting a
+TLS certificate.
+
+## 3. Server preparation
+
+```bash
+sudo adduser --system --group --home /var/lib/savecoins --shell /usr/sbin/nologin savecoins
+sudo install -d -o savecoins -g savecoins -m 0750 /var/lib/savecoins
+sudo install -d -o root -g root -m 0755 /opt/savecoins
+
+# Firewall (ufw example)
+sudo ufw allow 22/tcp
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw allow 9411/tcp
+sudo ufw enable
+```
+
+If you use nftables or a cloud security group, open the same four TCP ports.
+Never open 9500/9400 to the internet.
+
+## 4. Build and install
+
+On a build machine (or on the server if it has a Rust toolchain):
+
+```bash
+git clone <your-repository> savecoins
+cd savecoins
+cargo build --release
+sudo install -o root -g root -m 0755 target/release/svc-node /opt/savecoins/
+sudo install -o root -g root -m 0755 target/release/svc-miner /opt/savecoins/
+sudo install -o root -g root -m 0755 target/release/svc-wallet /opt/savecoins/
+```
+
+`svc-gui` is a desktop application and is not needed on the server.
+
+## 5. Create the node data directory
+
+The first start creates the chain, the node identity, the RPC token, and the
+Arti onion-service state:
+
+```bash
+sudo -u savecoins /opt/savecoins/svc-node \
+  --data-dir /var/lib/savecoins \
+  --rpc 127.0.0.1:9500 \
+  --public-api \
+  --clearnet savecoin.eu:9411 \
+  --clearnet-bind 0.0.0.0:9411 \
+  --no-default-seeds
+```
+
+Leave it running long enough to print the `.onion` address and to create
+`/var/lib/savecoins/rpc-token`, then stop it with `Ctrl-C`. Confirm:
+
+```bash
+sudo ls -l /var/lib/savecoins
+sudo cat /var/lib/savecoins/rpc-token   # keep this secret
+```
+
+Do not delete `rpc-token`, `identity.json`, or the chain files. The token is
+required by `svc-miner`, `svc-wallet`, and the admin RPC endpoints.
+
+## 6. Run the node with systemd
+
+Create `/etc/systemd/system/savecoins-node.service`:
+
+```ini
+[Unit]
+Description=SaveCoins svc-v2 public payment node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=savecoins
+Group=savecoins
+WorkingDirectory=/opt/savecoins
+ExecStart=/opt/savecoins/svc-node \
+  --data-dir /var/lib/savecoins \
+  --rpc 127.0.0.1:9500 \
+  --public-api \
+  --clearnet savecoin.eu:9411 \
+  --clearnet-bind 0.0.0.0:9411 \
+  --no-default-seeds
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/savecoins
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now savecoins-node
+sudo journalctl -u savecoins-node -f
+```
+
+If you do not want an onion service, add `--no-tor`. Keeping Tor enabled gives
+the node a second, privacy-preserving transport. Both transports can announce
+the same signed peer record set.
+
+## 7. Put TLS in front of the payment API
+
+### Option A — Caddy (recommended, automatic certificates)
+
+Install Caddy from your distribution or <https://caddyserver.com/docs/install>.
+Create `/etc/caddy/Caddyfile`:
+
+```caddyfile
+savecoin.eu {
+    encode zstd gzip
+
+    @payment path /api/health /api/status /api/tip /api/manifest /api/blocks /api/block /api/balance /api/activity /api/tx /api/help
+    handle @payment {
+        reverse_proxy 127.0.0.1:9500
+    }
+
+    handle {
+        respond "SaveCoins payment API" 404
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+}
+```
+
+```bash
+sudo systemctl reload caddy
+curl -fsS https://savecoin.eu/api/health
+```
+
+Caddy obtains and renews the certificate automatically. The node itself still
+adds CORS headers for the public API, so a browser wallet on another origin can
+read it.
+
+### Option B — nginx with rate limiting
+
+```nginx
+limit_req_zone $binary_remote_addr zone=svc_tx:10m rate=30r/m;
+limit_req_zone $binary_remote_addr zone=svc_read:10m rate=120r/m;
+
+server {
+    listen 80;
+    server_name savecoin.eu;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name savecoin.eu;
+
+    ssl_certificate     /etc/letsencrypt/live/savecoin.eu/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/savecoin.eu/privkey.pem;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    server_tokens off;
+
+    location = /api/tx {
+        limit_req zone=svc_tx burst=5 nodelay;
+        proxy_pass http://127.0.0.1:9500;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ~ ^/api/(health|status|tip|manifest|blocks|block|balance|activity|help)$ {
+        limit_req zone=svc_read burst=40 nodelay;
+        proxy_pass http://127.0.0.1:9500;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location / {
+        return 404;
+    }
+}
+```
+
+Obtain certificates with `certbot --nginx -d savecoin.eu`, then
+`sudo nginx -t && sudo systemctl reload nginx`.
+
+The node also rate-limits unauthenticated `POST /api/tx` to 30 submissions per
+source IP per minute. Keep the reverse-proxy limit as a second layer.
+
+## 8. Verify from outside
+
+From a machine that is not the server:
+
+```bash
+curl -fsS https://savecoin.eu/api/health
+curl -fsS https://savecoin.eu/api/status
+curl -fsS "https://savecoin.eu/api/blocks?from=0&count=3"
+```
+
+Expected:
+
+- `network` is `svc-v2`, `protocol` is `2`.
+- `height` grows after a miner submits blocks.
+- `POST /api/tx` returns `{"ok":true,"id":"..."}` for a correctly signed
+  transaction.
+- Administrative endpoints such as `POST /api/peers` return `401` without the
+  token. This is intentional.
+
+Check the P2P listener from another host:
+
+```bash
+nc -vz savecoin.eu 9411
+```
+
+Then start a second node and bootstrap from the public one:
+
+```bash
+svc-node --data-dir data/peer --rpc 127.0.0.1:9401 \
+  --bootstrap savecoin.eu:9411 --no-default-seeds
+```
+
+## 9. Mining and receiving funds
+
+A public payment node does **not** need to mine, but the chain only advances
+when someone does. Run the miner as a separate service so a crash cannot take
+the node down. The miner only needs a reward **address**, never its private key.
+
+Create a wallet on a trusted machine (or on the server if you accept the risk):
+
+```bash
+svc-wallet --wallet-dir /var/lib/savecoins/wallet new --name treasury --password 'a long passphrase'
+svc-wallet --wallet-dir /var/lib/savecoins/wallet address --name treasury
+```
+
+Fund that address by mining to it. Create
+`/etc/systemd/system/savecoins-miner.service`:
+
+```ini
+[Unit]
+Description=SaveCoins svc-v2 miner
+After=savecoins-node.service
+Requires=savecoins-node.service
+
+[Service]
+Type=simple
+User=savecoins
+Group=savecoins
+WorkingDirectory=/opt/savecoins
+ExecStart=/opt/savecoins/svc-miner \
+  --data-dir /var/lib/savecoins \
+  mine --address svc1REPLACE_WITH_YOUR_ADDRESS --node 127.0.0.1:9500 --loop
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/savecoins
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now savecoins-miner
+```
+
+For a production treasury, mine to an address whose key is **offline** and only
+use the online wallet for day-to-day payments. The Android wallet is a good
+place for small spending balances; export its JSON backup before relying on it.
+
+## 10. Connect the Android wallet
+
+Build and install the app from `android/` (see
+[`ANDROID.md`](ANDROID.md)). Then:
+
+1. Set **Node** to `https://savecoin.eu` and press **Save**.
+2. Press **New wallet**, then **Export** and store the JSON offline.
+3. Copy the address and mine or transfer a small test amount to it.
+4. Press **Refresh** and confirm the balance and nonce.
+5. Send a small test payment and wait for a miner to confirm it.
+
+The app signs transactions locally with a P-521 key sealed by the Android
+Keystore. The node only ever receives the signed transaction.
+
+## 11. Backups, monitoring, and updates
+
+Back up at least:
+
+- `/var/lib/savecoins/rpc-token` — required for admin access and mining.
+- `/var/lib/savecoins/identity.json` — the node's signed identity.
+- Any wallet JSON and its passphrase, stored offline.
+- `chain.jsonl` if you want a fast restore; otherwise a new node can re-sync.
+
+Useful checks:
+
+```bash
+curl -fsS https://savecoin.eu/api/health
+sudo journalctl -u savecoins-node --since '1 hour ago'
+sudo systemctl status savecoins-node savecoins-miner caddy
+```
+
+Monitor height, peer count, mempool size, disk space and certificate expiry.
+Alert if `/api/health` fails or the height stops advancing for longer than the
+expected block interval.
+
+To update:
+
+```bash
+sudo systemctl stop savecoins-miner savecoins-node
+sudo install -o root -g root -m 0755 target/release/svc-node /opt/savecoins/
+sudo install -o root -g root -m 0755 target/release/svc-miner /opt/savecoins/
+sudo systemctl start savecoins-node savecoins-miner
+```
+
+Never replace the data directory during a protocol-compatible update. A future
+consensus change needs a new network id, not an in-place migration.
+
+## 12. Security checklist
+
+- [ ] DNS records are **DNS only** for the P2P hostname; port 9411 is reachable.
+- [ ] Only 22, 80, 443 and 9411/tcp are open. 9500 is loopback-only.
+- [ ] `rpc-token` is mode `0600`, never committed, never sent to the Android app.
+- [ ] The reverse proxy exposes only the payment allowlist and returns 404 for
+      everything else.
+- [ ] TLS is valid and auto-renewing; HSTS is enabled.
+- [ ] The node runs as an unprivileged user with a read-only system.
+- [ ] Wallet keys are backed up offline; the server holds only a spending float.
+- [ ] `--public-api` transaction rate limits and proxy rate limits are active.
+- [ ] Logs are rotated and do not contain private keys or the RPC token.
+- [ ] You have read the beta warning and the open audit items in
+      [`PUBLISH.md`](PUBLISH.md).
+
+## 13. Launch-day order
+
+1. DNS and firewall.
+2. Start `svc-node`, confirm `/api/health`.
+3. Start Caddy/nginx, confirm HTTPS from outside.
+4. Open 9411 and confirm a second node can bootstrap.
+5. Start the miner and watch the height advance.
+6. Install the Android app, create a wallet, export the backup.
+7. Mine or send a small test payment; wait for confirmation.
+8. Announce the clearnet seed `savecoin.eu:9411` and the API base
+   `https://savecoin.eu`.

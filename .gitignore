@@ -14,7 +14,7 @@ backup-*/
 ledger.txt
 history.txt
 wallet.config
-wallet/
+/wallet/
 signatures/
 transactions/
 

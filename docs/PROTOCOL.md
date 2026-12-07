@@ -155,38 +155,51 @@ in addition to the current block subsidy; there is no privileged fee collector.
 
 ## Local HTTP JSON RPC
 
-Default bind: `127.0.0.1:9400` only. Public nodes run with `--no-rpc` and expose
-only the P2P listener; see `PUBLIC_NODE_API_REMOVAL.md`. Browser dashboard at `/`.
+Default bind: `127.0.0.1:9400` only. The RPC is never a P2P transport. A public
+payment node keeps it on loopback, starts with `--public-api`, and puts a TLS
+reverse proxy in front of only the payment routes; the RPC port itself is never
+exposed. Browser dashboard at `/`.
 
 The node creates a random 256-bit token in `<data-dir>/rpc-token` (0600 on
 Unix). All state-changing or wallet-facing `/api/*` requests require
 `Authorization: Bearer <token>` or `X-SVC-Token: <token>`. Only the read-only
 dashboard endpoints (`/api/status`, `/api/tip`, `/api/blocks`, `/api/peers`,
-`/api/mempool`) and static files are public. `svc-node`, `svc-wallet`,
-`svc-miner` and `svc-gui` read the token from `--data-dir` / `--rpc-data-dir`
-or accept `--rpc-token`.
+`/api/mempool`) and static files are public by default. `svc-node`,
+`svc-wallet`, `svc-miner` and `svc-gui` read the token from `--data-dir` /
+`--rpc-data-dir` or accept `--rpc-token`.
 
-| Method | Path | Auth |
-| --- | --- | --- |
-| GET | `/api/status` | public |
-| GET | `/api/tip` | public |
-| GET | `/api/identity` | token |
-| GET | `/api/manifest` | token |
-| GET | `/api/blocks?from=0&count=50` | public (max 500) |
-| GET | `/api/block?index=N` | token |
-| GET | `/api/template?miner=svc1…` | token |
-| GET | `/api/peers` | public |
-| GET | `/api/dht` | token |
-| GET | `/api/seeds` | token |
-| GET | `/api/mempool` | public |
-| GET | `/api/balance?address=svc1…` | token |
-| GET | `/api/activity?address=svc1…,svc1…` | token |
-| POST | `/api/tx` | token |
-| POST | `/api/block` | token |
-| POST | `/api/peers` | token |
-| GET | `/api/help` | token |
+`--public-api` adds the payment-wallet surface without a token: `/api/health`,
+`/api/manifest`, `/api/block`, `/api/balance`, `/api/activity`, `/api/help` and
+`POST /api/tx`. It never unlocks `/api/template`, `/api/identity`, `/api/dht`,
+`/api/seeds`, `POST /api/block` or `POST /api/peers`. Public `POST /api/tx` is
+limited to 30 submissions per source IP per minute and returns 429 when the
+budget is exhausted. Public responses include permissive CORS headers and
+`OPTIONS` returns 204. This mode is intended only behind a TLS reverse proxy;
+see [`DEPLOY_PUBLIC_NODE.md`](DEPLOY_PUBLIC_NODE.md).
 
-Errors are HTTP 400 for invalid requests, 401 for missing/invalid token.
+| Method | Path | Default | With `--public-api` |
+| --- | --- | --- | --- |
+| GET | `/api/health` | public | public |
+| GET | `/api/status` | public | public |
+| GET | `/api/tip` | public | public |
+| GET | `/api/identity` | token | token |
+| GET | `/api/manifest` | token | public |
+| GET | `/api/blocks?from=0&count=50` | public (max 500) | public |
+| GET | `/api/block?index=N` | token | public |
+| GET | `/api/template?miner=svc1…` | token | token |
+| GET | `/api/peers` | public | public |
+| GET | `/api/dht` | token | token |
+| GET | `/api/seeds` | token | token |
+| GET | `/api/mempool` | public | public |
+| GET | `/api/balance?address=svc1…` | token | public |
+| GET | `/api/activity?address=svc1…,svc1…` | token | public |
+| POST | `/api/tx` | token | public, 30/min/IP |
+| POST | `/api/block` | token | token |
+| POST | `/api/peers` | token | token |
+| GET | `/api/help` | token | public |
+
+Errors are HTTP 400 for invalid requests, 401 for missing/invalid token, 429
+for an exhausted public transaction budget, and 500 for internal failures.
 Body limit: 16 MiB.
 
 ## CLI examples
