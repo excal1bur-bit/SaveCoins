@@ -81,7 +81,7 @@ public final class WalletStore {
     }
 
     public String getNodeUrl() {
-        return prefs.getString(KEY_NODE_URL, "https://savecoin.eu");
+        return prefs.getString(KEY_NODE_URL, "https://45.133.9.43");
     }
 
     public void setNodeUrl(String url) {

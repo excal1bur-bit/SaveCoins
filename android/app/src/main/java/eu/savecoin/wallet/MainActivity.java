@@ -38,7 +38,7 @@ public final class MainActivity extends Activity {
 
     private WalletStore store;
     private SvcWallet wallet;
-    private String nodeUrl = "https://savecoin.eu";
+    private String nodeUrl = "https://45.133.9.43";
     private String nodeToken = "";
     private long balanceUnits = 0;
     private long nextNonce = 0;
@@ -116,7 +116,7 @@ public final class MainActivity extends Activity {
     private void applySettings(boolean announce) {
         String url = nodeUrlView.getText().toString().trim();
         if (url.isEmpty()) {
-            url = "https://savecoin.eu";
+            url = "https://45.133.9.43";
             nodeUrlView.setText(url);
         }
         nodeUrl = url;

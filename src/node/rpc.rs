@@ -836,7 +836,9 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-/// Minimal synchronous HTTP client for the CLI binaries.
+/// Synchronous HTTP/HTTPS client for the CLI binaries and the desktop GUI.
+/// A bare `host:port` uses HTTP; an explicit `http://` or `https://` scheme is
+/// honored, which lets the GUI and wallet reach the public payment node.
 pub fn call(
     address: &str,
     token: &str,
@@ -844,31 +846,38 @@ pub fn call(
     path: &str,
     body: Option<&str>,
 ) -> Result<Value> {
-    let mut stream = TcpStream::connect(address)
-        .map_err(|error| anyhow!("cannot reach node at {address}: {error}"))?;
-    let payload = body.unwrap_or("");
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
-    );
-    stream.write_all(request.as_bytes())?;
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response)?;
-    let separator = response
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or_else(|| anyhow!("malformed HTTP response"))?;
-    let head = String::from_utf8_lossy(&response[..separator]);
-    let status: u16 = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .unwrap_or(500);
-    let body = &response[separator + 4..];
-    if !(200..300).contains(&status) {
-        bail!("node returned {status}: {}", String::from_utf8_lossy(body));
+    let base = if address.starts_with("http://") || address.starts_with("https://") {
+        address.trim_end_matches('/').to_string()
+    } else {
+        format!("http://{}", address.trim_end_matches('/'))
+    };
+    let url = format!("{base}{path}");
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build();
+    let mut request = agent.request(method, &url);
+    if !token.is_empty() {
+        request = request.set("Authorization", &format!("Bearer {token}"));
     }
-    Ok(serde_json::from_slice(body)?)
+    let response = match body {
+        Some(payload) => request
+            .set("Content-Type", "application/json")
+            .send_string(payload),
+        None => request.call(),
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(ureq::Error::Status(status, response)) => {
+            let body = response.into_string().unwrap_or_default();
+            bail!("node returned {status}: {body}");
+        }
+        Err(ureq::Error::Transport(error)) => {
+            bail!("cannot reach node at {address}: {error}");
+        }
+    };
+    let text = response.into_string()?;
+    Ok(serde_json::from_str(&text)?)
 }
 
 #[cfg(test)]

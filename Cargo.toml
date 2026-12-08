@@ -57,6 +57,9 @@ tor-persist = "0.48.0"
 tor-rtcompat = { version = "0.48.0", features = ["tokio"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Portable HTTPS client for the desktop GUI and CLI RPC calls. The default
+# rustls backend keeps Windows, Linux and macOS builds self-contained.
+ureq = "2.12"
 
 [dev-dependencies]
 tempfile = "3"

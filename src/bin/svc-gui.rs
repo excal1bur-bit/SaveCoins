@@ -19,13 +19,15 @@ use clap::Parser;
 use eframe::egui;
 use savecoins::core::tx::{is_valid_address, minimum_fee};
 use savecoins::miner;
-use savecoins::node::rpc::{DEFAULT_RPC, call, resolve_rpc_token};
+use savecoins::node::rpc::{call, resolve_rpc_token};
 use savecoins::node::service::DEFAULT_CLEARNET_PORT;
 use savecoins::wallet::{Wallet, format_amount, parse_amount};
 use serde_json::{Value, json};
 
 const TABS: [&str; 5] = ["Overview", "Network", "Wallets", "Miner", "Chain"];
 const BLOCK_WINDOW: u64 = 50;
+/// Public payment node used when the GUI is started without `--rpc`.
+const DEFAULT_PUBLIC_NODE: &str = "https://45.133.9.43";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -34,7 +36,7 @@ const BLOCK_WINDOW: u64 = 50;
 )]
 struct GuiArgs {
     /// RPC address of the node to connect to
-    #[arg(long = "rpc", alias = "node", default_value = DEFAULT_RPC)]
+    #[arg(long = "rpc", alias = "node", default_value = DEFAULT_PUBLIC_NODE)]
     node: String,
     /// RPC bearer token (default: read/create <data-dir>/rpc-token)
     #[arg(long)]
@@ -129,6 +131,22 @@ fn default_wallet_dir() -> PathBuf {
     } else {
         PathBuf::from("data/wallet")
     }
+}
+
+/// Only loopback nodes are started automatically. The default public node is
+/// remote and must already be running.
+fn is_local_node(address: &str) -> bool {
+    let authority = address.split("://").nth(1).unwrap_or(address);
+    let authority = authority.split('/').next().unwrap_or(authority);
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        authority
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(authority)
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 fn local_node_binary(explicit: Option<PathBuf>) -> Result<PathBuf> {
@@ -586,16 +604,20 @@ impl App {
             fetch_field(&rpc, &token, "/api/status", &mut next, |s, v| {
                 s.status = Some(v)
             });
-            fetch_field(&rpc, &token, "/api/identity", &mut next, |s, v| {
-                s.identity = Some(v)
-            });
             fetch_field(&rpc, &token, "/api/peers", &mut next, |s, v| {
                 s.peers = Some(v)
             });
-            fetch_field(&rpc, &token, "/api/dht", &mut next, |s, v| s.dht = Some(v));
-            fetch_field(&rpc, &token, "/api/seeds", &mut next, |s, v| {
-                s.seeds = Some(v)
-            });
+            // Identity, DHT and seed administration stay token-only on a
+            // public node, so do not spam it with requests we know will fail.
+            if !token.is_empty() {
+                fetch_field(&rpc, &token, "/api/identity", &mut next, |s, v| {
+                    s.identity = Some(v)
+                });
+                fetch_field(&rpc, &token, "/api/dht", &mut next, |s, v| s.dht = Some(v));
+                fetch_field(&rpc, &token, "/api/seeds", &mut next, |s, v| {
+                    s.seeds = Some(v)
+                });
+            }
             let height = next
                 .status
                 .as_ref()
@@ -1518,15 +1540,22 @@ fn main() -> eframe::Result<()> {
     let mut args = GuiArgs::parse();
     let node_bin =
         local_node_binary(args.node_bin.clone()).unwrap_or_else(|_| PathBuf::from("svc-node"));
-    let token = match resolve_rpc_token(&args.data_dir, args.rpc_token.as_deref()) {
-        Ok(token) => token,
-        Err(error) => {
-            eprintln!("GUI could not resolve RPC token: {error:#}");
-            let error = std::io::Error::other(error.to_string());
-            return Err(eframe::Error::AppCreation(Box::new(error)));
-        }
+    let local_node = is_local_node(&args.node);
+    let token = match (args.rpc_token.clone(), local_node) {
+        (Some(token), _) => token,
+        (None, true) => match resolve_rpc_token(&args.data_dir, None) {
+            Ok(token) => token,
+            Err(error) => {
+                eprintln!("GUI could not resolve RPC token: {error:#}");
+                let error = std::io::Error::other(error.to_string());
+                return Err(eframe::Error::AppCreation(Box::new(error)));
+            }
+        },
+        // The public payment API needs no token; do not create one locally and
+        // do not send a secret to a remote node.
+        (None, false) => String::new(),
     };
-    let child = if args.no_auto_node {
+    let child = if args.no_auto_node || !local_node {
         None
     } else {
         let launch = ClearnetLaunch {
