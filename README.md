@@ -32,7 +32,7 @@ authoritative for `svc-v2`.
 | Wallets | P-521 key files, encrypted with PBKDF2-HMAC-SHA512 + AES-256-GCM; session-only decrypted keys |
 | GUI | native **egui/eframe** desktop app plus a read-only browser dashboard |
 | Android | native P-521 wallet app that signs locally and reads a public node over HTTPS |
-| RPC | loopback JSON RPC with a required bearer token; `--public-api` exposes only payment reads and `POST /api/tx` |
+| RPC | loopback JSON RPC with a required bearer token; `--public-api` exposes payment reads, mining template/block submission, and `POST /api/tx` |
 
 ## Requirements
 
@@ -52,11 +52,12 @@ Binaries: `svc-node`, `svc-wallet`, `svc-miner`, `svc-gui`.
 
 ## Fresh chain and wallets
 
-There is no premine, no initial allocation and no automatic mining. A new data
-directory contains only the deterministic genesis block. Coins enter circulation
-only when a miner explicitly mines a block and earns the Bitcoin-style 100 SVC
-coinbase, halved every 210,000 blocks. The schedule has a hard cap of
-**42,000,000 SVC** (twice Bitcoin's 21 million).
+There is no premine and no initial allocation. A new data directory contains
+only the deterministic genesis block. The desktop GUI auto-mines to its default
+local wallet by default, while the CLI miner only mines when you ask it to; in
+both cases coins enter circulation only after proof-of-work mining earns the
+Bitcoin-style 100 SVC coinbase, halved every 210,000 blocks. The schedule has a
+hard cap of **42,000,000 SVC** (twice Bitcoin's 21 million).
 
 Archive or delete old `svc-tor-v1` and `svc-v1` data before starting. `svc-v2`
 uses 64-byte SHA-512 hashes, P-521 ECDSA over full SHA-512 digests and
@@ -121,13 +122,16 @@ and starts with `--public-api`; a TLS reverse proxy then exposes only the
 payment routes. That flag makes these unauthenticated:
 
 - reads: `/api/health`, `/api/status`, `/api/tip`, `/api/manifest`,
-  `/api/blocks`, `/api/block`, `/api/balance`, `/api/activity`, `/api/help`;
-- `POST /api/tx` for signed transactions, limited to 30 submissions per source
-  IP per minute.
+  `/api/blocks`, `/api/block`, `/api/balance`, `/api/activity`, `/api/help`,
+  `/api/template`;
+- `POST /api/tx` for signed transactions and `POST /api/block` for mined
+  blocks, limited to 30 submissions per source IP per minute. Block submission
+  is permissionless like P2P relay; the node still validates proof of work and
+  chain linkage.
 
-Everything else still requires the bearer token, including `POST /api/block`,
-`POST /api/peers`, `/api/template`, `/api/identity`, `/api/dht` and
-`/api/seeds`. Never expose the RPC port directly. See
+Everything else still requires the bearer token, including `POST /api/peers`,
+`/api/identity`, `/api/dht` and `/api/seeds`. Never expose the RPC port
+directly. See
 [`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md) for the DNS, TLS,
 firewall, systemd and reverse-proxy example, and
 [`docs/PUBLIC_NODE_API_REMOVAL.md`](docs/PUBLIC_NODE_API_REMOVAL.md) for the
@@ -176,8 +180,11 @@ server walkthrough.
 ```
 
 By default the GUI connects to the public payment node at
-`https://45.133.9.43` and loads wallets from `~/home`. It only auto-starts a
-local `svc-node` when `--rpc` points at a loopback address; a local node uses
+`https://45.133.9.43`, loads wallets from `~/home`, creates a `savings` wallet
+when the wallet directory is empty, and continuously auto-mines to that default
+local wallet. Auto-mining retries across temporary node errors and can be turned
+off from the Miner tab or with `--no-auto-mine`. It only auto-starts a local
+`svc-node` when `--rpc` points at a loopback address; a local node uses
 `data/node-gui` for its data and token, and waits for RPC before showing the
 window. The auto-started node's console output is mirrored to the GUI's terminal
 and to `data/node-gui/gui-node.log`; the Overview tab also shows the last 30
@@ -191,6 +198,7 @@ svc-gui --clearnet 203.0.113.7:9402 --clearnet-bind 0.0.0.0:9402
 svc-gui --clearnet-port 9405    # change the auto-detected listener port
 svc-gui --no-clearnet           # keep the auto-started node onion-only
 svc-gui --no-auto-node          # only connect to an already running node
+svc-gui --no-auto-mine          # disable automatic mining to the default wallet
 ```
 
 The window has five tabs:
@@ -204,8 +212,8 @@ The window has five tabs:
   encrypted-wallet creation with password confirmation, an unlock prompt and
   session lock, controls to add/change/remove a password, a Receive panel,
   transaction history, a recipient picker and sign/broadcast transfers.
-- **Miner** — reward address and explicit batch buttons. Nothing mines until you
-  press a button.
+- **Miner** — reward address, continuous auto-mining status with an on/off
+  toggle, and optional manual batch buttons.
 - **Chain** — recent blocks and the live mempool.
 
 Wallet keys stay inside the GUI process; only signed transactions go to the

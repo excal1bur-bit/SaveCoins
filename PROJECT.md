@@ -32,8 +32,9 @@ authoritative description of `svc-v2`.
    miner and browser dashboard talk to the same token-authenticated local JSON
    RPC. A native Android wallet signs P-521 transfers on the phone and reads a
    public node over HTTPS; the key never reaches the server.
-5. **No silent distribution** — no premine, no automatic allocation and no
-   background mining; coins exist only after explicit manual mining.
+5. **No silent distribution** — no premine and no automatic allocation. The
+   desktop GUI auto-mines to the user's default local wallet on launch (and can
+   be turned off); coins exist only after proof-of-work mining.
 
 ## Components
 
@@ -42,7 +43,7 @@ authoritative description of `svc-v2`.
 | `svc-node` | Arti/onion + clearnet peer listeners, signed DHT, gossip, chain sync, authenticated local JSON RPC |
 | `svc-wallet` | Create/unlock P-521 wallets, query balances, sign transfers and messages |
 | `svc-miner` | Pull templates from the node and submit proof-of-work blocks on request |
-| `svc-gui` | egui/eframe desktop app; auto-starts a node, syncs wallets/history, manual mining controls |
+| `svc-gui` | egui/eframe desktop app; auto-starts a local node for loopback RPC, creates a default wallet when needed, auto-mines to it, and syncs wallets/history |
 | `android/` | native Android wallet: local P-521 keys, Keystore sealing, HTTPS node client, send/receive GUI |
 
 The library is split into `core` (hash, merkle, transaction, chain),

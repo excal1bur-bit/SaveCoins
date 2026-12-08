@@ -7,10 +7,10 @@ P2P-only target below. A public node can now start with `--public-api` and put a
 TLS reverse proxy in front of **only** the payment routes:
 
 - public: `/api/health`, `/api/status`, `/api/tip`, `/api/manifest`,
-  `/api/blocks`, `/api/block`, `/api/balance`, `/api/activity`, `/api/help`;
-- public with a per-IP limit: `POST /api/tx` (30/minute);
-- token-only: `/api/template`, `/api/identity`, `/api/dht`, `/api/seeds`,
-  `POST /api/block`, `POST /api/peers`.
+  `/api/blocks`, `/api/block`, `/api/balance`, `/api/activity`, `/api/help`,
+  `/api/template`;
+- public with a per-IP limit: `POST /api/tx` and `POST /api/block` (30/minute);
+- token-only: `/api/identity`, `/api/dht`, `/api/seeds`, `POST /api/peers`.
 
 The RPC listener remains on `127.0.0.1`, the token remains required for node
 control, and the reverse proxy must return 404 for everything outside the

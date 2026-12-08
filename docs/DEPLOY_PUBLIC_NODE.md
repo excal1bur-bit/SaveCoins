@@ -37,11 +37,12 @@ other svc-v2 peers ◄──────────── clearnet TCP 9411 ─
 
 - **P2P** listens on `0.0.0.0:9411` and advertises the public IP or DNS name,
   for example `45.133.9.43:9411`.
-- **RPC** stays on loopback. `--public-api` unlocks only the payment endpoints:
-  chain reads, balances, activity and signed transaction submission.
-- **Admin** endpoints (`POST /api/block`, `POST /api/peers`, `/api/template`,
-  `/api/identity`, `/api/dht`, `/api/seeds`) still require the 256-bit bearer
-  token in `/var/lib/savecoins/rpc-token`.
+- **RPC** stays on loopback. `--public-api` unlocks only the payment and mining
+  endpoints: chain reads, balances, activity, templates, signed transaction
+  submission and proof-of-work block submission.
+- **Admin** endpoints (`POST /api/peers`, `/api/identity`, `/api/dht`,
+  `/api/seeds`) still require the 256-bit bearer token in
+  `/var/lib/savecoins/rpc-token`.
 - **TLS** is terminated by Caddy or nginx. Never expose port 9500 directly.
 
 ## 1. Prerequisites
@@ -201,7 +202,7 @@ Create `/etc/caddy/Caddyfile`:
 savecoin.eu {
     encode zstd gzip
 
-    @payment path /api/health /api/status /api/tip /api/manifest /api/blocks /api/block /api/balance /api/activity /api/tx /api/help
+    @payment path /api/health /api/status /api/tip /api/manifest /api/blocks /api/block /api/balance /api/activity /api/tx /api/help /api/template
     handle @payment {
         reverse_proxy 127.0.0.1:9500
     }
@@ -254,13 +255,26 @@ server {
 
     location = /api/tx {
         limit_req zone=svc_tx burst=5 nodelay;
+        limit_except POST OPTIONS {
+            deny all;
+        }
         proxy_pass http://127.0.0.1:9500;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    location ~ ^/api/(health|status|tip|manifest|blocks|block|balance|activity|help)$ {
+    # GET fetches one block; POST submits a mined block. Mining is
+    # permissionless like P2P relay; the node validates proof of work.
+    location = /api/block {
+        limit_req zone=svc_block burst=10 nodelay;
+        proxy_pass http://127.0.0.1:9500;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ~ ^/api/(health|status|tip|manifest|blocks|balance|activity|help|mempool|peers|template)$ {
         limit_req zone=svc_read burst=40 nodelay;
         proxy_pass http://127.0.0.1:9500;
         proxy_set_header Host $host;
@@ -277,8 +291,9 @@ server {
 Obtain certificates with `certbot --nginx -d savecoin.eu`, then
 `sudo nginx -t && sudo systemctl reload nginx`.
 
-The node also rate-limits unauthenticated `POST /api/tx` to 30 submissions per
-source IP per minute. Keep the reverse-proxy limit as a second layer.
+The node also rate-limits unauthenticated `POST /api/tx` and `POST /api/block`
+to 30 submissions per source IP per minute. Keep the reverse-proxy limits as a
+second layer.
 
 ## 8. Verify from outside
 
@@ -288,12 +303,14 @@ From a machine that is not the server:
 curl -fsS https://savecoin.eu/api/health
 curl -fsS https://savecoin.eu/api/status
 curl -fsS "https://savecoin.eu/api/blocks?from=0&count=3"
+curl -fsS "https://savecoin.eu/api/template?miner=svc1…"
 ```
 
 Expected:
 
 - `network` is `svc-v2`, `protocol` is `2`.
 - `height` grows after a miner submits blocks.
+- The template endpoint returns a candidate block for permissionless mining.
 - `POST /api/tx` returns `{"ok":true,"id":"..."}` for a correctly signed
   transaction.
 - Administrative endpoints such as `POST /api/peers` return `401` without the

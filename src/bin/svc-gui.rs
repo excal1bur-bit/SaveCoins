@@ -28,11 +28,14 @@ const TABS: [&str; 5] = ["Overview", "Network", "Wallets", "Miner", "Chain"];
 const BLOCK_WINDOW: u64 = 50;
 /// Public payment node used when the GUI is started without `--rpc`.
 const DEFAULT_PUBLIC_NODE: &str = "https://45.133.9.43";
+/// Wallet that receives automatic mining rewards. It is created on first run
+/// when the wallet directory is empty.
+const DEFAULT_WALLET_NAME: &str = "savings";
 
 #[derive(Parser, Debug)]
 #[command(
     name = "svc-gui",
-    about = "SaveCoins native GUI (auto-starts a local node)"
+    about = "SaveCoins native GUI (auto-mines to the default local wallet)"
 )]
 struct GuiArgs {
     /// RPC address of the node to connect to
@@ -65,6 +68,9 @@ struct GuiArgs {
     /// Do not start a node automatically when RPC is unreachable
     #[arg(long)]
     no_auto_node: bool,
+    /// Disable automatic mining to the default local wallet
+    #[arg(long)]
+    no_auto_mine: bool,
 }
 
 #[derive(Clone, Default)]
@@ -101,6 +107,13 @@ struct App {
     fetching: Arc<AtomicBool>,
     /// A bounded manual batch is running.
     manual_mining: Arc<AtomicBool>,
+    /// Automatic mining is desired and not explicitly disabled.
+    auto_mine: bool,
+    /// The background auto-miner thread is running.
+    auto_mine_started: Arc<AtomicBool>,
+    /// Stop flag for the background auto-miner.
+    auto_mine_stop: Arc<AtomicBool>,
+    next_auto_mine: Instant,
     notice: Arc<Mutex<String>>,
     next_poll: Instant,
     tab: usize,
@@ -233,18 +246,19 @@ fn wallet_addresses(wallet_dir: &Path) -> Vec<(String, String, bool)> {
     entries
 }
 
-/// Plain wallets ordered for initial distribution. `bitcoin` is the primary
-/// allocation, `newcoin` the secondary; older `miner`/`bob` wallets are
-/// fallbacks. Encrypted wallets are skipped because they cannot be unlocked
-/// silently at startup.
+/// Plain wallets ordered for automatic mining and initial distribution.
+/// `savings` is the main wallet; `bitcoin`/`newcoin` are allocation wallets
+/// and older `miner`/`bob` wallets are fallbacks. Encrypted wallets are
+/// skipped because they cannot be unlocked silently at startup.
 fn initial_wallets(wallet_dir: &Path) -> Vec<(String, String)> {
     fn rank(name: &str) -> u8 {
         match name {
-            "bitcoin" => 0,
-            "newcoin" => 1,
-            "miner" => 2,
-            "bob" => 3,
-            _ => 4,
+            DEFAULT_WALLET_NAME => 0,
+            "bitcoin" => 1,
+            "newcoin" => 2,
+            "miner" => 3,
+            "bob" => 4,
+            _ => 5,
         }
     }
     let mut entries = wallet_addresses(wallet_dir);
@@ -256,13 +270,34 @@ fn initial_wallets(wallet_dir: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Reward address advertised by an auto-started node: the primary initial
-/// wallet, falling back to any usable wallet.
-fn miner_address(wallet_dir: &Path) -> Option<String> {
+/// Address that automatic mining pays to: the first usable wallet in the
+/// default order, with `savings` preferred.
+fn default_wallet_address(wallet_dir: &Path) -> Option<String> {
     initial_wallets(wallet_dir)
         .into_iter()
         .next()
         .map(|(_, address)| address)
+}
+
+/// Reward address advertised by an auto-started node: the default local
+/// wallet, falling back to any usable wallet.
+fn miner_address(wallet_dir: &Path) -> Option<String> {
+    default_wallet_address(wallet_dir)
+}
+
+/// Create the default `savings` wallet when the wallet directory has no wallets
+/// at all. Existing wallets, including encrypted ones, are never replaced.
+fn ensure_default_wallet(wallet_dir: &Path) -> Result<Option<Wallet>> {
+    fs::create_dir_all(wallet_dir)
+        .with_context(|| format!("creating wallet directory {}", wallet_dir.display()))?;
+    let existing = Wallet::list(wallet_dir)
+        .with_context(|| format!("listing wallets in {}", wallet_dir.display()))?;
+    if !existing.is_empty() {
+        return Ok(None);
+    }
+    let wallet = Wallet::create(wallet_dir, DEFAULT_WALLET_NAME, None)
+        .with_context(|| format!("creating default wallet in {}", wallet_dir.display()))?;
+    Ok(Some(wallet))
 }
 
 #[derive(Clone, Copy)]
@@ -362,14 +397,38 @@ fn ensure_node(
 impl App {
     fn new(args: GuiArgs, token: String, node_child: Option<Child>) -> Self {
         let auto_node = !args.no_auto_node && is_local_node(&args.node);
+        let auto_mine = !args.no_auto_mine;
         let rpc = args.node;
         let clearnet = args.clearnet.clone();
         let clearnet_bind = args.clearnet_bind.clone();
         let clearnet_port = args.clearnet_port;
         let no_clearnet = args.no_clearnet;
         let wallet_dir = args.wallet_dir.unwrap_or_else(default_wallet_dir);
+        let created_wallet = match ensure_default_wallet(&wallet_dir) {
+            Ok(wallet) => wallet,
+            Err(error) => {
+                eprintln!("GUI could not create the default wallet: {error:#}");
+                None
+            }
+        };
         let wallets = Wallet::list(&wallet_dir).unwrap_or_default();
+        let selected = if wallets.iter().any(|name| name == DEFAULT_WALLET_NAME) {
+            Some(DEFAULT_WALLET_NAME.to_string())
+        } else {
+            wallets.first().cloned()
+        };
         let pid = node_child.as_ref().map(|child| child.id());
+        let mut notice = match pid {
+            Some(pid) => format!("Started local node (pid {pid}); connected to {rpc}"),
+            None => format!("Connected to running node at {rpc}"),
+        };
+        if let Some(wallet) = &created_wallet {
+            notice = format!(
+                "Created default wallet {}: {}",
+                DEFAULT_WALLET_NAME,
+                wallet.address()
+            );
+        }
         Self {
             rpc: rpc.clone(),
             rpc_token: token,
@@ -389,17 +448,18 @@ impl App {
             snapshot: Arc::new(Mutex::new(Snapshot::default())),
             fetching: Arc::new(AtomicBool::new(false)),
             manual_mining: Arc::new(AtomicBool::new(false)),
-            notice: Arc::new(Mutex::new(match pid {
-                Some(pid) => format!("Started local node (pid {pid}); connected to {rpc}"),
-                None => format!("Connected to running node at {rpc}"),
-            })),
+            auto_mine,
+            auto_mine_started: Arc::new(AtomicBool::new(false)),
+            auto_mine_stop: Arc::new(AtomicBool::new(false)),
+            next_auto_mine: Instant::now(),
+            notice: Arc::new(Mutex::new(notice)),
             next_poll: Instant::now(),
             tab: 0,
             new_name: String::new(),
             new_password: String::new(),
             new_password_confirm: String::new(),
             wallets,
-            selected: None,
+            selected,
             password: String::new(),
             unlocked: None,
             manage_password: String::new(),
@@ -823,7 +883,9 @@ impl App {
             self.notify("A manual mining batch is already running");
             return;
         }
-        let Some(address) = self.reward_address() else {
+        let Some(address) =
+            default_wallet_address(&self.wallet_dir).or_else(|| self.reward_address())
+        else {
             self.notify("Open or create a wallet before mining");
             return;
         };
@@ -872,6 +934,80 @@ impl App {
             manual.store(false, Ordering::Relaxed);
         });
         self.next_poll = Instant::now();
+    }
+
+    /// Start continuous background mining to the default local wallet. Runs
+    /// until [`Self::stop_auto_mine`] is called or the GUI exits, retrying after
+    /// transient node errors so a briefly unreachable node does not end mining.
+    fn start_auto_mine(&mut self) {
+        if !self.auto_mine || self.auto_mine_started.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(address) = default_wallet_address(&self.wallet_dir) else {
+            self.notify("Auto-mine waiting for a default wallet");
+            self.next_auto_mine = Instant::now() + Duration::from_secs(5);
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        self.auto_mine_stop = stop.clone();
+        self.auto_mine_started.store(true, Ordering::Relaxed);
+        let rpc = self.rpc.clone();
+        let token = self.rpc_token.clone();
+        let notice = self.notice.clone();
+        let started = self.auto_mine_started.clone();
+        *notice.lock().unwrap() = format!("Auto-mining to {address}");
+        thread::spawn(move || {
+            let mut failure_sleep = Duration::from_secs(5);
+            while !stop.load(Ordering::Relaxed) {
+                *notice.lock().unwrap() = format!("Auto-mining to {address}");
+                let result = miner::run(
+                    &rpc,
+                    &token,
+                    &address,
+                    None,
+                    None,
+                    stop.clone(),
+                    |outcome, mined| {
+                        *notice.lock().unwrap() = format!(
+                            "Auto-mined {mined} block(s): #{} ({:.0} hashes)",
+                            outcome.block.index, outcome.hashes as f64
+                        );
+                    },
+                );
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match result {
+                    Ok(_) => failure_sleep = Duration::from_secs(2),
+                    Err(error) => {
+                        let text = error.to_string();
+                        if text.contains("does not extend the tip")
+                            || text.contains("stale")
+                            || text.contains("orphan")
+                        {
+                            // Another miner won the race while this one was
+                            // grinding. Fetch a fresh template immediately.
+                            *notice.lock().unwrap() =
+                                "Auto-mine: tip advanced, retrying…".to_string();
+                            failure_sleep = Duration::from_secs(1);
+                        } else {
+                            *notice.lock().unwrap() = format!("Auto-mine paused: {error}");
+                            failure_sleep = (failure_sleep * 2).min(Duration::from_secs(60));
+                        }
+                    }
+                }
+                thread::sleep(failure_sleep);
+            }
+            started.store(false, Ordering::Relaxed);
+        });
+        self.next_poll = Instant::now();
+    }
+
+    /// Stop the background auto-miner. The worker thread exits on its next
+    /// stop check and clears the started flag.
+    fn stop_auto_mine(&mut self) {
+        self.auto_mine_stop.store(true, Ordering::Relaxed);
+        self.notify("Auto-mining stopped");
     }
 }
 
@@ -926,6 +1062,14 @@ impl eframe::App for App {
             && Instant::now() >= self.next_start
         {
             self.start_node();
+        }
+        if self.auto_mine
+            && self.snapshot.lock().unwrap().error.is_none()
+            && !self.auto_mine_started.load(Ordering::Relaxed)
+            && Instant::now() >= self.next_auto_mine
+        {
+            self.next_auto_mine = Instant::now() + Duration::from_secs(5);
+            self.start_auto_mine();
         }
         ctx.request_repaint_after(Duration::from_millis(500));
     }
@@ -1457,12 +1601,46 @@ impl App {
         ui.small("Block rewards and all included transaction fees are paid to this wallet.");
 
         ui.separator();
-        ui.label("Mining is manual: nothing is mined unless you press a button.");
+        let auto_running = self.auto_mine_started.load(Ordering::Relaxed);
+        let mut auto = self.auto_mine;
+        if ui
+            .checkbox(&mut auto, "Auto-mine to the default local wallet")
+            .changed()
+        {
+            self.auto_mine = auto;
+            if auto {
+                self.next_auto_mine = Instant::now();
+            } else {
+                self.stop_auto_mine();
+            }
+        }
+        if let Some(address) = default_wallet_address(&self.wallet_dir) {
+            ui.horizontal(|ui| {
+                ui.label("auto-mine target");
+                ui.monospace(short(&address, 18));
+            });
+        }
         ui.horizontal(|ui| {
-            if !manual && ui.button("Mine 1 block").clicked() {
+            if auto_running {
+                ui.colored_label(egui::Color32::GREEN, "auto-mining");
+                if ui.button("Stop auto-mine").clicked() {
+                    self.auto_mine = false;
+                    self.stop_auto_mine();
+                }
+            } else if self.auto_mine {
+                ui.colored_label(egui::Color32::YELLOW, "auto-mine starting…");
+            } else {
+                ui.colored_label(egui::Color32::GRAY, "auto-mine off");
+            }
+        });
+
+        ui.separator();
+        ui.label("Optional manual batches:");
+        ui.horizontal(|ui| {
+            if !manual && !auto_running && ui.button("Mine 1 block").clicked() {
                 self.mine_blocks(1);
             }
-            if !manual && ui.button("Mine 10 blocks").clicked() {
+            if !manual && !auto_running && ui.button("Mine 10 blocks").clicked() {
                 self.mine_blocks(10);
             }
             if manual {
@@ -1609,5 +1787,26 @@ mod tests {
         let tail = tail_lines(&path, 2, 13).unwrap();
         assert_eq!(tail, "third\nfourth");
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ensure_default_wallet_creates_once_and_keeps_existing_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_dir = dir.path().join("wallets");
+
+        let created = ensure_default_wallet(&wallet_dir).unwrap().unwrap();
+        assert_eq!(created.name(), DEFAULT_WALLET_NAME);
+        let address = created.address().to_string();
+        assert_eq!(
+            default_wallet_address(&wallet_dir).as_deref(),
+            Some(&*address)
+        );
+
+        // A second launch must not replace the existing wallet.
+        assert!(ensure_default_wallet(&wallet_dir).unwrap().is_none());
+        assert_eq!(
+            default_wallet_address(&wallet_dir).as_deref(),
+            Some(&*address)
+        );
     }
 }

@@ -39,13 +39,14 @@ const PUBLIC_GET: [&str; 6] = [
 ];
 /// Extra read-only endpoints unlocked by `--public-api` for payment wallets.
 /// They expose chain history and account balances but never node control.
-const PUBLIC_PAYMENT_GET: [&str; 6] = [
+const PUBLIC_PAYMENT_GET: [&str; 7] = [
     "/api/block",
     "/api/manifest",
     "/api/balance",
     "/api/activity",
     "/api/health",
     "/api/help",
+    "/api/template",
 ];
 
 #[derive(Default)]
@@ -188,7 +189,7 @@ impl RpcContext {
     }
 
     /// Fixed one-minute window per source IP. Returns false when the caller
-    /// has exceeded the public transaction budget.
+    /// has exceeded the public transaction or block-submission budget.
     fn allow_public_tx(&self, peer: Option<IpAddr>) -> bool {
         if !self.public_api {
             return true;
@@ -314,14 +315,14 @@ fn handle_stream(stream: TcpStream, context: RpcContext) -> Result<()> {
     };
     if context.public_api
         && method == "POST"
-        && path == "/api/tx"
+        && (path == "/api/tx" || path == "/api/block")
         && !context.allow_public_tx(rate_peer)
     {
         write_response(
             reader.get_mut(),
             429,
             "application/json",
-            &json!({ "error": "too many transaction submissions; retry in a minute" }).to_string(),
+            &json!({ "error": "too many public submissions; retry in a minute" }).to_string(),
             cors,
         )?;
         return Ok(());
@@ -350,7 +351,7 @@ fn requires_token(public_api: bool, method: &str, path: &str) -> bool {
         if method == "GET" && (PUBLIC_GET.contains(&path) || PUBLIC_PAYMENT_GET.contains(&path)) {
             return false;
         }
-        if method == "POST" && path == "/api/tx" {
+        if method == "POST" && (path == "/api/tx" || path == "/api/block") {
             return false;
         }
     }
@@ -825,7 +826,7 @@ fn help_json() -> Value {
             "GET /api/activity?address=svc1…,svc1…",
             "POST /api/tx", "POST /api/block", "POST /api/peers {\"endpoint\":\"onion:80 | host:port\"}"
         ],
-        "public_api": "With --public-api: GET health/status/tip/manifest/blocks/block/peers/mempool/balance/activity/help and POST tx work without a token; node-control endpoints still require it."
+        "public_api": "With --public-api: GET health/status/tip/manifest/blocks/block/balance/activity/help/template and POST tx/block work without a token; node-control endpoints still require it."
     })
 }
 
@@ -957,11 +958,15 @@ mod tests {
         assert!(!requires_token(true, "GET", "/api/balance"));
         assert!(!requires_token(true, "GET", "/api/activity"));
         assert!(!requires_token(true, "GET", "/api/blocks"));
+        // Mining submissions are permissionless like P2P block relay; the node
+        // still validates proof of work and chain linkage before accepting.
+        assert!(!requires_token(true, "POST", "/api/block"));
         assert!(!requires_token(true, "POST", "/api/tx"));
+        // Templates are read-only and allow the GUI to auto-mine to a local
+        // wallet through the public node; node control stays authenticated.
+        assert!(!requires_token(true, "GET", "/api/template"));
         // Node control remains authenticated even in public mode.
-        assert!(requires_token(true, "POST", "/api/block"));
         assert!(requires_token(true, "POST", "/api/peers"));
-        assert!(requires_token(true, "GET", "/api/template"));
     }
 
     #[test]
