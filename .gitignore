@@ -33,3 +33,6 @@ desktop.ini
 /data/
 Cargo.lock.bak
 *.rs.bk
+
+# Obsidian editor state
+docs/.obsidian/

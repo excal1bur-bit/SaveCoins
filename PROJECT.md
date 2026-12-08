@@ -97,7 +97,8 @@ reads and `POST /api/tx` become unauthenticated; block submission, peer
 management, templates, identity, DHT and seed endpoints still require the
 bearer token. `POST /api/tx` is limited to 30 submissions per source IP per
 minute. Put the node behind a TLS reverse proxy and expose only those routes.
-The full walkthrough for `savecoin.eu` is in
+The live public deployment is `https://45.133.9.43` (P2P `45.133.9.43:9411`).
+The full walkthrough is in
 [`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md); the Android build
 and backup flow is in [`docs/ANDROID.md`](docs/ANDROID.md).
 

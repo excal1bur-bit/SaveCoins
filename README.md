@@ -14,8 +14,8 @@ See [`PROJECT.md`](PROJECT.md) for a short project description,
 [`ARCHITECTURE.md`](ARCHITECTURE.md) for internals,
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the wire/RPC format,
 [`docs/ANDROID.md`](docs/ANDROID.md) for the mobile wallet, and
-[`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md) for a public
-`savecoin.eu` deployment. [`docs/PUBLISH.md`](docs/PUBLISH.md) lists launch
+[`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md) for the public
+`45.133.9.43` deployment. [`docs/PUBLISH.md`](docs/PUBLISH.md) lists launch
 tasks that are still open. `docs/WHITEPAPER.md` is an older research draft and
 still describes the retired testnet rules; treat the code and this README as
 authoritative for `svc-v2`.
@@ -160,7 +160,7 @@ export ANDROID_HOME=/path/to/android-sdk
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Set the node URL to `https://savecoin.eu`, create a wallet, **export the JSON
+The app defaults to `https://45.133.9.43`. Create a wallet, **export the JSON
 backup**, and test with a small amount. Exported backups use the same wallet
 version 3 JSON as `svc-wallet`, so the two clients can share a key.
 
@@ -175,8 +175,9 @@ server walkthrough.
 ./target/release/svc-gui
 ```
 
-The GUI connects to `127.0.0.1:9400` if a node is already running. If not, it
-starts `svc-node` from the directory next to the GUI binary, uses
+By default the GUI connects to the public payment node at
+`https://45.133.9.43` and loads wallets from `~/home`. It only auto-starts a
+local `svc-node` when `--rpc` points at a loopback address; a local node uses
 `data/node-gui` for its data and token, and waits for RPC before showing the
 window. The auto-started node's console output is mirrored to the GUI's terminal
 and to `data/node-gui/gui-node.log`; the Overview tab also shows the last 30

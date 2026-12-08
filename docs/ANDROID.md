@@ -114,7 +114,8 @@ The release APK is under `android/app/build/outputs/apk/release/`.
 
 ## First run
 
-1. Set the node URL to the public node, for example `https://savecoin.eu`.
+1. The app defaults to `https://45.133.9.43`. Change it only if you run your
+   own node.
    The URL must use HTTPS. Cleartext is allowed only for `10.0.2.2`,
    `127.0.0.1` and `localhost` so the Android emulator can reach a node on the
    host machine.
@@ -139,7 +140,7 @@ behind HTTPS:
 ```bash
 svc-node --data-dir /var/lib/savecoins \
   --rpc 127.0.0.1:9500 --public-api \
-  --clearnet savecoin.eu:9411 --clearnet-bind 0.0.0.0:9411
+  --clearnet 45.133.9.43:9411 --clearnet-bind 0.0.0.0:9411
 ```
 
 The app uses only:
@@ -183,7 +184,7 @@ TLS, DNS, firewall and reverse-proxy setup.
 
 | Symptom | Check |
 | --- | --- |
-| `Connection failed` | `curl https://savecoin.eu/api/health`; certificate validity; DNS |
+| `Connection failed` | `curl https://45.133.9.43/api/health`; certificate validity |
 | `node returned HTTP 401` | the node is not started with `--public-api`, or a wrong token is saved |
 | `node returned HTTP 429` | more than 30 public transactions per minute from one IP |
 | `nonce does not match` | press Refresh; another transaction was already submitted |

@@ -361,7 +361,7 @@ fn ensure_node(
 
 impl App {
     fn new(args: GuiArgs, token: String, node_child: Option<Child>) -> Self {
-        let auto_node = !args.no_auto_node;
+        let auto_node = !args.no_auto_node && is_local_node(&args.node);
         let rpc = args.node;
         let clearnet = args.clearnet.clone();
         let clearnet_bind = args.clearnet_bind.clone();

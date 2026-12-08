@@ -1,4 +1,4 @@
-# Deploying a public SaveCoins payment node on `savecoin.eu`
+# Deploying a public SaveCoins payment node
 
 This is the operational walkthrough for a **`svc-v2`** node that serves the
 Android wallet over HTTPS while keeping node-control RPC private. It assumes a
@@ -9,6 +9,24 @@ fresh Debian 12 or Ubuntu 24.04 server with a public IPv4 address. Commands use
 > treat this deployment as a bank. Start with a small wallet and keep an offline
 > backup of every key.
 
+## Live deployment
+
+The current public node runs on `45.133.9.43`:
+
+- API: `https://45.133.9.43`
+- P2P: `45.133.9.43:9411`
+- TLS: Let's Encrypt short-lived **IP certificate** obtained with certbot 5.x
+  (`--ip-address 45.133.9.43 --preferred-profile shortlived`)
+- Proxy: nginx; only the payment routes below are exposed, admin RPC stays
+  token-only
+- RPC: `127.0.0.1:9500`; P2P: `0.0.0.0:9411`
+- Data: `/var/lib/savecoins`; binaries: `/opt/savecoins`
+- systemd: `savecoins-node.service`, `savecoins-miner.service`, and
+  `certbot-renew.timer`
+
+The DNS examples below use `savecoin.eu` as a stand-in. For the live host use
+the IP directly and request an IP certificate instead of a DNS certificate.
+
 ## 0. What you are building
 
 ```
@@ -17,7 +35,8 @@ Android wallet  ──HTTPS 443──►  Caddy / nginx  ──HTTP 127.0.0.1:95
 other svc-v2 peers ◄──────────── clearnet TCP 9411 ──────────────────────┘
 ```
 
-- **P2P** listens on `0.0.0.0:9411` and is advertised as `savecoin.eu:9411`.
+- **P2P** listens on `0.0.0.0:9411` and advertises the public IP or DNS name,
+  for example `45.133.9.43:9411`.
 - **RPC** stays on loopback. `--public-api` unlocks only the payment endpoints:
   chain reads, balances, activity and signed transaction submission.
 - **Admin** endpoints (`POST /api/block`, `POST /api/peers`, `/api/template`,
@@ -50,6 +69,20 @@ DNS name to other peers. You can still put a separate hostname such as
 
 Wait for `dig +short savecoin.eu` to return the VPS address before requesting a
 TLS certificate.
+
+If you do not control DNS, use an IP certificate instead. Keep the HTTP listener
+available for ACME and proxy `/.well-known/acme-challenge/` to the certbot
+standalone listener on port 8080:
+
+```bash
+/opt/certbot/bin/certbot certonly --standalone --http-01-port 8080 \
+  --preferred-profile shortlived --ip-address 45.133.9.43 \
+  --cert-name ip-45.133.9.43 --agree-tos --register-unsafely-without-email
+```
+
+Then point nginx at
+`/etc/letsencrypt/live/ip-45.133.9.43/{fullchain,privkey}.pem` and reload it
+from the certbot deploy hook.
 
 ## 3. Server preparation
 
@@ -335,7 +368,7 @@ place for small spending balances; export its JSON backup before relying on it.
 Build and install the app from `android/` (see
 [`ANDROID.md`](ANDROID.md)). Then:
 
-1. Set **Node** to `https://savecoin.eu` and press **Save**.
+1. The app defaults to `https://45.133.9.43`; press **Save** to keep it.
 2. Press **New wallet**, then **Export** and store the JSON offline.
 3. Copy the address and mine or transfer a small test amount to it.
 4. Press **Refresh** and confirm the balance and nonce.
@@ -401,5 +434,5 @@ consensus change needs a new network id, not an in-place migration.
 5. Start the miner and watch the height advance.
 6. Install the Android app, create a wallet, export the backup.
 7. Mine or send a small test payment; wait for confirmation.
-8. Announce the clearnet seed `savecoin.eu:9411` and the API base
-   `https://savecoin.eu`.
+8. Announce the clearnet seed `45.133.9.43:9411` and the API base
+   `https://45.133.9.43`.
