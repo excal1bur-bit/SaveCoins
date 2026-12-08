@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Args as ClapArgs, Parser, Subcommand};
@@ -79,27 +80,55 @@ async fn main() -> Result<()> {
                 let _ = tokio::signal::ctrl_c().await;
                 signal.store(true, Ordering::Relaxed);
             });
-            let blocks = miner::run(
-                &args.node,
-                &token,
-                &args.address,
-                args.blocks,
-                args.duration,
-                stop.clone(),
-                |outcome, total| {
-                    println!(
-                        "block {} hash={} bits={} hashes={} in {:.2}s (reward {} SVC, total mined {})",
-                        outcome.block.index,
-                        outcome.block.hash_hex(),
-                        outcome.block.bits,
-                        outcome.hashes,
-                        outcome.elapsed.as_secs_f64(),
-                        format_amount(outcome.block.transactions[0].amount),
-                        total
-                    );
-                },
-            )?;
-            println!("mined {blocks} block(s)");
+            let mut mined_total = 0u64;
+            loop {
+                let base = mined_total;
+                let result = miner::run(
+                    &args.node,
+                    &token,
+                    &args.address,
+                    args.blocks,
+                    args.duration,
+                    stop.clone(),
+                    |outcome, mined| {
+                        println!(
+                            "block {} hash={} bits={} hashes={} in {:.2}s (reward {} SVC, total mined {})",
+                            outcome.block.index,
+                            outcome.block.hash_hex(),
+                            outcome.block.bits,
+                            outcome.hashes,
+                            outcome.elapsed.as_secs_f64(),
+                            format_amount(outcome.block.transactions[0].amount),
+                            base + mined
+                        );
+                    },
+                );
+                match result {
+                    Ok(mined) => {
+                        mined_total += mined;
+                        if !args.loop_forever || stop.load(Ordering::Relaxed) {
+                            println!("mined {mined_total} block(s)");
+                            break;
+                        }
+                    }
+                    Err(error) if !args.loop_forever || stop.load(Ordering::Relaxed) => {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        let text = error.to_string();
+                        if text.contains("does not extend the tip")
+                            || text.contains("stale")
+                            || text.contains("orphan")
+                        {
+                            println!("tip advanced while mining, retrying: {error}");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        } else {
+                            println!("mining error, retrying: {error}");
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(())
