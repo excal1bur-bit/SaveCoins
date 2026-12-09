@@ -205,14 +205,6 @@
                 android:inputType="numberDecimal"
                 android:maxLines="1" />
 
-            <EditText
-                android:id="@+id/fee"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:hint="@string/fee_hint"
-                android:inputType="numberDecimal"
-                android:maxLines="1" />
-
             <Button
                 android:id="@+id/send"
                 android:layout_width="match_parent"

@@ -421,12 +421,9 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        long amount;
-        long fee;
+        final long amount;
         try {
             amount = SvcWallet.parseUnits(((EditText) findViewById(R.id.amount)).getText().toString());
-            String feeText = ((EditText) findViewById(R.id.fee)).getText().toString().trim();
-            fee = feeText.isEmpty() ? SvcWallet.autoFee(amount) : SvcWallet.parseUnits(feeText);
         } catch (IllegalArgumentException error) {
             toast(error.getMessage());
             return;
@@ -435,11 +432,47 @@ public final class MainActivity extends Activity {
             toast("Amount must be greater than zero");
             return;
         }
-        if (fee < SvcWallet.autoFee(amount)) {
-            toast("Fee is below the consensus minimum of "
-                    + SvcWallet.formatUnits(SvcWallet.autoFee(amount)) + " SVC");
+
+        applySettings(false);
+        final String url = nodeUrl;
+        final String token = nodeToken;
+        final String recipient = to;
+        final long nonce = nextNonce;
+        final long timestamp = System.currentTimeMillis() / 1000L;
+
+        JSONObject template = new JSONObject();
+        try {
+            template.put("from", wallet.getAddress());
+            template.put("to", recipient);
+            template.put("amount", amount);
+            template.put("fee", 0);
+            template.put("nonce", nonce);
+            template.put("timestamp", timestamp);
+            template.put("public_key", wallet.getPublicKey());
+            template.put("signature", "");
+        } catch (Exception error) {
+            toast("Could not prepare transfer: " + error.getMessage());
             return;
         }
+
+        statusText.setText("Calculating the automatic fee …");
+        executor.execute(() -> {
+            try {
+                NodeClient client = new NodeClient(url, token);
+                JSONObject quote = client.fee(template);
+                long fee = quote.getLong("fee");
+                main.post(() -> showSendConfirmation(recipient, amount, fee, nonce, timestamp));
+            } catch (Exception error) {
+                main.post(() -> {
+                    statusText.setText("Fee calculation failed: " + error.getMessage());
+                    log("fee: " + error.getMessage());
+                });
+            }
+        });
+    }
+
+    private void showSendConfirmation(String recipient, long amount, long fee,
+                                      long nonce, long timestamp) {
         long total = amount + fee;
         if (total < amount) {
             toast("Amount is too large");
@@ -451,21 +484,15 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        final long finalAmount = amount;
-        final long finalFee = fee;
-        final long nonce = nextNonce;
-        final long timestamp = System.currentTimeMillis() / 1000L;
-        final String recipient = to;
-
         new AlertDialog.Builder(this)
                 .setTitle("Confirm transfer")
-                .setMessage("Send " + SvcWallet.formatUnits(finalAmount) + " SVC\n"
+                .setMessage("Send " + SvcWallet.formatUnits(amount) + " SVC\n"
                         + "To " + shortAddress(recipient) + "\n"
-                        + "Fee " + SvcWallet.formatUnits(finalFee) + " SVC\n"
+                        + "Automatic fee " + SvcWallet.formatUnits(fee) + " SVC\n"
                         + "Nonce " + nonce + "\n"
-                        + "Total " + SvcWallet.formatUnits(finalAmount + finalFee) + " SVC")
+                        + "Total " + SvcWallet.formatUnits(total) + " SVC")
                 .setPositiveButton("Sign & send",
-                        (dialog, which) -> broadcast(recipient, finalAmount, finalFee, nonce, timestamp))
+                        (dialog, which) -> broadcast(recipient, amount, fee, nonce, timestamp))
                 .setNegativeButton("Cancel", null)
                 .show();
     }

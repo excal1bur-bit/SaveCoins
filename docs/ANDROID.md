@@ -30,6 +30,7 @@ The app implements the same formats as the Rust code:
 | Public key | compressed SEC1, 67 bytes, 134 hex chars |
 | Address | `svc1` + SHA-512(compressed public key), 128 hex chars |
 | Transaction canonical bytes | `svc-v2|from|to|amount|fee|nonce|timestamp|public_key` |
+| Transaction fee | node quote from `POST /api/fee` (size × 1 base unit/byte); no user override |
 | Signature prehash | `SHA-512("SVC-SIGN-v2" | canonical)` |
 | Signature encoding | fixed-width `r || s`, 132 bytes, 264 hex chars |
 | Wallet JSON | version `3`, `secret` field, same as `svc-wallet` |

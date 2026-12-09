@@ -202,7 +202,7 @@ Create `/etc/caddy/Caddyfile`:
 savecoin.eu {
     encode zstd gzip
 
-    @payment path /api/health /api/status /api/tip /api/manifest /api/blocks /api/block /api/balance /api/activity /api/tx /api/help /api/template
+    @payment path /api/health /api/status /api/tip /api/manifest /api/blocks /api/block /api/balance /api/activity /api/fee /api/tx /api/help /api/template
     handle @payment {
         reverse_proxy 127.0.0.1:9500
     }
@@ -252,6 +252,17 @@ server {
     add_header X-Content-Type-Options nosniff always;
     add_header Referrer-Policy no-referrer always;
     server_tokens off;
+
+    location = /api/fee {
+        limit_req zone=svc_read burst=40 nodelay;
+        limit_except POST OPTIONS {
+            deny all;
+        }
+        proxy_pass http://127.0.0.1:9500;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
 
     location = /api/tx {
         limit_req zone=svc_tx burst=5 nodelay;

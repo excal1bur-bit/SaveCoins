@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha512;
 
 use crate::core::hash::sha512;
-use crate::core::tx::{Transaction, address_from_public_key, minimum_fee};
+use crate::core::tx::{Transaction, address_from_public_key, auto_fee};
 
 const WALLET_VERSION: u32 = 3;
 const PBKDF2_ROUNDS: u32 = 200_000;
@@ -180,24 +180,39 @@ impl Wallet {
         Ok(())
     }
 
-    /// Build and sign a transfer. `nonce` comes from the node's account state.
-    pub fn transfer(
+    /// Build and sign a transfer at the current time, with the fee calculated
+    /// automatically from the transaction size.
+    pub fn transfer(&self, to: &str, amount: u64, nonce: u64) -> Result<Transaction> {
+        self.transfer_at(to, amount, nonce, crate::net::protocol::now(), None)
+    }
+
+    /// Build and sign a transfer at an explicit timestamp. Wallets first ask
+    /// the node for a fee quote for this timestamp, then sign with that fee so
+    /// the signed transaction matches the quote exactly.
+    pub fn transfer_at(
         &self,
         to: &str,
         amount: u64,
         nonce: u64,
+        timestamp: u64,
         fee: Option<u64>,
     ) -> Result<Transaction> {
         let mut tx = Transaction {
             from: self.address().into(),
             to: to.into(),
             amount,
-            fee: fee.unwrap_or_else(|| minimum_fee(amount)),
+            fee: 0,
             nonce,
-            timestamp: crate::net::protocol::now(),
+            timestamp,
             public_key: String::new(),
             signature: String::new(),
         };
+        // Signing fills in the public key and gives the transaction its final
+        // size. The signature itself does not depend on the fee, so re-signing
+        // after setting the fee is deterministic.
+        tx.sign(&self.secret_hex)?;
+        let required = auto_fee(&tx);
+        tx.fee = fee.unwrap_or(required).max(required);
         tx.sign(&self.secret_hex)?;
         Ok(tx)
     }

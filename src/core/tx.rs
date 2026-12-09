@@ -36,7 +36,8 @@ fn emitted_before_epoch(epoch: u64) -> u64 {
 }
 
 /// Bitcoin-style block subsidy: `INITIAL_SUBSIDY` halved every `HALVING_INTERVAL`.
-/// Transaction fees are added separately by the miner and never reduce the subsidy.
+/// Transaction fees are credited to the block miner in addition to the subsidy
+/// and never reduce it.
 ///
 /// The nominal schedule sums to slightly less than [`MAX_SUPPLY`] because each
 /// integer halving truncates. The final emitting epoch spreads that remainder
@@ -61,9 +62,15 @@ pub fn block_subsidy(height: u64) -> u64 {
     }
     nominal
 }
-/// 0.1 % fee, expressed in basis points.
-pub const FEE_BASIS_POINTS: u64 = 10;
-pub const BASIS_POINTS: u64 = 10_000;
+/// Bitcoin-style minimum fee rate in base units per serialized byte. This is
+/// the equivalent of Bitcoin's 1 sat/vB relay floor: fees depend on transaction
+/// size, not on the transferred amount.
+pub const FEE_RATE_PER_BYTE: u64 = 1;
+
+/// Compact P-521 ECDSA signature size. The signature is excluded from the
+/// canonical signing payload, but it still occupies space in the transaction,
+/// so it is included when estimating the fee.
+pub const SIGNATURE_BYTES: u64 = 132;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Transaction {
@@ -181,21 +188,39 @@ pub fn genesis_address() -> String {
     format!("svc1{}", to_hex(&sha512(b"svc-v2/genesis")))
 }
 
-/// Automatically calculated fee: 0.1 % of the amount, rounded up to the next
-/// base unit, with a floor of one base unit for any non-zero transfer.
-pub fn auto_fee(amount: u64) -> u64 {
-    if amount == 0 {
+/// Serialized transaction size used for Bitcoin-style fee estimation: the
+/// canonical payload plus the compact signature. `fee` is part of the canonical
+/// payload, so callers that do not know the final fee should use [`auto_fee`].
+pub fn serialized_size(tx: &Transaction) -> u64 {
+    (tx.canonical().len() as u64).saturating_add(SIGNATURE_BYTES)
+}
+
+/// Automatically calculated fee: `serialized_size * FEE_RATE_PER_BYTE` for any
+/// non-zero transfer. Because the fee itself is part of the canonical payload,
+/// iterate until the quoted fee covers its own decimal representation.
+pub fn auto_fee(tx: &Transaction) -> u64 {
+    if tx.amount == 0 {
         return 0;
     }
-    let divisor = BASIS_POINTS / FEE_BASIS_POINTS;
-    let fee = amount / divisor + u64::from(!amount.is_multiple_of(divisor));
-    fee.max(1)
+    let mut fee = FEE_RATE_PER_BYTE.max(1);
+    for _ in 0..8 {
+        let mut probe = tx.clone();
+        probe.fee = fee;
+        let required = serialized_size(&probe)
+            .saturating_mul(FEE_RATE_PER_BYTE)
+            .max(1);
+        if required == fee {
+            break;
+        }
+        fee = required;
+    }
+    fee
 }
 
 /// Consensus minimum. Kept as an alias because wallets and validation both
 /// use the same calculation.
-pub fn minimum_fee(amount: u64) -> u64 {
-    auto_fee(amount)
+pub fn minimum_fee(tx: &Transaction) -> u64 {
+    auto_fee(tx)
 }
 
 pub fn check_transfer(tx: &Transaction) -> Result<()> {
@@ -205,7 +230,7 @@ pub fn check_transfer(tx: &Transaction) -> Result<()> {
     if tx.amount == 0 {
         bail!("transfer amount must be positive");
     }
-    if tx.fee < minimum_fee(tx.amount) {
+    if tx.fee < minimum_fee(tx) {
         bail!("fee below consensus minimum");
     }
     if address_from_public_key(&tx.public_key)? != tx.from {
@@ -221,14 +246,38 @@ mod tests {
     use p521::ecdsa::SigningKey;
     use rand::rngs::OsRng;
 
+    fn fee_test_tx(amount: u64) -> Transaction {
+        Transaction {
+            from: genesis_address(),
+            to: genesis_address(),
+            amount,
+            fee: 0,
+            nonce: 0,
+            timestamp: 1_700_000_000,
+            public_key: "a".repeat(134),
+            signature: String::new(),
+        }
+    }
+
     #[test]
-    fn auto_fee_rounds_up_and_has_a_floor() {
-        assert_eq!(auto_fee(0), 0);
-        assert_eq!(auto_fee(1), 1);
-        assert_eq!(auto_fee(999), 1);
-        assert_eq!(auto_fee(1_000), 1);
-        assert_eq!(auto_fee(1_001), 2);
-        assert_eq!(auto_fee(COIN), COIN / 1_000);
+    fn auto_fee_is_size_based_and_charged_only_for_nonzero_transfers() {
+        assert_eq!(auto_fee(&fee_test_tx(0)), 0);
+
+        let tx = fee_test_tx(1);
+        let fee = auto_fee(&tx);
+        let mut probe = tx.clone();
+        probe.fee = fee;
+        assert_eq!(fee, serialized_size(&probe));
+        assert!(fee > 100);
+        assert!(fee < 10_000);
+
+        // Larger amounts only add a few decimal digits, so the fee stays tiny
+        // instead of scaling with the transferred value.
+        let big = fee_test_tx(u64::MAX);
+        assert!(auto_fee(&big) >= fee);
+        assert!(auto_fee(&big) < fee + 20);
+
+        assert_eq!(FEE_RATE_PER_BYTE, 1);
         assert!(is_valid_address(&genesis_address()));
     }
 
@@ -273,12 +322,14 @@ mod tests {
             from: address.clone(),
             to: genesis_address(),
             amount: 12_345,
-            fee: minimum_fee(12_345),
+            fee: 0,
             nonce: 0,
             timestamp: 1_700_000_000,
             public_key: String::new(),
             signature: String::new(),
         };
+        tx.sign(&secret).unwrap();
+        tx.fee = auto_fee(&tx);
         tx.sign(&secret).unwrap();
         // 67-byte compressed P-521 key and 132-byte compact signature.
         assert_eq!(tx.public_key.len(), 134);

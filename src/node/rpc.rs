@@ -351,7 +351,7 @@ fn requires_token(public_api: bool, method: &str, path: &str) -> bool {
         if method == "GET" && (PUBLIC_GET.contains(&path) || PUBLIC_PAYMENT_GET.contains(&path)) {
             return false;
         }
-        if method == "POST" && (path == "/api/tx" || path == "/api/block") {
+        if method == "POST" && (path == "/api/tx" || path == "/api/block" || path == "/api/fee") {
             return false;
         }
     }
@@ -460,6 +460,7 @@ fn route(
         ("GET", "/api/block") => block_json(context, query),
         ("GET", "/api/balance") => balance_json(context, query),
         ("GET", "/api/activity") => activity_json(context, query),
+        ("POST", "/api/fee") => fee_json(body),
         ("POST", "/api/tx") => submit_tx(context, body),
         ("POST", "/api/block") => submit_block(context, body),
         ("POST", "/api/peers") => add_peer(context, body),
@@ -528,8 +529,10 @@ fn status_json(context: &RpcContext) -> Result<Value> {
         "peers": context.peers.lock().unwrap().len(),
         "dht": context.dht.lock().unwrap().len(),
         "miner": miner,
-        "fee_policy": "block_miner",
-        "fee_basis_points": tx::FEE_BASIS_POINTS,
+        "fee_policy": "size_to_block_miner",
+        "fee_rate_per_byte": tx::FEE_RATE_PER_BYTE,
+        "max_supply": tx::MAX_SUPPLY,
+        "max_supply_svc": tx::MAX_SUPPLY / tx::COIN,
         "mempool": context.mempool.lock().unwrap().len(),
         "version": env!("CARGO_PKG_VERSION"),
     }))
@@ -666,7 +669,8 @@ fn balance_json(context: &RpcContext, query: &str) -> Result<Value> {
         "balance": account.balance,
         "nonce": account.nonce,
         "pending_nonce": pending_nonce,
-        "fee_policy": "block_miner",
+        "fee_policy": "size_to_block_miner",
+        "fee_rate_per_byte": tx::FEE_RATE_PER_BYTE,
     }))
 }
 
@@ -723,6 +727,29 @@ fn activity_json(context: &RpcContext, query: &str) -> Result<Value> {
         }));
     }
     Ok(json!(activity))
+}
+
+/// Bitcoin-style fee quote: the caller sends the transaction fields (fee and
+/// signature may be empty), and the node computes the minimum fee from the
+/// serialized transaction size at the network's base-units-per-byte rate.
+fn fee_json(body: &[u8]) -> Result<Value> {
+    let mut tx: Transaction = serde_json::from_slice(body)?;
+    if !tx::is_valid_address(&tx.from) || !tx::is_valid_address(&tx.to) {
+        bail!("invalid sender or recipient address");
+    }
+    if tx.public_key.len() != 134 {
+        bail!("public_key must be a compressed P-521 key");
+    }
+    tx.fee = 0;
+    tx.signature.clear();
+    let fee = tx::auto_fee(&tx);
+    tx.fee = fee;
+    Ok(json!({
+        "fee": fee,
+        "size": tx::serialized_size(&tx),
+        "fee_rate_per_byte": tx::FEE_RATE_PER_BYTE,
+        "fee_policy": "size_to_block_miner",
+    }))
 }
 
 fn submit_tx(context: &RpcContext, body: &[u8]) -> Result<Value> {
@@ -822,11 +849,12 @@ fn help_json() -> Value {
             "GET /api/health", "GET /api/status", "GET /api/tip", "GET /api/manifest",
             "GET /api/blocks?from=0&count=50", "GET /api/block?index=1",
             "GET /api/peers", "GET /api/identity", "GET /api/dht", "GET /api/seeds",
-            "GET /api/mempool", "GET /api/balance?address=svc1… (balance, nonce, pending_nonce, fee_policy)",
+            "GET /api/mempool", "GET /api/balance?address=svc1… (balance, nonce, pending_nonce, fee_policy, fee_rate_per_byte)",
             "GET /api/activity?address=svc1…,svc1…",
+            "POST /api/fee (transaction fields; returns the automatic size-based fee)",
             "POST /api/tx", "POST /api/block", "POST /api/peers {\"endpoint\":\"onion:80 | host:port\"}"
         ],
-        "public_api": "With --public-api: GET health/status/tip/manifest/blocks/block/balance/activity/help/template and POST tx/block work without a token; node-control endpoints still require it."
+        "public_api": "With --public-api: GET health/status/tip/manifest/blocks/block/balance/activity/help/template and POST fee/tx/block work without a token; node-control endpoints still require it."
     })
 }
 
@@ -967,6 +995,28 @@ mod tests {
         assert!(!requires_token(true, "GET", "/api/template"));
         // Node control remains authenticated even in public mode.
         assert!(requires_token(true, "POST", "/api/peers"));
+    }
+
+    #[test]
+    fn fee_quote_is_size_based_and_validates_addresses() {
+        let address = crate::core::tx::genesis_address();
+        let template = json!({
+            "from": address,
+            "to": address,
+            "amount": 1,
+            "fee": 0,
+            "nonce": 0,
+            "timestamp": 1_700_000_000,
+            "public_key": "a".repeat(134),
+            "signature": "",
+        });
+        let value = fee_json(template.to_string().as_bytes()).unwrap();
+        let fee = value["fee"].as_u64().unwrap();
+        let tx: Transaction = serde_json::from_value(template).unwrap();
+        assert_eq!(fee, tx::auto_fee(&tx));
+        assert!(fee > 100 && fee < 10_000);
+        assert_eq!(value["fee_rate_per_byte"], tx::FEE_RATE_PER_BYTE);
+        assert!(fee_json(br#"{"from":"bad","to":"bad","amount":1}"#).is_err());
     }
 
     #[test]

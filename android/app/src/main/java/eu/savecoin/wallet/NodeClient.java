@@ -55,6 +55,10 @@ public final class NodeClient {
                 "/api/blocks?from=" + Math.max(0, from) + "&count=" + Math.max(1, count), null);
     }
 
+    public JSONObject fee(JSONObject transaction) throws Exception {
+        return (JSONObject) request("POST", "/api/fee", transaction);
+    }
+
     public JSONObject submit(JSONObject transaction) throws Exception {
         return (JSONObject) request("POST", "/api/tx", transaction);
     }

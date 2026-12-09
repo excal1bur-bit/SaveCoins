@@ -504,7 +504,7 @@ fn apply_transfer(accounts: &mut HashMap<String, Account>, tx: &Transaction, min
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::tx::{COIN, minimum_fee};
+    use crate::core::tx::{COIN, auto_fee};
     use p521::ecdsa::{SigningKey, VerifyingKey};
     use rand::rngs::OsRng;
 
@@ -520,13 +520,16 @@ mod tests {
             from: from.into(),
             to: to.into(),
             amount,
-            fee: minimum_fee(amount),
+            fee: 0,
             nonce,
             timestamp,
             public_key: String::new(),
             signature: String::new(),
         };
-        tx.sign(&hex::encode(key.to_bytes())).unwrap();
+        let secret = hex::encode(key.to_bytes());
+        tx.sign(&secret).unwrap();
+        tx.fee = auto_fee(&tx);
+        tx.sign(&secret).unwrap();
         tx
     }
 
@@ -586,6 +589,7 @@ mod tests {
             0,
             GENESIS_TIMESTAMP + 10,
         );
+        let fee = tx.fee;
         let template = chain
             .template(&genesis_address(), &[tx], GENESIS_TIMESTAMP + 10)
             .unwrap();
@@ -593,10 +597,7 @@ mod tests {
         chain.push(block, GENESIS_TIMESTAMP + 10, false).unwrap();
         assert_eq!(chain.height(), 1);
         assert_eq!(chain.accounts[&address].nonce, 1);
-        assert_eq!(
-            chain.accounts[&address].balance,
-            10 * COIN - COIN - minimum_fee(COIN)
-        );
+        assert_eq!(chain.accounts[&address].balance, 10 * COIN - COIN - fee);
     }
 
     #[test]
@@ -616,6 +617,7 @@ mod tests {
         );
         let miner = genesis_address();
         let tx = signed_tx(&key, &address, &miner, COIN, 0, GENESIS_TIMESTAMP + 10);
+        let fee = tx.fee;
         let template = chain
             .template(&miner, &[tx], GENESIS_TIMESTAMP + 10)
             .unwrap();
@@ -625,7 +627,7 @@ mod tests {
         // The miner receives both coinbases plus this transfer's fee.
         assert_eq!(
             chain.accounts.get(&miner).unwrap().balance,
-            2 * block_subsidy(0) + COIN + minimum_fee(COIN)
+            2 * block_subsidy(0) + COIN + fee
         );
     }
 

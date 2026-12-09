@@ -4,5 +4,4 @@
     <string name="node_url_hint">https://45.133.9.43</string>
     <string name="address_hint">svc1…</string>
     <string name="amount_hint">0.00000000</string>
-    <string name="fee_hint">auto (0.1 %%)</string>
 </resources>

@@ -1261,7 +1261,7 @@ mod tests {
         .expect("block was not synced");
 
         let other = Wallet::create(dir.path(), "other", None).unwrap();
-        let tx = wallet.transfer(other.address(), 1, 0, None).unwrap();
+        let tx = wallet.transfer(other.address(), 1, 0).unwrap();
 
         let endpoint = b.local_peer.lock().unwrap().endpoint();
         tokio::time::timeout(Duration::from_secs(5), async {

@@ -1,9 +1,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
 use savecoins::core::tx::Transaction;
+use savecoins::net::protocol::now;
 use savecoins::node::rpc::{DEFAULT_RPC, call, resolve_rpc_token};
 use savecoins::wallet::{Wallet, format_amount, parse_amount};
 use serde_json::Value;
@@ -69,9 +70,6 @@ enum Command {
         /// Amount in SVC, e.g. 1.5
         #[arg(long)]
         amount: String,
-        /// Optional explicit fee in SVC; defaults to 0.1 %
-        #[arg(long)]
-        fee: Option<String>,
         #[arg(long, default_value = DEFAULT_RPC)]
         node: String,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -188,14 +186,12 @@ fn main() -> Result<()> {
             password,
             to,
             amount,
-            fee,
             node,
             broadcast,
             file,
         } => {
             let wallet = Wallet::load(directory, &from, password.as_deref())?;
             let amount = parse_amount(&amount)?;
-            let fee = fee.map(|value| parse_amount(&value)).transpose()?;
             let address = urlencode(wallet.address());
             let account: Value = call(
                 &node,
@@ -208,7 +204,28 @@ fn main() -> Result<()> {
                 .as_u64()
                 .or_else(|| account["nonce"].as_u64())
                 .unwrap_or(0);
-            let tx: Transaction = wallet.transfer(&to, amount, nonce, fee)?;
+            let timestamp = now();
+            let template = Transaction {
+                from: wallet.address().into(),
+                to: to.clone(),
+                amount,
+                fee: 0,
+                nonce,
+                timestamp,
+                public_key: wallet.file.public_key.clone(),
+                signature: String::new(),
+            };
+            let quote: Value = call(
+                &node,
+                &token,
+                "POST",
+                "/api/fee",
+                Some(&serde_json::to_string(&template)?),
+            )?;
+            let fee = quote["fee"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("node returned no fee quote"))?;
+            let tx: Transaction = wallet.transfer_at(&to, amount, nonce, timestamp, Some(fee))?;
             let json = serde_json::to_string_pretty(&tx)?;
             if let Some(path) = file {
                 fs::write(&path, format!("{json}\n"))?;

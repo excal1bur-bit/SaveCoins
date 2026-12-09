@@ -66,7 +66,7 @@ the wallet/signing and node-client layers in Java. See
 | Block subsidy | 100 SVC initially, halved every 210,000 blocks (Bitcoin-style) |
 | Total supply | 42,000,000 SVC hard cap (twice Bitcoin's 21 million) |
 | Block reward | Subsidy plus transaction fees paid to the confirming miner |
-| Automatic fee | 0.1 % of amount, rounded up (min 1 base unit) |
+| Automatic fee | Bitcoin-style size-based minimum, 1 base unit per serialized byte; calculated by the node RPC |
 | State | account balances + sequential nonces, full replay on startup |
 | Fork choice | first valid chain with strictly more blocks wins |
 | Wire protocol | version 2 |

@@ -3,7 +3,8 @@
 Last updated: 2026-12-08. This is a planning document, not a promise.
 
 SaveCoins is currently a **P-521/SHA-512 early beta** (`svc-v2`), with a fresh genesis,
-no premine, no automatic mining and token-authenticated local RPC. Publishing the
+no premine, GUI auto-mining to a default local wallet, and token-authenticated
+local RPC. Publishing the
 protocol means making the wire format, consensus rules and reference
 implementation reviewable and reproducible. Bringing it "live" means much more
 than inviting peers.
@@ -30,8 +31,8 @@ than inviting peers.
   so citations do not rot.
 - [ ] Write the announcement post: what SVC is, what it explicitly is **not**
   (no value, no audit, no Sybil protection), the premine disclosure, quick
-  start, the no-premine/no-auto-mining policy, and how to join with one peer
-  invitation.
+  start, the no-premine and GUI-auto-mining policy, and how to join with one
+  peer invitation.
 - [ ] Ask for review **before** attaching any value: Tor/I2P protocol people,
   Bitcoin-style consensus people, and an independent cryptography review.
 
@@ -60,9 +61,9 @@ been an independent audit. There is nothing to speculate on yet.
 - Separate network ids/genesis checksums so test and future live chains cannot
   be mixed; add signed checkpoints or weak subjectivity for fast join.
 - Freeze and review the emission schedule, supply cap and fee rules. `svc-v2`
-  has no premine and no automatic mining: the 100 SVC initial subsidy (halved
-  every 210,000 blocks, hard cap 42,000,000 SVC) plus included fees are paid to
-  the miner only when a user explicitly requests a block. If fees
+  has no premine: the 100 SVC initial subsidy (halved every 210,000 blocks,
+  hard cap 42,000,000 SVC) plus included fees are paid to the miner that
+  produces each proof-of-work block, including GUI auto-mining. If fees
   should instead be split across all connected peers, add
   Sybil-resistant identity or staking first, otherwise one operator can join
   with many identities and capture a larger share.

@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use eframe::egui;
-use savecoins::core::tx::{is_valid_address, minimum_fee};
+use savecoins::core::tx::{Transaction, auto_fee, is_valid_address};
 use savecoins::miner;
+use savecoins::net::protocol::now;
 use savecoins::node::rpc::{call, resolve_rpc_token};
 use savecoins::node::service::DEFAULT_CLEARNET_PORT;
 use savecoins::wallet::{Wallet, format_amount, parse_amount};
@@ -35,7 +36,7 @@ const DEFAULT_WALLET_NAME: &str = "savings";
 #[derive(Parser, Debug)]
 #[command(
     name = "svc-gui",
-    about = "SaveCoins native GUI (auto-mines to the default local wallet)"
+    about = "SaveCoins native GUI (connects to remote/public node by default; local node/mining only when using a local RPC)"
 )]
 struct GuiArgs {
     /// RPC address of the node to connect to
@@ -89,6 +90,12 @@ struct Snapshot {
     error: Option<String>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct Contact {
+    name: String,
+    address: String,
+}
+
 struct App {
     rpc: String,
     rpc_token: String,
@@ -131,8 +138,9 @@ struct App {
     recipient: Option<String>,
     to: String,
     amount: String,
-    fee: String,
     peer_input: String,
+    contacts: Vec<Contact>,
+    contact_name: String,
 }
 
 fn default_wallet_dir() -> PathBuf {
@@ -222,6 +230,28 @@ fn strip_ansi(line: &str) -> String {
         }
     }
     clean
+}
+
+/// Named or unnamed recipients saved after a successful send.
+fn contacts_path(wallet_dir: &Path) -> PathBuf {
+    wallet_dir.join("contacts.json")
+}
+
+fn load_contacts(wallet_dir: &Path) -> Vec<Contact> {
+    let path = contacts_path(wallet_dir);
+    let Ok(contents) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<Contact>>(&contents).unwrap_or_default()
+}
+
+fn save_contacts(wallet_dir: &Path, contacts: &[Contact]) -> Result<()> {
+    let path = contacts_path(wallet_dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, serde_json::to_string_pretty(contacts)?)?;
+    Ok(())
 }
 
 /// Read wallet addresses straight from their files: addresses are public, so
@@ -396,8 +426,12 @@ fn ensure_node(
 
 impl App {
     fn new(args: GuiArgs, token: String, node_child: Option<Child>) -> Self {
-        let auto_node = !args.no_auto_node && is_local_node(&args.node);
-        let auto_mine = !args.no_auto_mine;
+        let local_node = is_local_node(&args.node);
+        let auto_node = !args.no_auto_node && local_node;
+        // Auto-mining is only enabled for local nodes by default. Mining a
+        // remote/public node is still possible via the Miner tab/manual run,
+        // but it should not start silently.
+        let auto_mine = !args.no_auto_mine && local_node;
         let rpc = args.node;
         let clearnet = args.clearnet.clone();
         let clearnet_bind = args.clearnet_bind.clone();
@@ -420,7 +454,8 @@ impl App {
         let pid = node_child.as_ref().map(|child| child.id());
         let mut notice = match pid {
             Some(pid) => format!("Started local node (pid {pid}); connected to {rpc}"),
-            None => format!("Connected to running node at {rpc}"),
+            None if local_node => format!("Connected to running node at {rpc}"),
+            None => format!("Connected to remote node at {rpc} (local node not started)"),
         };
         if let Some(wallet) = &created_wallet {
             notice = format!(
@@ -429,6 +464,7 @@ impl App {
                 wallet.address()
             );
         }
+        let contacts = load_contacts(&wallet_dir);
         Self {
             rpc: rpc.clone(),
             rpc_token: token,
@@ -467,8 +503,9 @@ impl App {
             recipient: None,
             to: String::new(),
             amount: String::new(),
-            fee: String::new(),
             peer_input: String::new(),
+            contacts,
+            contact_name: String::new(),
         }
     }
 
@@ -708,11 +745,21 @@ impl App {
             let mut addresses = Vec::new();
             for (name, address, plain) in wallets {
                 let mut account = json!({ "name": name, "address": address, "plain": plain });
-                if let Some(value) =
-                    fetch_value(&rpc, &token, &format!("/api/balance?address={address}"))
-                {
-                    account["balance"] = value.get("balance").cloned().unwrap_or(json!(0));
-                    account["nonce"] = value.get("nonce").cloned().unwrap_or(json!(0));
+                match call(
+                    &rpc,
+                    &token,
+                    "GET",
+                    &format!("/api/balance?address={address}"),
+                    None,
+                ) {
+                    Ok(value) => {
+                        account["balance"] = value.get("balance").cloned().unwrap_or(json!(0));
+                        account["nonce"] = value.get("nonce").cloned().unwrap_or(json!(0));
+                    }
+                    Err(error) => {
+                        account["error"] = json!(error.to_string());
+                        next.error = Some(format!("balance sync failed: {error}"));
+                    }
                 }
                 accounts.push(account);
                 addresses.push(address);
@@ -720,8 +767,9 @@ impl App {
             next.accounts = Some(json!(accounts));
             if !addresses.is_empty() {
                 let path = format!("/api/activity?address={}", addresses.join(","));
-                if let Some(value) = fetch_value(&rpc, &token, &path) {
-                    next.activity = Some(value);
+                match call(&rpc, &token, "GET", &path, None) {
+                    Ok(value) => next.activity = Some(value),
+                    Err(error) => next.error = Some(format!("activity sync failed: {error}")),
                 }
             }
 
@@ -803,6 +851,39 @@ impl App {
         Ok((balance, nonce, pending_nonce))
     }
 
+    fn remember_contact(&mut self, address: &str) {
+        if !is_valid_address(address) {
+            self.notify("Enter a valid svc1 address before saving a contact");
+            return;
+        }
+        let name = self.contact_name.trim().to_string();
+        if let Some(existing) = self.contacts.iter_mut().find(|c| c.address == address) {
+            if !name.is_empty() {
+                existing.name = name;
+            }
+        } else {
+            self.contacts.push(Contact {
+                name,
+                address: address.to_string(),
+            });
+        }
+        self.contacts
+            .sort_by(|a, b| a.name.cmp(&b.name).then(a.address.cmp(&b.address)));
+        match save_contacts(&self.wallet_dir, &self.contacts) {
+            Ok(()) => self.notify("Contact saved"),
+            Err(error) => self.notify(format!("Could not save contact: {error}")),
+        }
+        self.contact_name.clear();
+    }
+
+    fn remove_contact(&mut self, address: &str) {
+        self.contacts.retain(|c| c.address != address);
+        match save_contacts(&self.wallet_dir, &self.contacts) {
+            Ok(()) => self.notify("Contact removed"),
+            Err(error) => self.notify(format!("Could not remove contact: {error}")),
+        }
+    }
+
     fn send(&mut self) {
         let Some(wallet) = self.wallet_for_signing() else {
             return;
@@ -821,22 +902,46 @@ impl App {
                 return;
             }
         };
-        let fee = if self.fee.trim().is_empty() {
-            minimum_fee(amount)
-        } else {
-            match parse_amount(&self.fee) {
-                Ok(fee) => fee,
-                Err(error) => {
-                    self.notify(format!("Invalid fee: {error}"));
-                    return;
-                }
-            }
-        };
         let to = self.to.trim().to_string();
         if !is_valid_address(&to) {
             self.notify("Recipient must be an svc1 address (copy it from the receiver's wallet)");
             return;
         }
+        let timestamp = now();
+        let template = Transaction {
+            from: wallet.address().into(),
+            to: to.clone(),
+            amount,
+            fee: 0,
+            nonce: pending_nonce,
+            timestamp,
+            public_key: wallet.file.public_key.clone(),
+            signature: String::new(),
+        };
+        let quote_body = match serde_json::to_string(&template) {
+            Ok(body) => body,
+            Err(error) => {
+                self.notify(format!("Could not prepare fee quote: {error}"));
+                return;
+            }
+        };
+        let fee = match call(
+            &self.rpc,
+            &self.rpc_token,
+            "POST",
+            "/api/fee",
+            Some(&quote_body),
+        ) {
+            Ok(value) => match value.get("fee").and_then(Value::as_u64) {
+                Some(fee) => fee,
+                None => auto_fee(&template),
+            },
+            Err(_) => {
+                // Backward-compatible fallback for older nodes that do not
+                // expose /api/fee yet. The calculation is deterministic.
+                auto_fee(&template)
+            }
+        };
         if amount.saturating_add(fee) > balance {
             self.notify(format!(
                 "Insufficient balance: need {} SVC including the {} SVC fee",
@@ -845,7 +950,7 @@ impl App {
             ));
             return;
         }
-        let tx = match wallet.transfer(&to, amount, pending_nonce, Some(fee)) {
+        let tx = match wallet.transfer_at(&to, amount, pending_nonce, timestamp, Some(fee)) {
             Ok(tx) => tx,
             Err(error) => {
                 self.notify(format!("Invalid transfer: {error}"));
@@ -863,16 +968,26 @@ impl App {
             Ok(value) if value.get("duplicate").and_then(Value::as_bool) == Some(true) => {
                 self.notify(format!("Transfer {} was already broadcast", tx.id_hex()));
             }
-            Ok(_) => self.notify(format!(
-                "Broadcast {} SVC to {} (fee {} SVC → block miner). Pending until mined.",
-                format_amount(amount),
-                short(&to, 10),
-                format_amount(fee)
-            )),
+            Ok(_) => {
+                // Save successful recipients automatically so frequent
+                // destinations are easy to pick next time.
+                if !self.contacts.iter().any(|c| c.address == to) {
+                    self.contacts.push(Contact {
+                        name: String::new(),
+                        address: to.clone(),
+                    });
+                    let _ = save_contacts(&self.wallet_dir, &self.contacts);
+                }
+                self.notify(format!(
+                    "Broadcast {} SVC to {} (fee {} SVC → block miner). Pending until mined.",
+                    format_amount(amount),
+                    short(&to, 10),
+                    format_amount(fee)
+                ));
+            }
             Err(error) => self.notify(format!("Node rejected transfer: {error}")),
         }
         self.amount.clear();
-        self.fee.clear();
         self.next_poll = Instant::now();
     }
 
@@ -914,10 +1029,12 @@ impl App {
                         .skip(1)
                         .map(|tx| tx.fee)
                         .sum();
+                    let payout = outcome.block.transactions[0].amount.saturating_add(fees);
                     *notice.lock().unwrap() = format!(
-                        "Mined {mined}/{count}: block #{} ({:.0} hashes, {} tx fees)",
+                        "Mined {mined}/{count}: block #{} ({:.0} hashes, {} SVC to miner incl. {} fees)",
                         outcome.block.index,
                         outcome.hashes as f64,
+                        format_amount(payout),
                         format_amount(fees)
                     );
                 },
@@ -968,9 +1085,20 @@ impl App {
                     None,
                     stop.clone(),
                     |outcome, mined| {
+                        let fees: u64 = outcome
+                            .block
+                            .transactions
+                            .iter()
+                            .skip(1)
+                            .map(|tx| tx.fee)
+                            .sum();
+                        let payout = outcome.block.transactions[0].amount.saturating_add(fees);
                         *notice.lock().unwrap() = format!(
-                            "Auto-mined {mined} block(s): #{} ({:.0} hashes)",
-                            outcome.block.index, outcome.hashes as f64
+                            "Auto-mined {mined} block(s): #{} ({:.0} hashes, {} SVC to miner incl. {} fees)",
+                            outcome.block.index,
+                            outcome.hashes as f64,
+                            format_amount(payout),
+                            format_amount(fees)
                         );
                     },
                 );
@@ -1009,10 +1137,6 @@ impl App {
         self.auto_mine_stop.store(true, Ordering::Relaxed);
         self.notify("Auto-mining stopped");
     }
-}
-
-fn fetch_value(rpc: &str, token: &str, path: &str) -> Option<Value> {
-    call(rpc, token, "GET", path, None).ok()
 }
 
 fn fetch_field<F>(rpc: &str, token: &str, path: &str, next: &mut Snapshot, field: F)
@@ -1342,6 +1466,10 @@ impl App {
                     ui.monospace(short(field(account, "address"), 8));
                     if let Some(balance) = account.get("balance").and_then(Value::as_u64) {
                         ui.monospace(format_amount(balance));
+                    } else if let Some(error) = account.get("error").and_then(Value::as_str) {
+                        ui.colored_label(egui::Color32::YELLOW, "offline");
+                        ui.label(error)
+                            .on_hover_text("Balance could not be read from the node");
                     } else {
                         ui.small("syncing…");
                     }
@@ -1528,11 +1656,19 @@ impl App {
         ui.separator();
 
         ui.heading("Send");
-        let recipients: Vec<(String, String)> = wallet_addresses(&self.wallet_dir)
+        let mut recipients: Vec<(String, String)> = wallet_addresses(&self.wallet_dir)
             .into_iter()
             .filter(|(name, _, _)| name != &selected)
-            .map(|(name, address, _)| (name, address))
+            .map(|(name, address, _)| (format!("wallet: {name}"), address))
             .collect();
+        for contact in &self.contacts {
+            let label = if contact.name.trim().is_empty() {
+                format!("contact: {}", short(&contact.address, 10))
+            } else {
+                format!("contact: {}", contact.name)
+            };
+            recipients.push((label, contact.address.clone()));
+        }
         ui.horizontal(|ui| {
             ui.label("recipient");
             egui::ComboBox::from_id_salt("recipient-wallet")
@@ -1559,15 +1695,73 @@ impl App {
             ui.add_sized([360.0, 20.0], egui::TextEdit::singleline(&mut self.to));
         });
         ui.horizontal(|ui| {
+            ui.label("contact name");
+            ui.add_sized(
+                [180.0, 20.0],
+                egui::TextEdit::singleline(&mut self.contact_name),
+            );
+            if ui.button("Save contact").clicked() {
+                let address = self.to.trim().to_string();
+                self.remember_contact(&address);
+            }
+        });
+        if !self.contacts.is_empty() {
+            ui.small("Saved contacts:");
+            let contacts = self.contacts.clone();
+            for contact in contacts {
+                ui.horizontal(|ui| {
+                    let label = if contact.name.trim().is_empty() {
+                        short(&contact.address, 12)
+                    } else {
+                        format!("{} ({})", contact.name, short(&contact.address, 8))
+                    };
+                    if ui.button(label).clicked() {
+                        self.to = contact.address.clone();
+                        self.recipient = Some(if contact.name.trim().is_empty() {
+                            format!("contact: {}", short(&contact.address, 10))
+                        } else {
+                            format!("contact: {}", contact.name)
+                        });
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        self.remove_contact(&contact.address);
+                    }
+                });
+            }
+        }
+        ui.horizontal(|ui| {
             ui.label("amount");
             ui.text_edit_singleline(&mut self.amount);
-            ui.label("fee override (blank = auto)");
-            ui.text_edit_singleline(&mut self.fee);
         });
-        let estimated_fee = parse_amount(&self.amount).map(minimum_fee).unwrap_or(0);
+        let estimated_fee = match parse_amount(&self.amount) {
+            Ok(amount) if amount > 0 => {
+                let from = self
+                    .selected
+                    .as_ref()
+                    .and_then(|name| {
+                        wallet_addresses(&self.wallet_dir)
+                            .into_iter()
+                            .find(|(wallet, _, _)| wallet == name)
+                            .map(|(_, address, _)| address)
+                    })
+                    .unwrap_or_default();
+                auto_fee(&Transaction {
+                    from,
+                    to: self.to.trim().to_string(),
+                    amount,
+                    fee: 0,
+                    nonce: 0,
+                    timestamp: now(),
+                    public_key: "0".repeat(134),
+                    signature: String::new(),
+                })
+            }
+            _ => 0,
+        };
         ui.small(format!(
-            "Automatic fee: {} SVC (0.1 %, rounded up) → miner that confirms the transfer",
-            format_amount(estimated_fee)
+            "Automatic Bitcoin-style fee: ≈ {} SVC (size × {} base units/byte) → miner that confirms the transfer",
+            format_amount(estimated_fee),
+            savecoins::core::tx::FEE_RATE_PER_BYTE
         ));
         ui.horizontal(|ui| {
             if ui.button("Sign and broadcast").clicked() {
@@ -1808,5 +2002,25 @@ mod tests {
             default_wallet_address(&wallet_dir).as_deref(),
             Some(&*address)
         );
+    }
+
+    #[test]
+    fn contacts_round_trip_and_survive_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_dir = dir.path();
+        assert!(load_contacts(wallet_dir).is_empty());
+
+        let contacts = vec![
+            Contact {
+                name: "Alice".into(),
+                address: "svc1alice".into(),
+            },
+            Contact {
+                name: String::new(),
+                address: "svc1bob".into(),
+            },
+        ];
+        save_contacts(wallet_dir, &contacts).unwrap();
+        assert_eq!(load_contacts(wallet_dir), contacts);
     }
 }

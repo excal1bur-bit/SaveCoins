@@ -113,15 +113,20 @@ knowledge spreads between peers.
 
 ## Fees and mining
 
-The automatic fee is 0.1 % of the transfer amount, rounded up to one base unit.
-It is credited to the miner of the block that confirms the transfer, together
-with the Bitcoin-style 100 SVC block subsidy, halved every 210,000 blocks. The
-halving schedule has a hard cap of 42,000,000 SVC; the final emitting epoch
-absorbs integer-rounding dust so total issuance hits the cap exactly.
+The automatic fee follows Bitcoin's size-based model: the serialized
+transaction size (canonical payload plus compact P-521 signature) multiplied by
+1 base unit per byte, the equivalent of Bitcoin's 1 sat/vB relay floor. It is
+independent of the transferred amount. Wallets ask `POST /api/fee` for the
+quote and cannot set a custom fee. The fee is credited to the miner of the
+block that confirms the transfer, together with the Bitcoin-style 100 SVC block
+subsidy, halved every 210,000 blocks. The halving schedule has a hard cap of
+42,000,000 SVC; the final emitting epoch absorbs integer-rounding dust so total
+issuance hits the cap exactly.
 
-There is no premine and no background miner. Blocks are produced only by an
-explicit `svc-miner` command or a button in the GUI Miner tab. This avoids the
-old behavior where balances rose without a deliberate mining action.
+There is no premine. Blocks are produced by proof of work through an explicit
+`svc-miner` command, the GUI Miner tab, or the GUI's continuous auto-miner,
+which pays the default local wallet. Auto-mining can be disabled with
+`--no-auto-mine` or the Miner tab toggle.
 
 ## Data files (all under `--data-dir`)
 

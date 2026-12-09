@@ -115,8 +115,10 @@ public final class SvcWallet {
         if (amount <= 0) {
             throw new IllegalArgumentException("amount must be positive");
         }
-        if (fee < autoFee(amount)) {
-            throw new IllegalArgumentException("fee is below the consensus minimum");
+        long requiredFee = autoFee(to, amount, nonce, timestamp);
+        if (fee < requiredFee) {
+            throw new IllegalArgumentException("fee is below the consensus minimum of "
+                    + formatUnits(requiredFee) + " SVC");
         }
         String canonical = NETWORK + "|" + address + "|" + to + "|" + amount + "|" + fee
                 + "|" + nonce + "|" + timestamp + "|" + publicKey;
@@ -177,16 +179,30 @@ public final class SvcWallet {
         return address != null && address.matches("^svc1[0-9a-f]{128}$");
     }
 
-    /** 0.1 % rounded up, with a one-base-unit floor, matching Rust auto_fee. */
-    public static long autoFee(long amount) {
+    /**
+     * Bitcoin-style minimum fee: serialized transaction bytes × rate. Matches
+     * Rust core::tx::auto_fee, including the fixed-point adjustment because the
+     * fee itself is part of the canonical payload.
+     */
+    public long autoFee(String to, long amount, long nonce, long timestamp) {
         if (amount <= 0) {
             return 0;
         }
-        long fee = amount / 1000;
-        if (amount % 1000 != 0) {
-            fee += 1;
+        long fee = 1;
+        for (int i = 0; i < 8; i++) {
+            long required = Math.max(1, transactionSize(to, amount, fee, nonce, timestamp));
+            if (required == fee) {
+                return fee;
+            }
+            fee = required;
         }
-        return Math.max(1, fee);
+        return fee;
+    }
+
+    private long transactionSize(String to, long amount, long fee, long nonce, long timestamp) {
+        String canonical = NETWORK + "|" + address + "|" + to + "|" + amount + "|" + fee
+                + "|" + nonce + "|" + timestamp + "|" + publicKey;
+        return canonical.getBytes(StandardCharsets.UTF_8).length + SIGNATURE_BYTES;
     }
 
     /** Parse a decimal SVC string into 1e-8 base units without floating point. */

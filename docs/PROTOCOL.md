@@ -12,8 +12,8 @@ JSON RPC remains bound to `127.0.0.1` and is not part of the peer transport.
 
 Protocol version is **2**. It uses SHA-512 consensus hashes, P-521 ECDSA over
 full SHA-512 digests, fresh `svc-v2` genesis, signed onion/clearnet endpoints,
-pending-nonce/replace-by-fee rules, rounded-up minimum fees, an editable default
-seed roster and full peer-list gossip. Do not mix v2 peers with the retired
+pending-nonce/replace-by-fee rules, Bitcoin-style size-based minimum fees quoted
+by the node RPC, an editable default seed roster and full peer-list gossip. Do not mix v2 peers with the retired
 `svc-tor-v1` or `svc-v1` networks.
 
 ## Cryptography and versioning
@@ -139,19 +139,25 @@ under the same node identity.
 
 ### Initial distribution
 
-There is **no premine, preset allocation or automatic mining**. A new data
-directory starts with only the deterministic `svc-v2` genesis. Coins enter
-circulation when a user explicitly mines a block; the Bitcoin-style 100 SVC
+There is **no premine or preset allocation**. A new data directory starts with
+only the deterministic `svc-v2` genesis. Coins enter
+circulation only through proof-of-work mining; the Bitcoin-style 100 SVC
 subsidy (halved every 210,000 blocks) and all included fees go to the miner
 address in that block. Total issuance is capped at 42,000,000 SVC; fees only
 redistribute existing coins.
 
 ### Fees
 
-The minimum/automatic fee is `ceil(amount / 1000)`, floor 1 base unit for a
-non-zero transfer. `check_transfer` rejects any lower fee, but higher fees are
-allowed. The confirming block credits all included fees to its `miner` address
-in addition to the current block subsidy; there is no privileged fee collector.
+The minimum/automatic fee is Bitcoin-style: `serialized_size × 1` base unit,
+where `serialized_size` is the canonical payload byte length plus the 132-byte
+compact P-521 signature. A typical transfer pays about 550 base units
+(`~0.0000055 SVC`), far below the old `0.1 %` policy, and the fee does not grow
+with the transferred amount. Wallets call `POST /api/fee` with the transaction
+fields to get the authoritative quote; there is no user-editable fee in the
+GUI, CLI or Android wallet. `check_transfer` rejects any lower fee, but higher
+fees are allowed. The confirming block credits all included fees to its `miner`
+address in addition to the current block subsidy; there is no privileged fee
+collector.
 
 ## Local HTTP JSON RPC
 
@@ -169,8 +175,8 @@ dashboard endpoints (`/api/status`, `/api/tip`, `/api/blocks`, `/api/peers`,
 `--rpc-data-dir` or accept `--rpc-token`.
 
 `--public-api` adds the payment-wallet surface without a token: `/api/health`,
-`/api/manifest`, `/api/block`, `/api/balance`, `/api/activity`, `/api/help` and
-`POST /api/tx`. It never unlocks `/api/template`, `/api/identity`, `/api/dht`,
+`/api/manifest`, `/api/block`, `/api/balance`, `/api/activity`, `/api/help`,
+`POST /api/fee` and `POST /api/tx`. It never unlocks `/api/template`, `/api/identity`, `/api/dht`,
 `/api/seeds`, `POST /api/block` or `POST /api/peers`. Public `POST /api/tx` is
 limited to 30 submissions per source IP per minute and returns 429 when the
 budget is exhausted. Public responses include permissive CORS headers and
@@ -193,6 +199,7 @@ see [`DEPLOY_PUBLIC_NODE.md`](DEPLOY_PUBLIC_NODE.md).
 | GET | `/api/mempool` | public | public |
 | GET | `/api/balance?address=svc1…` | token | public |
 | GET | `/api/activity?address=svc1…,svc1…` | token | public |
+| POST | `/api/fee` | token | public |
 | POST | `/api/tx` | token | public, 30/min/IP |
 | POST | `/api/block` | token | token |
 | POST | `/api/peers` | token | token |

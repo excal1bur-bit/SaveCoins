@@ -16,13 +16,14 @@ piece is fully validated before it is appended.
 
 The ledger is a sequence of blocks containing one coinbase transaction followed
 by signed transfers. Accounts carry a balance and a strictly increasing send
-nonce. The automatic fee is `ceil(amount / 1000)`, with a floor of one base
-unit, and is credited to the miner of the block that confirms the transfer.
-Coins are produced only by explicit mining requests, so fee income follows
-proof of work rather than a privileged collector.
+nonce. The automatic fee follows Bitcoin's size-based model: the serialized
+transaction size in bytes multiplied by 1 base unit (the equivalent of
+1 sat/vB), independent of the amount, and it is credited to the miner of the
+block that confirms the transfer. Coins are produced only by proof-of-work
+mining, so fee income follows work rather than a privileged collector.
 
 The `svc-v2` chain begins with a deterministic genesis block and has no
-premine, preset allocation, or automatic mining. The subsidy is Bitcoin-style:
+premine or preset allocation. The subsidy is Bitcoin-style:
 100 SVC per block, halved every 210,000 blocks, with a hard cap of 42,000,000
 SVC. We describe the data structures,
 consensus rules, network protocol, fee policy, and implementation, and we
@@ -70,10 +71,12 @@ Let `H(x)` denote SHA-512.
   `sum R(h) = 42,000,000 * 10^8` base units.
 - **Block reward:** subsidy `R(h)` plus included transaction fees, paid to
   `block.miner`.
-- **Automatic fee:** `f(a) = max(1, ceil(a / 1000))` base units for `a > 0`.
+- **Automatic fee:** `f(tx) = serialized_size(tx) × 1` base unit for a
+  non-zero amount, where `serialized_size` is the canonical payload length
+  plus the 132-byte compact P-521 signature.
 
 A transaction is valid only if its signature verifies, its fee is at least
-`f(amount)`, its sender nonce equals the sender's current confirmed nonce, and
+`f(tx)`, its sender nonce equals the sender's current confirmed nonce, and
 the sender has sufficient balance for `amount + fee`.
 
 ---
@@ -124,7 +127,7 @@ Example transaction:
   "from": "svc17c9177a79afefb7ff68bb25de80af088a5a865ca0b23a690a0c2867a380f3f2169ee55db1f7248aa2a87120a36f087da22de497796a13e7109448f6b2b4d1b8a",
   "to":   "svc1064be66510b529912f18102afd32d53227dce8cca54b02f507faecc4ca957c86395e0ddb15e40a139e6448c86f52b216a6a85832b656fe36cde60a3494aa09f2",
   "amount": 100000000,
-  "fee": 100000,
+  "fee": 565,
   "nonce": 0,
   "timestamp": 1795768528,
   "public_key": "03...",
@@ -171,7 +174,7 @@ pub fn check_transfer(tx: &Transaction) -> Result<()> {
     if tx.amount == 0 {
         bail!("transfer amount must be positive");
     }
-    if tx.fee < minimum_fee(tx.amount) {
+    if tx.fee < minimum_fee(tx) {
         bail!("fee below consensus minimum");
     }
     if address_from_public_key(&tx.public_key)? != tx.from {
@@ -258,22 +261,42 @@ in the launch roadmap.
 
 ## 5. Fees and miner incentives
 
-The automatic fee is calculated from the transfer amount, not from byte size:
+The automatic fee uses Bitcoin's algorithm: fee = serialized transaction size
+in bytes × fee rate. SaveCoins uses a fixed consensus rate of 1 base unit per
+byte, the analogue of Bitcoin's 1 sat/vB relay floor:
 
 ```rust
 // src/core/tx.rs
-pub fn auto_fee(amount: u64) -> u64 {
-    if amount == 0 { return 0; }
-    let divisor = BASIS_POINTS / FEE_BASIS_POINTS; // 10_000 / 10 = 1000
-    let fee = amount / divisor + u64::from(!amount.is_multiple_of(divisor));
-    fee.max(1)
+pub const FEE_RATE_PER_BYTE: u64 = 1;
+pub const SIGNATURE_BYTES: u64 = 132;
+
+pub fn serialized_size(tx: &Transaction) -> u64 {
+    tx.canonical().len() as u64 + SIGNATURE_BYTES
+}
+
+pub fn auto_fee(tx: &Transaction) -> u64 {
+    if tx.amount == 0 { return 0; }
+    // The fee is part of the canonical payload, so iterate until the quote
+    // covers its own decimal representation.
+    let mut fee = 1;
+    loop {
+        let mut probe = tx.clone();
+        probe.fee = fee;
+        let next = (serialized_size(&probe) * FEE_RATE_PER_BYTE).max(1);
+        if next == fee { return fee; }
+        fee = next;
+    }
 }
 ```
 
-For a 1 SVC transfer (`100_000_000` base units), the fee is `100_000` base
-units, or `0.001 SVC`.
+A typical transfer pays around 550 base units (`~0.0000055 SVC`). A 1 SVC and
+a 1,000 SVC transfer pay essentially the same fee; only the decimal width of the
+amount changes the size slightly.
 
-Higher fees are valid. Fees are credited to the miner of the block that includes
+Wallets never ask the user for a fee. They send the transaction fields to
+`POST /api/fee`; the node returns the size-based quote and the wallet signs
+that exact fee. Higher fees remain valid at consensus level. Fees are credited
+to the miner of the block that includes
 the transaction. This is intended to make fee income follow work. Equal
 distribution across all connected peers would be vulnerable to Sybil attacks:
 one operator could join with many identities and claim many shares. Sybil-
@@ -415,7 +438,7 @@ The local JSON RPC is the boundary between the node and user-facing tools:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/status` | height, tip, peers, DHT count, fee policy |
+| GET | `/api/status` | height, tip, peers, DHT count, fee policy, 42M supply cap |
 | GET | `/api/balance?address=…` | balance, nonce, `pending_nonce` |
 | GET | `/api/activity?address=…` | confirmed and pending history |
 | GET | `/api/template?miner=…` | unsigned mining template |
@@ -426,9 +449,9 @@ The local JSON RPC is the boundary between the node and user-facing tools:
 
 ## 9. Initial distribution
 
-There is **no premine, preset allocation, or automatic mining** in `svc-v2`. A
-fresh data directory contains only the deterministic genesis block. Coins enter
-circulation solely when a miner explicitly builds and submits a block; the
+There is **no premine or preset allocation** in `svc-v2`. A fresh data
+directory contains only the deterministic genesis block. Coins enter
+circulation solely when a miner builds and submits a proof-of-work block; the
 subsidy starts at 100 SVC and halves every 210,000 blocks, for a total hard cap
 of 42,000,000 SVC.
 
@@ -439,8 +462,9 @@ of 42,000,000 SVC.
 
 No wallet starts with a balance. The genesis address has no published key, so
 its coins are not spendable unless that key is known. The old `--premine`,
-`--premine-share`, weighted miner schedule, and GUI auto-mining were removed
-from `svc-v2`; the previous test allocation is not part of this chain.
+`--premine-share`, and weighted miner schedule were removed from `svc-v2`; the
+previous test allocation is not part of this chain. The current GUI can
+auto-mine continuously to the user's default local wallet.
 
 Reproduction command for a fresh v1 node:
 
@@ -532,8 +556,7 @@ SaveCoins demonstrates a compact electronic cash testnet with onion and
 clearnet transports, signed distributed peer discovery, torrent-style block
 sync, account-based transfers, automatic miner-paid fees, and a GUI with a
 dedicated Miner tab. `svc-v2` has no premine or preset allocation; coins are
-created only by explicit proof-of-work mining and issuance stops at 42,000,000
-SVC.
+created only by proof-of-work mining and issuance stops at 42,000,000 SVC.
 
 The system is usable as a research and development network. It is not yet a
 production currency. The remaining work is mostly in consensus hardening,
