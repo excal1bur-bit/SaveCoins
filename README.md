@@ -15,7 +15,7 @@ See [`PROJECT.md`](PROJECT.md) for a short project description,
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the wire/RPC format,
 [`docs/ANDROID.md`](docs/ANDROID.md) for the mobile wallet, and
 [`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md) for the public
-`45.133.9.43` deployment. [`docs/PUBLISH.md`](docs/PUBLISH.md) lists launch
+`node.savecoin.eu` deployment. [`docs/PUBLISH.md`](docs/PUBLISH.md) lists launch
 tasks that are still open. `docs/WHITEPAPER.md` is an older research draft and
 still describes the retired testnet rules; treat the code and this README as
 authoritative for `svc-v2`.
@@ -164,7 +164,7 @@ export ANDROID_HOME=/path/to/android-sdk
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The app defaults to `https://45.133.9.43`. Create a wallet, **export the JSON
+The app defaults to `https://node.savecoin.eu`. Create a wallet, **export the JSON
 backup**, and test with a small amount. Exported backups use the same wallet
 version 3 JSON as `svc-wallet`, so the two clients can share a key.
 
@@ -180,7 +180,7 @@ server walkthrough.
 ```
 
 By default the GUI connects to the public payment node at
-`https://45.133.9.43`, loads wallets from `~/home`, creates a `savings` wallet
+`https://node.savecoin.eu`, loads wallets from `~/home`, creates a `savings` wallet
 when the wallet directory is empty, and continuously auto-mines to that default
 local wallet. Auto-mining retries across temporary node errors and can be turned
 off from the Miner tab or with `--no-auto-mine`. It only auto-starts a local

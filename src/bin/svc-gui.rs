@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 const TABS: [&str; 5] = ["Overview", "Network", "Wallets", "Miner", "Chain"];
 const BLOCK_WINDOW: u64 = 50;
 /// Public payment node used when the GUI is started without `--rpc`.
-const DEFAULT_PUBLIC_NODE: &str = "https://45.133.9.43";
+const DEFAULT_PUBLIC_NODE: &str = "https://node.savecoin.eu";
 /// Wallet that receives automatic mining rewards. It is created on first run
 /// when the wallet directory is empty.
 const DEFAULT_WALLET_NAME: &str = "savings";
