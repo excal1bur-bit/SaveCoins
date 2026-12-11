@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::core::chain::Block;
-use crate::core::hash::meets_difficulty;
+use crate::core::hash::meets_target;
 use crate::node::rpc::{DEFAULT_RPC, call};
 
 pub struct MineOutcome {
@@ -22,7 +22,7 @@ pub fn mine(mut template: Block, stop: Arc<AtomicBool>) -> Option<MineOutcome> {
     let started = Instant::now();
     let mut hashes = 0u64;
     while !stop.load(Ordering::Relaxed) {
-        if meets_difficulty(&template.hash(), template.bits) {
+        if meets_target(&template.hash(), &template.target) {
             return Some(MineOutcome {
                 block: template,
                 hashes,
@@ -120,7 +120,7 @@ mod tests {
             .template(&chain.tip().miner.clone(), &[], crate::net::protocol::now())
             .unwrap();
         let outcome = mine(template, Arc::new(AtomicBool::new(false))).unwrap();
-        assert!(meets_difficulty(&outcome.block.hash(), outcome.block.bits));
+        assert!(meets_target(&outcome.block.hash(), &outcome.block.target));
         assert_eq!(outcome.block.index, 1);
         assert!(outcome.hashes < 10_000_000);
     }

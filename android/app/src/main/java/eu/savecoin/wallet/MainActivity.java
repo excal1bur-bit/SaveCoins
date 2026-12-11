@@ -207,6 +207,7 @@ public final class MainActivity extends Activity {
                 .append(" · protocol ").append(status.optInt("protocol"))
                 .append("\nheight ").append(height)
                 .append(" · bits ").append(status.optInt("bits"))
+                .append(" · difficulty ").append(status.optDouble("difficulty"))
                 .append(" · mempool ").append(status.optLong("mempool"))
                 .append(" · peers ").append(status.optLong("peers"))
                 .append("\ntip ").append(status.optString("tip", "—"));

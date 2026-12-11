@@ -28,7 +28,7 @@ authoritative for `svc-v2`.
 | Peer discovery | signed peer records in an I2P-style **distributed directory (DHT)**, plus gossip |
 | First contact | editable `seeds.default.txt` roster plus `--bootstrap` / `seeds.txt`; disable with `--no-default-seeds` |
 | Chain sync | torrent-style manifest / have / request / piece over onion or clearnet streams |
-| Consensus | SHA-512 hashes, account + nonce state, P-521 ECDSA over full SHA-512, PoW difficulty 8–24 bits |
+| Consensus | SHA-512 hashes, account + nonce state, P-521 ECDSA over full SHA-512, Bitcoin-style retargeting with no difficulty ceiling |
 | Wallets | P-521 key files, encrypted with PBKDF2-HMAC-SHA512 + AES-256-GCM; session-only decrypted keys |
 | GUI | native **egui/eframe** desktop app plus a read-only browser dashboard |
 | Android | native P-521 wallet app that signs locally and reads a public node over HTTPS |

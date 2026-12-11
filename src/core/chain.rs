@@ -10,19 +10,120 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::core::hash::{Hash, ZERO, hash_hex, hash_vec_hex, meets_difficulty, sha512, to_hex};
+use crate::core::hash::{
+    Hash, ZERO, hash_hex, hash_vec_hex, leading_zero_bits, meets_target, sha512, to_hex,
+};
 use crate::core::merkle::merkle_root;
 use crate::core::tx::{
     Transaction, block_subsidy, check_transfer, genesis_address, is_valid_address,
 };
 
 pub const GENESIS_TIMESTAMP: u64 = 1_764_000_000;
-pub const GENESIS_BITS: u8 = 8;
-pub const MIN_BITS: u8 = 8;
-pub const MAX_BITS: u8 = 24;
-pub const EPOCH: u64 = 10;
-pub const TARGET_EPOCH_SECONDS: u64 = 600;
+/// Starting proof-of-work target, equivalent to 8 leading zero bits.
+pub const GENESIS_BITS: u16 = 8;
+/// Easiest allowed target. Bitcoin calls this the proof-of-work limit.
+pub const MIN_BITS: u16 = 8;
+/// Retarget every 10 blocks so a young chain converges quickly. Bitcoin uses
+/// 2016 because its 10-minute target makes that a two-week window.
+pub const RETARGET_INTERVAL: u64 = 10;
+/// Timestamp span covered by one retarget window: 10 blocks contain 9 gaps.
+/// At the 60-second block target this is 540 seconds.
+pub const TARGET_EPOCH_SECONDS: u64 = 60 * (RETARGET_INTERVAL - 1);
 pub const MAX_BLOCKS_PER_TEMPLATE: usize = 1_000;
+
+/// The easiest target the network accepts (`2^(512-bits) - 1`). This is the
+/// equivalent of Bitcoin's `pow_limit`: difficulty may fall back to it but
+/// never below it.
+pub fn pow_limit() -> Hash {
+    target_from_bits(MIN_BITS)
+}
+
+/// Convert an integer leading-zero-bit difficulty to a 64-byte target.
+///
+/// Bits are measured against the 512-bit SHA-512 digest, so `bits = 8` gives
+/// `2^504 - 1`. There is deliberately no upper cap: `bits` may grow all the
+/// way to 512 as hashpower increases.
+pub fn target_from_bits(bits: u16) -> Hash {
+    let bits = bits.min(512);
+    if bits == 0 {
+        return [0xFF; 64];
+    }
+    let value_bits = 512 - bits as usize;
+    let mut target = [0u8; 64];
+    let full_bytes = value_bits / 8;
+    let remainder = value_bits % 8;
+    for i in 0..full_bytes {
+        target[63 - i] = 0xFF;
+    }
+    if remainder > 0 {
+        target[63 - full_bytes] = (1u8 << remainder) - 1;
+    }
+    // A zero target would make every hash invalid, so keep the smallest
+    // positive target instead.
+    if target == ZERO {
+        target[63] = 1;
+    }
+    target
+}
+
+/// Display difficulty as the number of leading zero bits implied by a target.
+pub fn difficulty_bits(target: &Hash) -> u16 {
+    leading_zero_bits(target)
+}
+
+/// Bitcoin-style relative difficulty: the easiest target divided by this one.
+/// Unlike the integer `bits` display, this changes continuously within a bit.
+pub fn difficulty(target: &Hash) -> f64 {
+    target_to_f64(&pow_limit()) / target_to_f64(target)
+}
+
+fn target_to_f64(target: &Hash) -> f64 {
+    let Some(index) = target.iter().position(|byte| *byte != 0) else {
+        return 0.0;
+    };
+    let take = (64 - index).min(7);
+    let mut mantissa = 0.0f64;
+    for byte in &target[index..index + take] {
+        mantissa = mantissa * 256.0 + *byte as f64;
+    }
+    mantissa * 256f64.powi((64 - index - take) as i32)
+}
+
+/// Multiply a big-endian target by `multiplier` and divide by `divisor`,
+/// without needing a big-integer dependency. Retarget multipliers are small
+/// (at most 4x the span), so a 72-byte scratch buffer is enough.
+fn adjust_target(target: &Hash, multiplier: u64, divisor: u64) -> Hash {
+    let mut wide = [0u8; 72];
+    let mut carry = 0u128;
+    for i in (0..64).rev() {
+        let value = target[i] as u128 * multiplier as u128 + carry;
+        wide[i + 8] = (value & 0xFF) as u8;
+        carry = value >> 8;
+    }
+    let mut position = 7usize;
+    while carry > 0 {
+        wide[position] = (carry & 0xFF) as u8;
+        carry >>= 8;
+        if position == 0 {
+            break;
+        }
+        position -= 1;
+    }
+
+    let mut quotient = [0u8; 72];
+    let mut remainder = 0u128;
+    for (i, byte) in wide.iter().enumerate() {
+        let value = (remainder << 8) | *byte as u128;
+        quotient[i] = (value / divisor as u128) as u8;
+        remainder = value % divisor as u128;
+    }
+    let mut adjusted = [0u8; 64];
+    adjusted.copy_from_slice(&quotient[8..72]);
+    if adjusted == ZERO {
+        adjusted[63] = 1;
+    }
+    adjusted
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Block {
@@ -30,7 +131,9 @@ pub struct Block {
     #[serde(with = "hash_hex")]
     pub previous_hash: Hash,
     pub timestamp: u64,
-    pub bits: u8,
+    /// Big-endian proof-of-work target. Serialized as hex on the wire.
+    #[serde(with = "hash_hex")]
+    pub target: Hash,
     pub nonce: u64,
     pub miner: String,
     pub transactions: Vec<Transaction>,
@@ -44,7 +147,7 @@ impl Block {
             self.index,
             to_hex(&self.previous_hash),
             self.timestamp,
-            self.bits,
+            to_hex(&self.target),
             self.miner,
             txids.join(","),
             self.nonce
@@ -73,8 +176,8 @@ pub enum ChainError {
     WrongHeight(u64),
     #[error("previous hash mismatch at block {0}")]
     WrongParent(u64),
-    #[error("unexpected difficulty at block {0}: {1} (want {2})")]
-    WrongBits(u64, u8, u8),
+    #[error("unexpected difficulty target at block {0}")]
+    WrongTarget(u64),
     #[error("proof of work failed at block {0}")]
     WeakPoW(u64),
     #[error("timestamp out of range at block {0}")]
@@ -138,12 +241,12 @@ impl Chain {
             index: 0,
             previous_hash: ZERO,
             timestamp: GENESIS_TIMESTAMP,
-            bits: GENESIS_BITS,
+            target: target_from_bits(GENESIS_BITS),
             nonce: 0,
             miner,
             transactions: vec![coinbase],
         };
-        while !meets_difficulty(&block.hash(), GENESIS_BITS) {
+        while !meets_target(&block.hash(), &block.target) {
             block.nonce += 1;
         }
         block
@@ -188,22 +291,30 @@ impl Chain {
         Manifest::from_chain(self)
     }
 
-    /// Difficulty for the *next* block, adjusted every EPOCH blocks.
-    pub fn expected_bits(&self) -> u8 {
+    /// Proof-of-work target for the *next* block.
+    ///
+    /// This follows Bitcoin's retarget rule: compare the time actually taken
+    /// for the last interval with the target span, clamp the ratio to 4x in
+    /// either direction, and scale the target by that ratio. The result is
+    /// capped only at the easy end (`pow_limit`); there is no maximum
+    /// difficulty, so hashpower growth keeps raising it indefinitely.
+    pub fn expected_target(&self) -> Hash {
         let next = self.height() + 1;
-        if !next.is_multiple_of(EPOCH) || self.blocks.len() < EPOCH as usize {
-            return self.tip().bits;
+        if !next.is_multiple_of(RETARGET_INTERVAL) || self.blocks.len() < RETARGET_INTERVAL as usize
+        {
+            return self.tip().target;
         }
-        let previous = &self.blocks[self.blocks.len() - EPOCH as usize];
-        let elapsed = self.tip().timestamp.saturating_sub(previous.timestamp);
-        let bits = if elapsed < TARGET_EPOCH_SECONDS / 2 {
-            self.tip().bits.saturating_add(1)
-        } else if elapsed > TARGET_EPOCH_SECONDS * 2 {
-            self.tip().bits.saturating_sub(1)
-        } else {
-            self.tip().bits
-        };
-        bits.clamp(MIN_BITS, MAX_BITS)
+        let previous = &self.blocks[self.blocks.len() - RETARGET_INTERVAL as usize];
+        let actual = self
+            .tip()
+            .timestamp
+            .saturating_sub(previous.timestamp)
+            .max(1);
+        // Like Bitcoin, limit a single retarget to a 4x change in either
+        // direction by clamping the observed timespan.
+        let clamped = actual.clamp(TARGET_EPOCH_SECONDS / 4, TARGET_EPOCH_SECONDS * 4);
+        let adjusted = adjust_target(&self.tip().target, clamped, TARGET_EPOCH_SECONDS);
+        adjusted.min(pow_limit())
     }
 
     /// Load the chain from JSONL. Missing files start at the fresh genesis.
@@ -260,8 +371,9 @@ impl Chain {
             return Ok(());
         }
         let previous = self.tip().clone();
-        let expected_bits = self.expected_bits();
-        let next_accounts = validate_block(&block, &previous, expected_bits, &self.accounts, now)?;
+        let expected_target = self.expected_target();
+        let next_accounts =
+            validate_block(&block, &previous, &expected_target, &self.accounts, now)?;
         self.accounts = next_accounts;
         self.blocks.push(block);
         if persist {
@@ -350,7 +462,7 @@ impl Chain {
             index: self.height() + 1,
             previous_hash: self.tip().hash(),
             timestamp,
-            bits: self.expected_bits(),
+            target: self.expected_target(),
             nonce: 0,
             miner: miner.into(),
             transactions: txs,
@@ -401,7 +513,7 @@ impl Default for Chain {
 pub fn validate_block(
     block: &Block,
     previous: &Block,
-    expected_bits: u8,
+    expected_target: &Hash,
     accounts: &HashMap<String, Account>,
     now: u64,
 ) -> Result<HashMap<String, Account>> {
@@ -411,13 +523,13 @@ pub fn validate_block(
     if block.previous_hash != previous.hash() {
         return Err(ChainError::WrongParent(block.index).into());
     }
-    if block.bits != expected_bits {
-        return Err(ChainError::WrongBits(block.index, block.bits, expected_bits).into());
+    if &block.target != expected_target {
+        return Err(ChainError::WrongTarget(block.index).into());
     }
     if block.timestamp <= previous.timestamp || block.timestamp > now.saturating_add(120) {
         return Err(ChainError::BadTimestamp(block.index).into());
     }
-    if !meets_difficulty(&block.hash(), block.bits) {
+    if !meets_target(&block.hash(), &block.target) {
         return Err(ChainError::WeakPoW(block.index).into());
     }
     if !is_valid_address(&block.miner) {
@@ -534,7 +646,7 @@ mod tests {
     }
 
     fn mine(mut block: Block) -> Block {
-        while !meets_difficulty(&block.hash(), block.bits) {
+        while !meets_target(&block.hash(), &block.target) {
             block.nonce += 1;
         }
         block
@@ -543,7 +655,50 @@ mod tests {
     #[test]
     fn genesis_is_deterministic() {
         assert_eq!(Chain::genesis(), Chain::genesis());
-        assert!(meets_difficulty(&Chain::genesis().hash(), GENESIS_BITS));
+        assert!(meets_target(&Chain::genesis().hash(), &pow_limit()));
+    }
+
+    #[test]
+    fn target_bits_round_trip_without_a_cap() {
+        assert_eq!(difficulty_bits(&target_from_bits(8)), 8);
+        assert_eq!(difficulty_bits(&target_from_bits(24)), 24);
+        assert_eq!(difficulty_bits(&target_from_bits(80)), 80);
+        // Well beyond the old 24-bit ceiling.
+        assert!(target_from_bits(80) < target_from_bits(24));
+        // Relative difficulty doubles for every extra leading zero bit.
+        assert!((difficulty(&pow_limit()) - 1.0).abs() < 0.001);
+        assert!((difficulty(&target_from_bits(24)) - 65_536.0).abs() < 1.0);
+        assert!(difficulty(&target_from_bits(80)) > difficulty(&target_from_bits(24)));
+    }
+
+    #[test]
+    fn fast_blocks_raise_difficulty_at_each_retarget() {
+        let mut chain = Chain::new();
+        for index in 1..=20 {
+            let now = GENESIS_TIMESTAMP + index;
+            let block = chain.template(&genesis_address(), &[], now).unwrap();
+            chain.push(mine(block), now, false).unwrap();
+        }
+        // Two fast 10-block intervals, each limited to a 4x increase.
+        assert_eq!(difficulty_bits(&chain.tip().target), 12);
+        assert_eq!(difficulty_bits(&chain.expected_target()), 12);
+    }
+
+    #[test]
+    fn retarget_follows_the_bitcoin_ratio_and_clamps_to_four_times() {
+        let target = target_from_bits(20);
+        let span = TARGET_EPOCH_SECONDS;
+        // On target: unchanged.
+        assert_eq!(adjust_target(&target, span, span), target);
+        // Four times too fast: 4x harder (two more leading zero bits).
+        assert_eq!(difficulty_bits(&adjust_target(&target, span / 4, span)), 22);
+        // Four times too slow: 4x easier, but never easier than the pow limit.
+        assert_eq!(difficulty_bits(&adjust_target(&target, span * 4, span)), 18);
+        let easiest = pow_limit();
+        assert_eq!(
+            adjust_target(&easiest, span * 4, span).min(easiest),
+            easiest
+        );
     }
 
     #[test]
@@ -674,7 +829,7 @@ mod tests {
                 .is_err()
         );
         block = mine(block);
-        block.bits += 1;
+        block.target = target_from_bits(9);
         assert!(chain.push(block, GENESIS_TIMESTAMP + 10, false).is_err());
     }
 }

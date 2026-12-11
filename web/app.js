@@ -26,6 +26,7 @@ async function refresh() {
     ]);
     $('stats').innerHTML = [
       card('height', status.height), card('tip bits', status.bits),
+      card('difficulty', Number(status.difficulty).toFixed(2)),
       card('peers', status.peers), card('mempool', status.mempool),
       card('pieces', status.pieces), card('protocol', status.protocol),
     ].join('');

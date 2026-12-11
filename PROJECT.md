@@ -62,7 +62,7 @@ the wallet/signing and node-client layers in Java. See
 | Address | `svc1` + hex(SHA-512(compressed P-521 public key)) = 128 hex chars |
 | Amounts | 1 SVC = 10^8 base units |
 | Signature | P-521 ECDSA over the full 64-byte SHA-512 digest of a domain-separated canonical byte string |
-| Proof of work | leading zero bits, difficulty 8–24, retarget every 10 blocks |
+| Proof of work | 512-bit target, Bitcoin-style 4x retarget every 10 blocks, no maximum difficulty |
 | Block subsidy | 100 SVC initially, halved every 210,000 blocks (Bitcoin-style) |
 | Total supply | 42,000,000 SVC hard cap (twice Bitcoin's 21 million) |
 | Block reward | Subsidy plus transaction fees paid to the confirming miner |

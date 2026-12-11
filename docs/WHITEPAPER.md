@@ -1,7 +1,7 @@
 # SaveCoins: A Tor-Native and Clearnet Testnet Cash System
 
 **Version 0.2 — 27 November 2026**  
-**Network:** `svc-v2` · **Protocol:** 2 · **Status:** experimental testnet
+**Network:** `svc-v2` · **Protocol:** 3 · **Status:** experimental testnet
 
 ## Abstract
 
@@ -137,16 +137,19 @@ Example transaction:
 
 ### 3.2 Blocks
 
-A block contains an index, parent hash, timestamp, difficulty bits, nonce,
-miner address, and an ordered transaction list. The first transaction must be
-the coinbase; additional coinbase transactions are rejected.
+A block contains an index, parent hash, timestamp, a 512-bit proof-of-work
+target, nonce, miner address, and an ordered transaction list. The first
+transaction must be the coinbase; additional coinbase transactions are
+rejected. The target is stored as a big-endian hex integer and compared
+directly with the block hash; the leading-zero-bit count shown in the UI is
+derived from it for readability.
 
 ```text
 Block
  ├─ index
  ├─ previous_hash
  ├─ timestamp
- ├─ bits
+ ├─ target (64-byte big-endian)
  ├─ nonce
  ├─ miner
  └─ transactions[0..n]
@@ -191,10 +194,10 @@ pub fn check_transfer(tx: &Transaction) -> Result<()> {
 // src/core/chain.rs (abridged)
 if block.index != previous.index + 1 { return Err(WrongHeight); }
 if block.previous_hash != previous.hash() { return Err(WrongParent); }
-if block.bits != expected_bits { return Err(WrongBits); }
+if block.target != expected_target { return Err(WrongTarget); }
 if block.timestamp <= previous.timestamp
     || block.timestamp > now.saturating_add(120) { return Err(BadTimestamp); }
-if !meets_difficulty(&block.hash(), block.bits) { return Err(WeakPoW); }
+if !meets_target(&block.hash(), &block.target) { return Err(WeakPoW); }
 if !is_valid_address(&block.miner) { return Err(InvalidMiner); }
 if !block.transactions[0].is_coinbase() { return Err(NoCoinbase); }
 ```
@@ -202,6 +205,25 @@ if !block.transactions[0].is_coinbase() { return Err(NoCoinbase); }
 The coinbase must pay exactly `R(block.index)` to `block.miner`, use the block
 height as its nonce, and use the block timestamp. This binds the subsidy to both
 the miner and the block; extra proof-of-work zeros never change the amount.
+
+### 4.2.1 Difficulty retargeting
+
+Every 10 blocks the node compares the timestamp span of those blocks with the
+540-second target (nine timestamp gaps at 60 seconds each). It then scales the
+target by `actual / target`, clamping the observed span to a factor of four in
+either direction:
+
+```text
+new_target = old_target * clamp(actual_span, 135, 2160) / 540
+new_target = min(new_target, pow_limit)
+```
+
+`pow_limit` is the easiest target (`2^504 - 1`, equivalent to 8 leading zero
+bits). There is no upper limit: as hashpower grows, the target keeps shrinking
+and the equivalent difficulty keeps rising. This mirrors Bitcoin's retarget
+rule, with a much shorter interval because SaveCoins targets one-minute blocks
+and a young chain must converge quickly. The 42,000,000 SVC supply cap is
+independent of difficulty; it is enforced by the coinbase subsidy schedule.
 
 ### 4.3 State transition
 
@@ -516,10 +538,11 @@ therefore discouraged.
 
 ### Consensus attacks
 
-The prototype has no cumulative-work fork choice, no Sybil resistance, no
-median-past-time rule, and a low testnet difficulty. An attacker with sufficient
-hash power can reorganize the chain. These are acceptable testnet limitations
-but blocking issues for a live network.
+The prototype has no cumulative-work fork choice, no Sybil resistance, and no
+median-past-time rule. Difficulty now retargets with Bitcoin's ratio rule and
+has no ceiling, but an attacker with sufficient hash power can still reorganize
+the chain. These are acceptable testnet limitations but blocking issues for a
+live network.
 
 ### Economic centralization
 
@@ -536,7 +559,7 @@ in the earliest miners.
    higher-fee independent transactions can be prioritized, with a GUI preset
    for economy/normal/priority.
 2. **Cumulative-work fork choice.** Replace block count with accumulated proof
-   of work and add bounded difficulty retargeting.
+   of work so the heaviest chain, not merely the longest, wins.
 3. **Miner telemetry.** Extend the new Miner tab with hash rate, accepted/stale
    blocks, lifetime fees earned, CPU throttle, and a cancel button for batches.
 4. **Seed resilience.** Recruit multiple independent seed operators and add
@@ -613,7 +636,7 @@ pub fn mine(mut template: Block, stop: Arc<AtomicBool>) -> Option<MineOutcome> {
     let started = Instant::now();
     let mut hashes = 0u64;
     while !stop.load(Ordering::Relaxed) {
-        if meets_difficulty(&template.hash(), template.bits) {
+        if meets_target(&template.hash(), &template.target) {
             return Some(MineOutcome { block: template, hashes,
                                       elapsed: started.elapsed() });
         }

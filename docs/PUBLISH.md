@@ -11,10 +11,10 @@ than inviting peers.
 
 ## Part 1 — Protocol publication todo
 
-- [x] Write a versioned wire/RPC spec (`docs/PROTOCOL.md`, protocol v2).
+- [x] Write a versioned wire/RPC spec (`docs/PROTOCOL.md`, protocol v3).
 - [x] Document architecture and threat model basics (`ARCHITECTURE.md`).
 - [x] Add an MIT license so others may implement and cite the protocol.
-- [ ] Freeze protocol v2 into `docs/SPEC-v2.md` with:
+- [ ] Freeze protocol v3 into `docs/SPEC-v3.md` with:
   - semantic version, date, and a changelog from the retired testnet;
   - canonical test vectors: peer-record signature, transaction id/signature,
     block hash, Merkle infohash, manifest encoding;
@@ -57,7 +57,8 @@ been an independent audit. There is nothing to speculate on yet.
 ### Consensus and chain safety
 
 - Replace block-count fork choice with **cumulative work**; add timestamp
-  validation (median-past-time) and bounded difficulty retargeting.
+  validation (median-past-time). Bitcoin-style 4x difficulty retargeting is
+  already implemented and has no upper difficulty cap.
 - Separate network ids/genesis checksums so test and future live chains cannot
   be mixed; add signed checkpoints or weak subjectivity for fast join.
 - Freeze and review the emission schedule, supply cap and fee rules. `svc-v2`

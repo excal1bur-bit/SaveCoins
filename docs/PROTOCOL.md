@@ -32,7 +32,7 @@ build, no digest is truncated.
 | Peer-record prehash | `SHA-512("SVC-PEER-v2" \| canonical(record))` |
 | Block id | `SHA-512("SVC-BLOCK-v2" \| block fields)` |
 
-The network id `svc-v2`, wire protocol **2**, wallet file version **3** and node
+The network id `svc-v2`, wire protocol **3**, wallet file version **3** and node
 identity file version **2** are bumped together. Old chains, wallets, node
 identities and peer records are rejected rather than migrated.
 
@@ -136,6 +136,25 @@ under the same node identity.
   before a block. A transaction at an already-pending nonce must raise the fee
   to replace it; otherwise nonces must be consecutive with no gaps.
 - Templates apply transactions in `(from, nonce, -fee, id)` order.
+
+### Consensus and difficulty
+
+Each block carries a 64-byte big-endian `target` (128 hex characters) instead
+of an integer bit count. A block is valid when `SHA-512(block) <= target`, and
+the target must equal the value computed from the previous interval. Every 10
+blocks the node compares the 9 timestamp gaps in the interval with the
+540-second target, clamps the observed span to 4x in either direction, and
+scales the target by `actual / 540`:
+
+```text
+new_target = old_target * clamp(actual_span, 135, 2160) / 540
+new_target = min(new_target, pow_limit)
+```
+
+`pow_limit` is the easiest target (8 leading zero bits). There is no maximum
+difficulty. The `/api/status` response reports both the readable leading-zero
+`bits` and a continuous `difficulty` ratio relative to `pow_limit`, so progress
+past the previous 24-bit ceiling remains visible.
 
 ### Initial distribution
 

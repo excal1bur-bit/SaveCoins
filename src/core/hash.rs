@@ -39,22 +39,26 @@ pub fn from_hex(s: &str) -> Result<Hash, hex::FromHexError> {
     Ok(out)
 }
 
-/// Number of leading zero bits, used for proof of work.
-pub fn leading_zero_bits(hash: &Hash) -> u8 {
-    let mut count = 0u8;
+/// Number of leading zero bits, used to display the equivalent difficulty.
+/// The count can reach 512, so it is wider than a byte.
+pub fn leading_zero_bits(hash: &Hash) -> u16 {
+    let mut count = 0u16;
     for byte in hash {
         if *byte == 0 {
             count += 8;
         } else {
-            count += byte.leading_zeros() as u8;
+            count += byte.leading_zeros() as u16;
             break;
         }
     }
     count
 }
 
-pub fn meets_difficulty(hash: &Hash, difficulty: u8) -> bool {
-    leading_zero_bits(hash) >= difficulty
+/// Bitcoin-style proof of work: the hash must be numerically at or below the
+/// target. Both values are 64-byte big-endian integers, so lexicographic byte
+/// order is the same as numeric order.
+pub fn meets_target(hash: &Hash, target: &Hash) -> bool {
+    hash <= target
 }
 
 /// serde adapter: hashes are hex strings on the wire, not JSON byte arrays.
@@ -107,6 +111,18 @@ mod tests {
         hash[0] = 0;
         hash[1] = 1;
         assert_eq!(leading_zero_bits(&hash), 15);
+        assert_eq!(leading_zero_bits(&ZERO), 512);
+    }
+
+    #[test]
+    fn target_comparison_is_numeric() {
+        let mut low = ZERO;
+        low[63] = 1;
+        let mut high = ZERO;
+        high[0] = 1;
+        assert!(meets_target(&low, &high));
+        assert!(!meets_target(&high, &low));
+        assert!(meets_target(&low, &low));
     }
 
     #[test]

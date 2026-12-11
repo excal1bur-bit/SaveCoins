@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rand::RngCore;
 use serde_json::{Value, json};
 
-use crate::core::chain::{Block, Chain};
+use crate::core::chain::{Block, Chain, difficulty, difficulty_bits};
 use crate::core::tx::{self, Transaction, check_transfer};
 use crate::net::dht::{self, Dht};
 use crate::net::endpoint::PeerEndpoint;
@@ -296,7 +296,8 @@ fn handle_stream(stream: TcpStream, context: RpcContext) -> Result<()> {
         write_response(reader.get_mut(), 204, "text/plain", "", true)?;
         return Ok(());
     }
-    if requires_token(context.public_api, &method, path) && !token_matches(&context, &headers) {
+    let authenticated = token_matches(&context, &headers);
+    if requires_token(context.public_api, &method, path) && !authenticated {
         write_response(
             reader.get_mut(),
             401,
@@ -313,7 +314,11 @@ fn handle_stream(stream: TcpStream, context: RpcContext) -> Result<()> {
     } else {
         peer
     };
+    // The public submission budget protects the permissionless endpoints from
+    // remote spam. Local miners authenticate with the RPC token and must not be
+    // throttled while difficulty is still climbing.
     if context.public_api
+        && !authenticated
         && method == "POST"
         && (path == "/api/tx" || path == "/api/block")
         && !context.allow_public_tx(rate_peer)
@@ -522,8 +527,12 @@ fn status_json(context: &RpcContext) -> Result<Value> {
         "clearnet": context.clearnet,
         "height": chain.height(),
         "tip": chain.tip().hash_hex(),
-        "bits": chain.tip().bits,
-        "next_bits": chain.expected_bits(),
+        "bits": difficulty_bits(&chain.tip().target),
+        "next_bits": difficulty_bits(&chain.expected_target()),
+        "difficulty": difficulty(&chain.tip().target),
+        "next_difficulty": difficulty(&chain.expected_target()),
+        "target": hex::encode(chain.tip().target),
+        "next_target": hex::encode(chain.expected_target()),
         "genesis": chain.blocks[0].hash_hex(),
         "pieces": chain.blocks.len(),
         "peers": context.peers.lock().unwrap().len(),
@@ -582,8 +591,12 @@ fn tip_json(context: &RpcContext) -> Result<Value> {
     Ok(json!({
         "height": chain.height(),
         "hash": chain.tip().hash_hex(),
-        "bits": chain.tip().bits,
-        "next_bits": chain.expected_bits(),
+        "bits": difficulty_bits(&chain.tip().target),
+        "next_bits": difficulty_bits(&chain.expected_target()),
+        "difficulty": difficulty(&chain.tip().target),
+        "next_difficulty": difficulty(&chain.expected_target()),
+        "target": hex::encode(chain.tip().target),
+        "next_target": hex::encode(chain.expected_target()),
         "timestamp": chain.tip().timestamp,
     }))
 }

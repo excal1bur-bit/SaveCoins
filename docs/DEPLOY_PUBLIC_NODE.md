@@ -319,7 +319,7 @@ curl -fsS "https://savecoin.eu/api/template?miner=svc1…"
 
 Expected:
 
-- `network` is `svc-v2`, `protocol` is `2`.
+- `network` is `svc-v2`, `protocol` is `3`.
 - `height` grows after a miner submits blocks.
 - The template endpoint returns a candidate block for permissionless mining.
 - `POST /api/tx` returns `{"ok":true,"id":"..."}` for a correctly signed

@@ -1169,6 +1169,14 @@ fn number(value: &Value, name: &str) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
+fn decimal(value: &Value, name: &str) -> String {
+    value
+        .get(name)
+        .and_then(Value::as_f64)
+        .map(|n| format!("{n:.2}"))
+        .unwrap_or_else(|| "—".into())
+}
+
 fn short(value: &str, length: usize) -> String {
     if value.len() > length * 2 {
         format!("{}…{}", &value[..length], &value[value.len() - length..])
@@ -1255,6 +1263,7 @@ impl App {
                 ("height", number(status, "height")),
                 ("tip", short(field(status, "tip"), 8)),
                 ("difficulty bits", number(status, "bits")),
+                ("difficulty", decimal(status, "difficulty")),
                 ("pieces", number(status, "pieces")),
                 ("peers", number(status, "peers")),
                 ("DHT records", number(status, "dht")),
@@ -1849,6 +1858,7 @@ impl App {
                     ("height", number(status, "height")),
                     ("tip", short(field(status, "tip"), 10)),
                     ("bits", number(status, "bits")),
+                    ("difficulty", decimal(status, "difficulty")),
                     ("mempool", number(status, "mempool")),
                     ("peers", number(status, "peers")),
                 ] {

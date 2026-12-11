@@ -16,7 +16,7 @@ pub use crate::net::endpoint::{PeerEndpoint, is_valid_onion};
 
 /// v2 pairs full SHA-512 `H` with P-521 ECDSA, signed onion/clearnet endpoints
 /// and a fresh `svc-v2` genesis.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_GOSSIP_HOPS: u8 = 6;
 pub const MAX_DHT_HOPS: u8 = 4;

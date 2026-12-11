@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Args as ClapArgs, Parser, Subcommand};
+use savecoins::core::chain::difficulty_bits;
 use savecoins::miner;
 use savecoins::node::rpc::{DEFAULT_RPC, call, resolve_rpc_token};
 use savecoins::wallet::format_amount;
@@ -95,7 +96,7 @@ async fn main() -> Result<()> {
                             "block {} hash={} bits={} hashes={} in {:.2}s (reward {} SVC, total mined {})",
                             outcome.block.index,
                             outcome.block.hash_hex(),
-                            outcome.block.bits,
+                            difficulty_bits(&outcome.block.target),
                             outcome.hashes,
                             outcome.elapsed.as_secs_f64(),
                             format_amount(outcome.block.transactions[0].amount),
