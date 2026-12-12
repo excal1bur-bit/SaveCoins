@@ -21,6 +21,9 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import android.Manifest;
+import android.content.pm.PackageManager;
+
 import com.google.zxing.BarcodeFormat;
 import com.google.zxing.EncodeHintType;
 import com.google.zxing.WriterException;
@@ -74,12 +77,24 @@ public final class MainActivity extends Activity {
     private TextView activityText;
     private TextView logText;
     private TextView miningText;
+    private EditText miningAddressView;
     private Button refreshButton;
     private Button sendButton;
     private Button copyButton;
     private Button exportButton;
     private Button startMiningButton;
     private Button stopMiningButton;
+
+    private static final long AUTO_REFRESH_MS = 10000L;
+    private final Runnable autoRefresh = new Runnable() {
+        @Override
+        public void run() {
+            if (!isFinishing() && !isDestroyed()) {
+                refreshAll();
+                main.postDelayed(this, AUTO_REFRESH_MS);
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -102,6 +117,15 @@ public final class MainActivity extends Activity {
 
         updateWalletUi();
         refreshAll();
+        main.postDelayed(autoRefresh, AUTO_REFRESH_MS);
+    }
+
+    @Override
+    protected void onDestroy() {
+        main.removeCallbacks(autoRefresh);
+        mining.set(false);
+        executor.shutdownNow();
+        super.onDestroy();
     }
 
     private void bindViews() {
@@ -116,6 +140,7 @@ public final class MainActivity extends Activity {
         activityText = findViewById(R.id.activityText);
         logText = findViewById(R.id.logText);
         miningText = findViewById(R.id.miningText);
+        miningAddressView = findViewById(R.id.miningAddress);
         refreshButton = findViewById(R.id.refresh);
         sendButton = findViewById(R.id.send);
         copyButton = findViewById(R.id.copyAddress);
@@ -435,13 +460,41 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private static final int REQ_CAMERA = 7101;
+
     private void scanAddress() {
-        new IntentIntegrator(this)
-                .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
-                .setPrompt("Scan a SaveCoins address")
-                .setBeepEnabled(false)
-                .setOrientationLocked(false)
-                .initiateScan();
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            return;
+        }
+        launchScanner();
+    }
+
+    private void launchScanner() {
+        try {
+            IntentIntegrator integrator = new IntentIntegrator(this);
+            integrator.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE);
+            integrator.setPrompt("Scan a SaveCoins address");
+            integrator.setBeepEnabled(false);
+            integrator.setOrientationLocked(false);
+            integrator.setCameraId(0);
+            integrator.initiateScan();
+        } catch (Exception error) {
+            log("scan: " + error.getMessage());
+            toast("QR scanner unavailable: " + error.getMessage());
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_CAMERA) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                launchScanner();
+            } else {
+                toast("Camera permission is needed to scan a QR code");
+            }
+        }
     }
 
     @Override
@@ -492,7 +545,17 @@ public final class MainActivity extends Activity {
         applySettings(false);
         final String url = nodeUrl;
         final String token = nodeToken;
-        final String miner = wallet.getAddress();
+        String requested = miningAddressView.getText().toString().trim().toLowerCase(Locale.ROOT);
+        final String miner;
+        if (requested.isEmpty()) {
+            miner = wallet.getAddress();
+        } else if (SvcWallet.isValidAddress(requested)) {
+            miner = requested;
+        } else {
+            mining.set(false);
+            toast("Miner address must be svc1 followed by 128 lowercase hex characters");
+            return;
+        }
         startMiningButton.setEnabled(false);
         stopMiningButton.setEnabled(true);
         miningText.setText("Fetching a mining template …");
@@ -536,8 +599,10 @@ public final class MainActivity extends Activity {
                 long nonce = 0;
                 long roundHashes = 0;
                 long roundStart = System.currentTimeMillis();
+                long lastTipCheck = System.currentTimeMillis();
 
                 boolean found = false;
+                boolean stale = false;
                 while (mining.get()) {
                     int length = prefix.length + writeDecimal(buffer, prefix.length, nonce);
                     digest.update(buffer, 0, length);
@@ -555,10 +620,29 @@ public final class MainActivity extends Activity {
                         long rate = roundHashes * 1000L / elapsed;
                         main.post(() -> miningText.setText("Mining block #" + index
                                 + "\n" + hashes + " hashes · " + rate + " H/s"));
+                        long now = System.currentTimeMillis();
+                        if (now - lastTipCheck >= 5000) {
+                            lastTipCheck = now;
+                            try {
+                                long tipHeight = client.status().optLong("height", index - 1);
+                                if (tipHeight >= index) {
+                                    main.post(() -> miningText.setText("Chain advanced to " + tipHeight
+                                            + "; switching to next block …"));
+                                    stale = true;
+                                    break;
+                                }
+                            } catch (Exception ignored) {
+                                // keep mining on transient node errors
+                            }
+                        }
                     }
                 }
-                if (!found) {
+                if (!found && !stale) {
                     break;
+                }
+                if (stale) {
+                    totalHashes += roundHashes;
+                    continue;
                 }
                 totalHashes += roundHashes;
                 final long minedHashes = totalHashes;
@@ -572,7 +656,14 @@ public final class MainActivity extends Activity {
                         refreshAll();
                     });
                 } catch (Exception error) {
-                    main.post(() -> log("block submit: " + error.getMessage()));
+                    final String message = String.valueOf(error.getMessage());
+                    main.post(() -> {
+                        miningText.setText("Block submit: " + message);
+                        log("block submit: " + message);
+                    });
+                    if (message.toLowerCase(Locale.ROOT).contains("stale")) {
+                        continue;
+                    }
                     if (!sleepWhileMining(1500)) {
                         break;
                     }
@@ -881,9 +972,4 @@ public final class MainActivity extends Activity {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
     }
 
-    @Override
-    protected void onDestroy() {
-        executor.shutdownNow();
-        super.onDestroy();
-    }
 }

@@ -236,6 +236,14 @@
             android:layout_height="wrap_content"
             android:orientation="vertical">
 
+            <EditText
+                android:id="@+id/miningAddress"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="Miner reward address (blank = this wallet)"
+                android:inputType="textNoSuggestions"
+                android:maxLines="1" />
+
             <TextView
                 android:id="@+id/miningText"
                 style="@style/Mono"
