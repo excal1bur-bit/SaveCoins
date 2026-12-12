@@ -56,7 +56,7 @@ There is no premine and no initial allocation. A new data directory contains
 only the deterministic genesis block. The desktop GUI auto-mines to its default
 local wallet by default, while the CLI miner only mines when you ask it to; in
 both cases coins enter circulation only after proof-of-work mining earns the
-Bitcoin-style 100 SVC coinbase, halved every 210,000 blocks. The schedule has a
+50 SVC coinbase, halved every 420,000 blocks. The schedule has a
 hard cap of **42,000,000 SVC** (twice Bitcoin's 21 million).
 
 Archive or delete old `svc-tor-v1` and `svc-v1` data before starting. `svc-v2`
@@ -262,8 +262,8 @@ svc-miner --data-dir data/node1 tip --node 127.0.0.1:9400
 ```
 
 The node builds a template from its mempool; the miner supplies proof of work
-and submits the block. Reward: the current block subsidy (100 SVC initially,
-halved every 210,000 blocks) plus included fees, paid to the address you pass
+and submits the block. Reward: the current block subsidy (50 SVC initially,
+halved every 420,000 blocks) plus included fees, paid to the address you pass
 with `--address`.
 
 ## Transactions across nodes
@@ -283,7 +283,7 @@ with `--address`.
 - Transaction id: SHA-512 over canonical fields. Signatures are P-521 ECDSA
   over the full 64-byte SHA-512 digest, with no truncation.
 - Account state: `balance`, `nonce`; strict sequential nonces, no double spends.
-- Coinbase: exactly one per block; subsidy starts at 100 SVC, halves every 210,000 blocks, and is bound to the miner address and height.
+- Coinbase: exactly one per block; subsidy starts at 50 SVC, halves every 420,000 blocks, and is bound to the miner address and height.
 - Fees: Bitcoin-style size-based minimum (1 base unit per serialized byte); the node quotes it automatically and every included fee is credited to the block miner in addition to the subsidy.
 - Supply: hard cap of 42,000,000 SVC total, reached by the halving schedule; transaction fees only redistribute existing coins.
 - Fork choice: the heaviest fully validated chain wins, measured by cumulative work with a deterministic tip-hash tie-break.

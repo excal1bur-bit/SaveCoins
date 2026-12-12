@@ -182,14 +182,14 @@ cannot stay split forever.
 
 There is **no premine or preset allocation**. A new data directory starts with
 only the deterministic `svc-v2` genesis. Coins enter
-circulation only through proof-of-work mining; the Bitcoin-style 100 SVC
-subsidy (halved every 210,000 blocks) and all included fees go to the miner
+circulation only through proof-of-work mining; the 50 SVC
+subsidy (halved every 420,000 blocks) and all included fees go to the miner
 address in that block. Total issuance is capped at 42,000,000 SVC; fees only
 redistribute existing coins.
 
 ### Fees
 
-The minimum/automatic fee is Bitcoin-style: `serialized_size × 1` base unit,
+The minimum/automatic fee is Bitcoin-style in its halving shape: `serialized_size × 1` base unit,
 where `serialized_size` is the canonical payload byte length plus the 132-byte
 compact P-521 signature. A typical transfer pays about 550 base units
 (`~0.0000055 SVC`), far below the old `0.1 %` policy, and the fee does not grow

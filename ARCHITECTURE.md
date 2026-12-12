@@ -118,8 +118,8 @@ transaction size (canonical payload plus compact P-521 signature) multiplied by
 1 base unit per byte, the equivalent of Bitcoin's 1 sat/vB relay floor. It is
 independent of the transferred amount. Wallets ask `POST /api/fee` for the
 quote and cannot set a custom fee. The fee is credited to the miner of the
-block that confirms the transfer, together with the Bitcoin-style 100 SVC block
-subsidy, halved every 210,000 blocks. The halving schedule has a hard cap of
+block that confirms the transfer, together with the 50 SVC block
+subsidy, halved every 420,000 blocks. The halving schedule has a hard cap of
 42,000,000 SVC; the final emitting epoch absorbs integer-rounding dust so total
 issuance hits the cap exactly.
 

@@ -62,7 +62,7 @@ been an independent audit. There is nothing to speculate on yet.
 - Separate network ids/genesis checksums so test and future live chains cannot
   be mixed; add signed checkpoints or weak subjectivity for fast join.
 - Freeze and review the emission schedule, supply cap and fee rules. `svc-v2`
-  has no premine: the 100 SVC initial subsidy (halved every 210,000 blocks,
+  has no premine: the 50 SVC initial subsidy (halved every 420,000 blocks,
   hard cap 42,000,000 SVC) plus included fees are paid to the miner that
   produces each proof-of-work block, including GUI auto-mining. If fees
   should instead be split across all connected peers, add

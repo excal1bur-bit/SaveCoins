@@ -11,10 +11,12 @@ use crate::core::hash::{Hash, sha512, to_hex};
 pub const NETWORK: &str = "svc-v2";
 /// Smallest unit: 1 SVC = 100_000_000 units.
 pub const COIN: u64 = 100_000_000;
-/// Initial subsidy. Double Bitcoin's 50 coin reward, with the same halving cadence.
-pub const INITIAL_SUBSIDY: u64 = 100 * COIN;
-/// Bitcoin-style halving interval.
-pub const HALVING_INTERVAL: u64 = 210_000;
+/// Initial subsidy. 50 SVC, same starting reward as Bitcoin.
+pub const INITIAL_SUBSIDY: u64 = 50 * COIN;
+/// Halving interval. Doubled from Bitcoin's 210,000 to 420,000 blocks so the
+/// 50 SVC initial subsidy reaches a 42,000,000 SVC hard cap:
+/// 50 * 420,000 * 2 = 42,000,000.
+pub const HALVING_INTERVAL: u64 = 420_000;
 /// Hard supply cap: 42 million SVC, twice Bitcoin's 21 million.
 pub const MAX_SUPPLY: u64 = 42_000_000 * COIN;
 pub const COINBASE: &str = "COINBASE";
@@ -282,11 +284,13 @@ mod tests {
     }
 
     #[test]
-    fn subsidy_follows_bitcoin_halving_with_double_initial_amount() {
-        assert_eq!(block_subsidy(0), 100 * COIN);
-        assert_eq!(block_subsidy(HALVING_INTERVAL - 1), 100 * COIN);
-        assert_eq!(block_subsidy(HALVING_INTERVAL), 50 * COIN);
-        assert_eq!(block_subsidy(2 * HALVING_INTERVAL), 25 * COIN);
+    fn subsidy_follows_halving_schedule_for_42m_cap() {
+        assert_eq!(INITIAL_SUBSIDY, 50 * COIN);
+        assert_eq!(HALVING_INTERVAL, 420_000);
+        assert_eq!(block_subsidy(0), 50 * COIN);
+        assert_eq!(block_subsidy(HALVING_INTERVAL - 1), 50 * COIN);
+        assert_eq!(block_subsidy(HALVING_INTERVAL), 25 * COIN);
+        assert_eq!(block_subsidy(2 * HALVING_INTERVAL), 12 * COIN + 50_000_000);
         assert_eq!(block_subsidy(64 * HALVING_INTERVAL), 0);
     }
 

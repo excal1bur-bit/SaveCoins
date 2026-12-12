@@ -23,8 +23,8 @@ block that confirms the transfer. Coins are produced only by proof-of-work
 mining, so fee income follows work rather than a privileged collector.
 
 The `svc-v2` chain begins with a deterministic genesis block and has no
-premine or preset allocation. The subsidy is Bitcoin-style:
-100 SVC per block, halved every 210,000 blocks, with a hard cap of 42,000,000
+premine or preset allocation. The subsidy is Bitcoin-style in its halving shape:
+50 SVC per block, halved every 420,000 blocks, with a hard cap of 42,000,000
 SVC. We describe the data structures,
 consensus rules, network protocol, fee policy, and implementation, and we
 identify the work still required before any public live launch.
@@ -66,8 +66,8 @@ Let `H(x)` denote SHA-512.
 - **Account state:** `(balance, nonce)`.
 - **Chain state:** the map `S: Address -> Account` obtained by replaying every
   block from genesis.
-- **Block subsidy:** `R(h) = (100 * 10^8) >> floor(h / 210000)` base units
-  (100 SVC initially, halved every 210,000 blocks, Bitcoin-style), subject to
+- **Block subsidy:** `R(h) = (50 * 10^8) >> floor(h / 420000)` base units
+  (50 SVC initially, halved every 420,000 blocks, Bitcoin-style), subject to
   `sum R(h) = 42,000,000 * 10^8` base units.
 - **Block reward:** subsidy `R(h)` plus included transaction fees, paid to
   `block.miner`.
@@ -519,12 +519,12 @@ desktop GUI exposes the same backup controls.
 There is **no premine or preset allocation** in `svc-v2`. A fresh data
 directory contains only the deterministic genesis block. Coins enter
 circulation solely when a miner builds and submits a proof-of-work block; the
-subsidy starts at 100 SVC and halves every 210,000 blocks, for a total hard cap
+subsidy starts at 50 SVC and halves every 420,000 blocks, for a total hard cap
 of 42,000,000 SVC.
 
 | Source | Recipient | Amount |
 | --- | --- | --- |
-| Genesis coinbase | deterministic genesis address | `R(0)` = 100 SVC |
+| Genesis coinbase | deterministic genesis address | `R(0)` = 50 SVC |
 | Explicitly mined block at height `h` | address supplied by the miner | `R(h)` |
 
 No wallet starts with a balance. The genesis address has no published key, so
@@ -612,7 +612,7 @@ in the earliest miners.
    store the full `chain.jsonl`.
 6. **Formal review.** Fuzz the wire decoder, audit cryptographic code paths,
    and publish reproducible signed binaries.
-7. **Emission review.** The subsidy is fixed at 100 SVC with a halving every
+7. **Emission review.** The subsidy is fixed at 50 SVC with a halving every
    210,000 blocks; review this schedule before any production launch.
 
 ---
