@@ -1,8 +1,7 @@
 # SaveCoins (SVC) — P-521/SHA-512 early beta
 
-> **Early beta, not a production launch.** This build removes the old testnet
-> shortcuts (premine, auto-mining, demo allocation), but the consensus and
-> cryptography are still unaudited. Coins have no value. Do not store real value.
+> **Early beta, not a production launch.** Consensus and cryptography are
+> unaudited. Coins have no value. Do not store real value.
 
 This is a complete Rust rewrite. The legacy C# sources, binaries and chain data
 were removed from this directory. The current `svc-v2` network starts from a
@@ -14,25 +13,29 @@ See [`PROJECT.md`](PROJECT.md) for a short project description,
 [`ARCHITECTURE.md`](ARCHITECTURE.md) for internals,
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the wire/RPC format,
 [`docs/ANDROID.md`](docs/ANDROID.md) for the mobile wallet, and
-[`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md) for the public
-`node.savecoin.eu` deployment. [`docs/PUBLISH.md`](docs/PUBLISH.md) lists launch
-tasks that are still open. `docs/WHITEPAPER.md` is an older research draft and
-still describes the retired testnet rules; treat the code and this README as
-authoritative for `svc-v2`.
+[`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md) for deployment.
+[`docs/PUBLISH.md`](docs/PUBLISH.md) lists launch tasks that are still open.
 
 ## What is here
 
 | Component | Implementation |
 | --- | --- |
 | Transport | embedded **Arti** v3 onion services plus a public clearnet TCP listener |
-| Peer discovery | signed peer records in an I2P-style **distributed directory (DHT)**, plus gossip |
+| Peer discovery | Bitcoin-style signed peer records, `getaddr`/`addr` gossip, editable first-contact seeds |
 | First contact | editable `seeds.default.txt` roster plus `--bootstrap` / `seeds.txt`; disable with `--no-default-seeds` |
-| Chain sync | torrent-style manifest / have / request / piece over onion or clearnet streams |
-| Consensus | SHA-512 hashes, account + nonce state, P-521 ECDSA over full SHA-512, Bitcoin-style retargeting with no difficulty ceiling |
+| Chain sync | Bitcoin-style `version`/`verack`, `inv`/`getmanifest`/`manifest`, `getdata`/`block` |
+| Consensus | SHA-512 hashes, account + nonce state, P-521 ECDSA over full SHA-512, cumulative PoW fork choice (heaviest valid chain wins), retargeting with no difficulty ceiling |
 | Wallets | P-521 key files, encrypted with PBKDF2-HMAC-SHA512 + AES-256-GCM; session-only decrypted keys |
 | GUI | native **egui/eframe** desktop app plus a read-only browser dashboard |
 | Android | native P-521 wallet app that signs locally and reads a public node over HTTPS |
 | RPC | loopback JSON RPC with a required bearer token; `--public-api` exposes payment reads, mining template/block submission, and `POST /api/tx` |
+
+## About signatures / "empty public key"
+
+This is a real signed chain, not a mock. The only transaction with empty
+`public_key` and `signature` is a **coinbase** (mining reward) — by consensus
+rules. Every normal transfer must carry a P-521 public key that matches the
+sender address and a valid signature; invalid txs/blocks are rejected.
 
 ## Requirements
 
@@ -73,41 +76,29 @@ are rejected.
 
 On first start the node writes a random 256-bit token to
 `data/node1/rpc-token` (mode `0600` on Unix) and logs its path. Every CLI and the
-GUI read that file automatically. Override it with `--rpc-token <token>` when
-connecting to a node with a different data directory.
+GUI read that file automatically.
 
-The node prints its v3 `.onion` address. Share `<onion>:80` with another person
-out of band. By default it also opens a clearnet peer listener on
-`0.0.0.0:9411` and advertises the detected default-route IPv4 address in a
-second signed record. JSON RPC stays bound to `127.0.0.1`; only peer traffic uses
-the public interface.
+The node prints its v3 `.onion` address. By default it also opens a clearnet P2P
+listener on `0.0.0.0:9411` and advertises the detected default-route IPv4 address.
+JSON RPC stays bound to `127.0.0.1`; only peer traffic uses the public interface.
 
-```bash
-./target/release/svc-node --data-dir data/node2 --rpc 127.0.0.1:9401 \
-  --bootstrap <other-node>.onion:80
-```
+### Join the existing network (bootstrap from main node)
 
-`--bootstrap` is repeatable and is saved to `<data-dir>/seeds.txt`. The bundled
-roster template is copied to `<data-dir>/seeds.default.txt` on first run; it is
-empty for `svc-v2`, so edit it or use `--bootstrap` to add peers you trust.
-`--no-default-seeds` skips it entirely. `--no-tor` disables
-Tor for local RPC/mining tests. Clearnet bootstrap works the same way:
+Main public node:
+- HTTPS API (wallet/GUI): `https://node.savecoin.eu`
+- P2P (consensus/bootstrap): `node.savecoin.eu:9411`
 
 ```bash
-svc-node --data-dir data/node3 --rpc 127.0.0.1:9402 \
-  --no-tor --clearnet 127.0.0.1:9403 --clearnet-bind 0.0.0.0:9403 \
-  --bootstrap <other-clearnet-host>:<port> --no-default-seeds
+./target/release/svc-node --data-dir data/node2 --rpc 127.0.0.1:9402   --no-tor --clearnet YOUR_PUBLIC_IP_OR_DNS:9411 --clearnet-bind 0.0.0.0:9411   --bootstrap node.savecoin.eu:9411 --no-default-seeds
 ```
 
-`--clearnet` overrides the detected endpoint with a public IP or DNS name;
-`--clearnet-bind` overrides the listener address and also sets the advertised
-port when no `--clearnet` is given. `--clearnet-port` changes the automatic port
-(default `9411`). Use `--no-clearnet` for onion-only operation. Both onion and
-clearnet endpoints are accepted by `--bootstrap`, `seeds.txt`, the GUI Add-peer
-field and `POST /api/peers`.
+After the first connection, peer discovery is automatic (Bitcoin-style `getaddr`/`addr` gossip) and the node syncs/follows the heaviest valid chain by cumulative proof-of-work.
 
-If you are behind NAT, forward `--clearnet-port` and pass your public IP/DNS
-name with `--clearnet` so peers can dial it.
+Simple Linux server setup script: [`scripts/setup-node.sh`](scripts/setup-node.sh) (see [`docs/NODE_SETUP.md`](docs/NODE_SETUP.md)).
+
+`--bootstrap` is repeatable and saved to `<data-dir>/seeds.txt`. `--no-default-seeds` skips the bundled roster. `--clearnet` sets the public address other peers dial; open TCP **9411** and keep RPC local. You can also add a peer at runtime (admin token required): `POST /api/peers {"endpoint":"host:9411"}`.
+
+To remove old/stale peer hints: stop node, delete `peers.json` and `seeds.txt` in the data dir (keep `chain.jsonl` and keys), restart with only trusted bootstrap peers.
 
 ## RPC authentication
 

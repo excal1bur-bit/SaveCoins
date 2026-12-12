@@ -42,9 +42,8 @@ other svc-v2 peers ◄──────────── clearnet TCP 9411 ─
 - **RPC** stays on loopback. `--public-api` unlocks only the payment and mining
   endpoints: chain reads, balances, activity, templates, signed transaction
   submission and proof-of-work block submission.
-- **Admin** endpoints (`POST /api/peers`, `/api/identity`, `/api/dht`,
-  `/api/seeds`) still require the 256-bit bearer token in
-  `/var/lib/savecoins/rpc-token`.
+- **Admin** endpoints (`POST /api/peers`, `/api/identity`, `/api/seeds`) still
+  require the 256-bit bearer token in `/var/lib/savecoins/rpc-token`.
 - **TLS** is terminated by Caddy or nginx. Never expose port 9500 directly.
 
 ## 1. Prerequisites

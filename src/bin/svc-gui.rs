@@ -80,7 +80,6 @@ struct Snapshot {
     status: Option<Value>,
     identity: Option<Value>,
     peers: Option<Value>,
-    dht: Option<Value>,
     seeds: Option<Value>,
     blocks: Option<Value>,
     mempool: Option<Value>,
@@ -733,13 +732,11 @@ impl App {
             fetch_field(&rpc, &token, "/api/peers", &mut next, |s, v| {
                 s.peers = Some(v)
             });
-            // Identity, DHT and seed administration stay token-only on a
-            // public node, so do not spam it with requests we know will fail.
+            // Identity and seed administration stay token-only on a public node.
             if !token.is_empty() {
                 fetch_field(&rpc, &token, "/api/identity", &mut next, |s, v| {
                     s.identity = Some(v)
                 });
-                fetch_field(&rpc, &token, "/api/dht", &mut next, |s, v| s.dht = Some(v));
                 fetch_field(&rpc, &token, "/api/seeds", &mut next, |s, v| {
                     s.seeds = Some(v)
                 });
@@ -1384,7 +1381,6 @@ impl App {
                 ("difficulty", decimal(status, "difficulty")),
                 ("pieces", number(status, "pieces")),
                 ("peers", number(status, "peers")),
-                ("DHT records", number(status, "dht")),
                 ("mempool", number(status, "mempool")),
                 ("protocol", number(status, "protocol")),
             ] {
@@ -1485,7 +1481,7 @@ impl App {
             }
         });
         ui.label(
-            "Enter an onion:80 or clearnet host:port endpoint. One invitation is enough; gossip and the DHT replace it afterwards.",
+            "Enter an onion:80 or clearnet host:port endpoint. One invitation is enough; Bitcoin-style addr gossip discovers peers afterwards.",
         );
         let seeds = array(&snapshot.seeds);
         if !seeds.is_empty() {
@@ -1512,31 +1508,6 @@ impl App {
                 ui.label(number(peer, "height"));
                 ui.monospace(short(field(peer, "tip"), 8));
                 ui.label(number(peer, "last_seen"));
-                ui.end_row();
-            }
-        });
-        ui.separator();
-
-        ui.heading(format!(
-            "Distributed peer directory ({})",
-            array(&snapshot.dht).len()
-        ));
-        ui.label(
-            "Signed records are stored by the nodes closest to each endpoint key (XOR distance).",
-        );
-        egui::Grid::new("dht-grid").striped(true).show(ui, |ui| {
-            ui.strong("endpoint");
-            ui.strong("identity key");
-            ui.strong("signed");
-            ui.end_row();
-            for record in array(&snapshot.dht) {
-                ui.monospace(field(record, "endpoint"));
-                ui.monospace(short(field(record, "public_key"), 10));
-                ui.label(if field(record, "signature").is_empty() {
-                    "no"
-                } else {
-                    "yes"
-                });
                 ui.end_row();
             }
         });

@@ -20,13 +20,12 @@ use crate::core::chain::{Block, Chain, Manifest};
 use crate::core::hash::Hash;
 use crate::core::tx::{Transaction, check_transfer};
 use crate::net::arti::ArtiNetwork;
-use crate::net::dht::{self, Dht};
 use crate::net::endpoint::PeerEndpoint;
 use crate::net::identity::NodeIdentity;
 use crate::net::peers::{PeerStore, merge_gossip};
 use crate::net::protocol::{
-    MAX_DHT_HOPS, MAX_GOSSIP_HOPS, Message, PROTOCOL_VERSION, PeerRecord, decode_piece,
-    encode_piece, now, read_message, write_message,
+    MAX_GOSSIP_HOPS, Message, PROTOCOL_VERSION, PeerRecord, decode_piece, encode_piece, now,
+    read_message, write_message,
 };
 use crate::net::seeds;
 use crate::node::rpc::{self, DEFAULT_RPC, RpcContext};
@@ -168,9 +167,7 @@ fn resolve_clearnet_with_ip(
 pub struct NodeState {
     pub chain: Arc<Mutex<Chain>>,
     pub peers: Arc<Mutex<PeerStore>>,
-    pub dht: Arc<Mutex<Dht>>,
     pub identity: Arc<NodeIdentity>,
-    pub self_key: Hash,
     pub mempool: Arc<Mutex<Vec<Transaction>>>,
     pub network: Option<Arc<tokio::sync::Mutex<ArtiNetwork>>>,
     pub onion: String,
@@ -259,10 +256,6 @@ impl NodeState {
             let mut extra = self.local_extra_peers.lock().unwrap();
             *extra = records.into_iter().skip(1).collect();
         }
-        let mut dht = self.dht.lock().unwrap();
-        for record in self.local_records() {
-            dht.insert(record);
-        }
     }
 }
 
@@ -277,7 +270,6 @@ pub async fn run(config: NodeConfig) -> Result<()> {
     let peers_path = config.data_dir.join("peers.json");
     let chain = Arc::new(Mutex::new(Chain::load(&chain_path)?));
     let peers = Arc::new(Mutex::new(PeerStore::load(&peers_path)?));
-    let dht = Arc::new(Mutex::new(Dht::load(dht::DEFAULT_K, &config.data_dir)?));
     let identity = Arc::new(NodeIdentity::load_or_create(&config.data_dir)?);
     let seeds_path = config.data_dir.join(seeds::SEEDS_FILE);
     if !seeds_path.exists() {
@@ -354,20 +346,10 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         record.sign(&identity)?;
         local_extra_peers.push(record);
     }
-    let self_key = dht::key(&local_peer);
-    {
-        let mut dht = dht.lock().unwrap();
-        dht.insert(local_peer.clone());
-        for record in &local_extra_peers {
-            dht.insert(record.clone());
-        }
-    }
     let state = Arc::new(NodeState {
         chain: chain.clone(),
         peers: peers.clone(),
-        dht: dht.clone(),
         identity: identity.clone(),
-        self_key,
         mempool: mempool.clone(),
         network,
         onion,
@@ -384,9 +366,9 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         next_connection: AtomicU64::new(0),
     });
 
-    // I2P-style first contacts: an editable bundled roster, command-line
+    // Bitcoin-style first contacts: an editable bundled roster, command-line
     // invitations, and the user's persistent roster. Defaults are hints only;
-    // after one peer connects, the DHT and peer-list gossip find the rest.
+    // after one peer connects, getaddr/addr gossip discovers the rest.
     let mut contacts: Vec<(String, bool)> = Vec::new();
     if !config.no_default_seeds {
         match seeds::load(&default_seeds_path) {
@@ -438,7 +420,6 @@ pub async fn run(config: NodeConfig) -> Result<()> {
     let mut context = RpcContext::new(
         chain,
         peers,
-        dht,
         mempool,
         state.onion.clone(),
         state.onion_port,
@@ -562,8 +543,12 @@ where
     });
 
     let genesis = state.chain.lock().unwrap().blocks[0].hash_hex();
-    let hello = Message::hello(state.local_peer.lock().unwrap().clone(), genesis);
-    sender.send(hello)?;
+    let (height, work) = {
+        let chain = state.chain.lock().unwrap();
+        (chain.height(), chain.total_work())
+    };
+    let version = Message::version(state.local_peer.lock().unwrap().clone(), genesis, height, work);
+    sender.send(version)?;
 
     let mut key = temporary_key.clone();
     let result = connection_loop(&state, &sender, &mut reader, &mut key).await;
@@ -589,10 +574,12 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
 ) -> Result<()> {
     while let Some(message) = read_message(reader).await? {
         match message {
-            Message::Hello {
+            Message::Version {
                 version,
                 peer,
                 genesis,
+                height,
+                work,
             } => {
                 if version != PROTOCOL_VERSION {
                     sender.send(Message::Error {
@@ -619,9 +606,11 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     })?;
                     continue;
                 }
-                ingest_dht(state, std::slice::from_ref(&peer), MAX_DHT_HOPS, None);
+                state.note_height(height);
+                if work.is_finite() && work > 0.0 {
+                    let _ = work; // compared via manifest/inv
+                }
                 state.peers.lock().unwrap().upsert(peer.clone());
-                state.note_height(peer.height);
                 // Re-key the connection so gossip can exclude this peer.
                 let endpoint = peer.endpoint();
                 {
@@ -636,23 +625,12 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     }
                 }
                 *key = endpoint;
-                let gossip = state.peers.lock().unwrap().gossip(key, 32);
-                sender.send(Message::Peers {
-                    peers: gossip,
-                    hops: 0,
-                })?;
+                sender.send(Message::Verack)?;
+                sender.send(Message::GetAddr)?;
                 sender.send(Message::Manifest(state.chain.lock().unwrap().manifest()))?;
-                sender.send(Message::DhtPut {
-                    records: state.local_records(),
+                sender.send(Message::Addr {
+                    peers: state.peers.lock().unwrap().gossip(key, 1000),
                     hops: 0,
-                })?;
-                sender.send(Message::DhtGet {
-                    target: hex::encode(state.self_key),
-                })?;
-                let mut random_key = [0u8; 64];
-                rand::rngs::OsRng.fill_bytes(&mut random_key);
-                sender.send(Message::DhtGet {
-                    target: hex::encode(random_key),
                 })?;
                 let txs = state.mempool.lock().unwrap().clone();
                 if !txs.is_empty() {
@@ -660,7 +638,14 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 }
                 request_missing(state, sender)?;
             }
-            Message::Peers { peers, hops } => {
+            Message::Verack => {
+                // Handshake ack; nothing to do.
+            }
+            Message::GetAddr => {
+                let peers = state.peers.lock().unwrap().gossip(key, 1000);
+                sender.send(Message::Addr { peers, hops: 0 })?;
+            }
+            Message::Addr { peers, hops } => {
                 let our_key = state.identity.public_key_hex().to_string();
                 let discovered = {
                     let mut store = state.peers.lock().unwrap();
@@ -669,47 +654,19 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                         .filter(|peer| peer.public_key != our_key)
                         .collect::<Vec<_>>()
                 };
-                ingest_dht(state, &discovered, MAX_DHT_HOPS, None);
                 for peer in &discovered {
                     state.note_height(peer.height);
                 }
                 if !discovered.is_empty() && hops < MAX_GOSSIP_HOPS {
                     broadcast(
                         state,
-                        Message::Peers {
+                        Message::Addr {
                             peers: discovered,
                             hops: hops + 1,
                         },
                         Some(key),
                     );
                 }
-                request_missing(state, sender)?;
-            }
-            Message::DhtPut { records, hops } => {
-                ingest_dht(state, &records, hops, Some(key));
-            }
-            Message::DhtGet { target } => {
-                let target = match hex::decode(&target) {
-                    Ok(bytes) if bytes.len() == 64 => {
-                        let mut hash = [0u8; 64];
-                        hash.copy_from_slice(&bytes);
-                        hash
-                    }
-                    _ => {
-                        sender.send(Message::Error {
-                            message: "invalid directory key".into(),
-                        })?;
-                        continue;
-                    }
-                };
-                let records = {
-                    let dht = state.dht.lock().unwrap();
-                    dht.closest(&target, &state.self_key, dht.k())
-                };
-                sender.send(Message::DhtData { records })?;
-            }
-            Message::DhtData { records } => {
-                ingest_dht(state, &records, MAX_DHT_HOPS, None);
                 request_missing(state, sender)?;
             }
             Message::Ping { nonce } => {
@@ -746,7 +703,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
             Message::GetManifest => {
                 sender.send(Message::Manifest(state.chain.lock().unwrap().manifest()))?;
             }
-            Message::Have {
+            Message::Inv {
                 height,
                 hashes,
                 work,
@@ -768,40 +725,40 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     }
                 }
             }
-            Message::Request { index } => match state.chain.lock().unwrap().piece(index) {
-                Some(data) => sender.send(Message::Piece {
+            Message::GetData { index } => match state.chain.lock().unwrap().piece(index) {
+                Some(data) => sender.send(Message::Block {
                     index,
                     data: encode_piece(&data)?,
                 })?,
                 None => sender.send(Message::Error {
-                    message: format!("piece {index} unavailable"),
+                    message: format!("block {index} unavailable"),
                 })?,
             },
-            Message::Piece { index, data } => {
+            Message::Block { index, data } => {
                 let bytes = match decode_piece(&data) {
                     Ok(bytes) => bytes,
                     Err(error) => {
-                        tracing::debug!("invalid piece encoding: {error}");
+                        tracing::debug!("invalid block encoding: {error}");
                         continue;
                     }
                 };
                 let block: Block = match serde_json::from_slice(&bytes) {
                     Ok(block) => block,
                     Err(error) => {
-                        tracing::debug!("invalid piece payload: {error}");
+                        tracing::debug!("invalid block payload: {error}");
                         continue;
                     }
                 };
-                // Torrent-style check: when the sender's manifest covers this
-                // index, the piece must match its advertised hash. A stale
-                // manifest simply omits the new tip; full block validation
-                // below is still the security boundary.
+                // When the sender's manifest covers this index, the piece must
+                // match its advertised hash. A stale manifest simply omits the
+                // new tip; full block validation below is still the security
+                // boundary.
                 let manifest = state.manifests.lock().unwrap().get(key).cloned();
                 if let Some(manifest) = &manifest
                     && let Some(expected) = manifest.pieces.get(index as usize)
                     && *expected != block.hash()
                 {
-                    tracing::debug!("piece {index} rejected: hash is not in peer manifest");
+                    tracing::debug!("block {index} rejected: hash is not in peer manifest");
                     state.forks.lock().unwrap().remove(key);
                     continue;
                 }
@@ -836,7 +793,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 };
                 match step {
                     Some(ForkStep::Request(next)) => {
-                        sender.send(Message::Request { index: next })?;
+                        sender.send(Message::GetData { index: next })?;
                         continue;
                     }
                     Some(ForkStep::Finish(pull)) => {
@@ -883,7 +840,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                         on_new_block(state, &block);
                         request_missing(state, sender)?;
                     }
-                    Err(error) => tracing::debug!("piece {index} rejected: {error:#}"),
+                    Err(error) => tracing::debug!("block {index} rejected: {error:#}"),
                 }
             }
             Message::Tx(tx) => {
@@ -912,7 +869,7 @@ fn request_missing(state: &NodeState, sender: &mpsc::UnboundedSender<Message>) -
     let height = state.chain.lock().unwrap().height();
     let target = state.target_height.load(Ordering::Relaxed);
     if height < target {
-        sender.send(Message::Request { index: height + 1 })?;
+        sender.send(Message::GetData { index: height + 1 })?;
     }
     Ok(())
 }
@@ -966,7 +923,7 @@ fn sync_from_peer(
     if start > local_height {
         state.forks.lock().unwrap().remove(key);
         if start == local_height + 1 {
-            sender.send(Message::Request { index: start })?;
+            sender.send(Message::GetData { index: start })?;
         }
         return Ok(());
     }
@@ -992,7 +949,7 @@ fn sync_from_peer(
     let next = forks.get(key).map(ForkPull::next).unwrap_or(start);
     drop(forks);
     if next <= manifest.height {
-        sender.send(Message::Request { index: next })?;
+        sender.send(Message::GetData { index: next })?;
     }
     Ok(())
 }
@@ -1057,8 +1014,7 @@ fn reconcile_mempool(state: &NodeState, old_blocks: &[Block]) {
     }
 }
 
-/// Advertise our current tip without paying for a full manifest on every
-/// block. Peers request the manifest only when the tip is ahead of them.
+/// Advertise our current tip (Bitcoin-style inv) and refresh our addr record.
 fn announce_tip(state: &NodeState) {
     state.update_local_peer();
     let (height, tip, work) = {
@@ -1067,26 +1023,18 @@ fn announce_tip(state: &NodeState) {
     };
     broadcast(
         state,
-        Message::Peers {
-            peers: known_peer_gossip(state, 32),
+        Message::Addr {
+            peers: known_peer_gossip(state, 1000),
             hops: 0,
         },
         None,
     );
     broadcast(
         state,
-        Message::Have {
+        Message::Inv {
             height,
             hashes: vec![tip],
             work,
-        },
-        None,
-    );
-    broadcast(
-        state,
-        Message::DhtPut {
-            records: state.local_records(),
-            hops: 0,
         },
         None,
     );
@@ -1123,43 +1071,6 @@ pub fn broadcast(state: &NodeState, message: Message, exclude: Option<&str>) {
         if let Err(error) = sender.send(message.clone()) {
             tracing::debug!("dropping peer {key}: send failed ({error})");
         }
-    }
-}
-
-/// Validate and store directory records, then forward them to neighbors that
-/// may be closer to the advertised keys. This is the network's replacement
-/// for a tracker: every node keeps signed records for nearby onions.
-fn ingest_dht(state: &NodeState, records: &[PeerRecord], hops: u8, exclude: Option<&str>) {
-    let known: Vec<Hash> = state.dht.lock().unwrap().records.keys().copied().collect();
-    let mut accepted = Vec::new();
-    for record in records {
-        if record.verify_identity().is_err() {
-            continue;
-        }
-        let key = dht::key(record);
-        if state.is_local_endpoint(&record.endpoint())
-            || !state
-                .dht
-                .lock()
-                .unwrap()
-                .should_store(&key, &state.self_key, &known)
-        {
-            continue;
-        }
-        state.dht.lock().unwrap().insert(record.clone());
-        state.peers.lock().unwrap().upsert(record.clone());
-        state.note_height(record.height);
-        accepted.push(record.clone());
-    }
-    if !accepted.is_empty() && hops < MAX_DHT_HOPS {
-        broadcast(
-            state,
-            Message::DhtPut {
-                records: accepted,
-                hops: hops + 1,
-            },
-            exclude,
-        );
     }
 }
 
@@ -1205,14 +1116,6 @@ async fn maintenance(state: Arc<NodeState>) {
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         tick += 1;
-        // Every minute, drop directory entries whose owners have not refreshed
-        // them within the TTL. Owners republish on every maintenance tick.
-        if tick % 12 == 0 {
-            let removed = state.dht.lock().unwrap().prune(now());
-            if removed > 0 {
-                tracing::info!("dropped {removed} stale peer directory records");
-            }
-        }
         state.update_local_peer();
         // Anti-entropy: once a minute, re-announce our tip. Reliable tip
         // delivery is what heals nodes that missed a block broadcast or were
@@ -1224,7 +1127,7 @@ async fn maintenance(state: Arc<NodeState>) {
             };
             broadcast(
                 &state,
-                Message::Have {
+                Message::Inv {
                     height,
                     hashes: vec![tip],
                     work,
@@ -1232,44 +1135,15 @@ async fn maintenance(state: Arc<NodeState>) {
                 None,
             );
         }
-        // Share the whole known roster, not just our own record, so every
-        // connected peer learns the creator hint and any peers we discovered.
+        // Share the known roster (Bitcoin-style addr gossip) on every tick.
         broadcast(
             &state,
-            Message::Peers {
-                peers: known_peer_gossip(&state, 32),
+            Message::Addr {
+                peers: known_peer_gossip(&state, 1000),
                 hops: 0,
             },
             None,
         );
-        broadcast(
-            &state,
-            Message::DhtPut {
-                records: state.local_records(),
-                hops: 0,
-            },
-            None,
-        );
-        broadcast(
-            &state,
-            Message::DhtGet {
-                target: hex::encode(state.self_key),
-            },
-            None,
-        );
-        // Random lookups keep the directory from freezing into isolated
-        // neighborhoods: each node periodically explores another key range.
-        if tick % 7 == 0 {
-            let mut random_key = [0u8; 64];
-            rand::rngs::OsRng.fill_bytes(&mut random_key);
-            broadcast(
-                &state,
-                Message::DhtGet {
-                    target: hex::encode(random_key),
-                },
-                None,
-            );
-        }
 
         let mut endpoints: Vec<String> = state
             .peers
@@ -1279,11 +1153,6 @@ async fn maintenance(state: Arc<NodeState>) {
             .into_iter()
             .map(|peer| peer.endpoint())
             .collect();
-        let from_dht = {
-            let dht = state.dht.lock().unwrap();
-            dht.closest(&state.self_key, &state.self_key, state.max_peers)
-        };
-        endpoints.extend(from_dht.into_iter().map(|peer| peer.endpoint()));
         endpoints.sort();
         endpoints.dedup();
         for endpoint in endpoints {
@@ -1324,13 +1193,10 @@ mod tests {
         let identity = Arc::new(NodeIdentity::generate().unwrap());
         let mut local_peer = PeerRecord::new(endpoint, chain.height(), chain.tip().hash_hex());
         local_peer.sign(&identity).unwrap();
-        let self_key = dht::key(&local_peer);
         Arc::new(NodeState {
             chain: Arc::new(Mutex::new(chain)),
             peers: Arc::new(Mutex::new(PeerStore::new(None))),
-            dht: Arc::new(Mutex::new(Dht::new(dht::DEFAULT_K))),
             identity,
-            self_key,
             mempool: Arc::new(Mutex::new(Vec::new())),
             network: None,
             onion,
@@ -1418,11 +1284,11 @@ mod tests {
 
         let mut announcement = None;
         while let Ok(message) = receiver.try_recv() {
-            if let Message::Have { height, work, .. } = message {
+            if let Message::Inv { height, work, .. } = message {
                 announcement = Some((height, work));
             }
         }
-        let (height, work) = announcement.expect("no Have was broadcast");
+        let (height, work) = announcement.expect("no Inv was broadcast");
         assert_eq!(height, outcome.block.index);
         assert_eq!(work, state.chain.lock().unwrap().total_work());
     }
@@ -1468,21 +1334,6 @@ mod tests {
             a.chain.lock().unwrap().tip().hash()
         );
         assert_eq!(b.peers.lock().unwrap().len(), 1);
-        // Both sides publish their signed record into the other's directory.
-        assert!(
-            a.dht
-                .lock()
-                .unwrap()
-                .get(&dht::key(&b.local_peer.lock().unwrap().clone()))
-                .is_some()
-        );
-        assert!(
-            b.dht
-                .lock()
-                .unwrap()
-                .get(&dht::key(&a.local_peer.lock().unwrap().clone()))
-                .is_some()
-        );
         task_a.abort();
         task_b.abort();
     }
@@ -1617,3 +1468,4 @@ mod tests {
         task_b.abort();
     }
 }
+

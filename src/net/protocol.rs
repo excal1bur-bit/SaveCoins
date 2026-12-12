@@ -15,12 +15,12 @@ use crate::core::tx::Transaction;
 pub use crate::net::endpoint::{PeerEndpoint, is_valid_onion};
 
 /// v2 pairs full SHA-512 `H` with P-521 ECDSA, signed onion/clearnet endpoints
-/// and a fresh `svc-v2` genesis. Protocol 4 adds cumulative-work fork choice,
-/// anti-entropy tip announcements and explicit manifest requests.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// and a fresh `svc-v2` genesis. Protocol 5 uses Bitcoin-style gossip and
+/// consensus: getaddr/addr peer exchange, inventory-driven sync, and
+/// cumulative-proof-of-work fork choice.
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_GOSSIP_HOPS: u8 = 6;
-pub const MAX_DHT_HOPS: u8 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerRecord {
@@ -169,28 +169,24 @@ pub fn now() -> u64 {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
-    Hello {
+    /// Bitcoin-style version handshake.
+    Version {
         version: u32,
         peer: PeerRecord,
         genesis: String,
+        height: u64,
+        #[serde(default)]
+        work: f64,
     },
-    /// Newly discovered nodes. `hops` prevents unbounded flooding.
-    Peers {
+    /// Acknowledges version (Bitcoin verack).
+    Verack,
+    /// Request known peer addresses (Bitcoin getaddr).
+    GetAddr,
+    /// Advertise known peer addresses (Bitcoin addr). `hops` limits flooding.
+    Addr {
         peers: Vec<PeerRecord>,
+        #[serde(default)]
         hops: u8,
-    },
-    /// Publish signed records into neighbors' distributed directories.
-    DhtPut {
-        records: Vec<PeerRecord>,
-        hops: u8,
-    },
-    /// Ask a neighbor for the nodes closest to a directory key (hex).
-    DhtGet {
-        target: String,
-    },
-    /// Reply to `DhtGet` with the closest records we know.
-    DhtData {
-        records: Vec<PeerRecord>,
     },
     Ping {
         nonce: u64,
@@ -198,29 +194,31 @@ pub enum Message {
     Pong {
         nonce: u64,
     },
+    /// Chain manifest / headers summary (height, tip, cumulative work, piece hashes).
     Manifest(Manifest),
-    /// Ask a neighbor to send its current manifest. Used by anti-entropy so a
-    /// lagging node can compare work without receiving a full manifest every
-    /// block.
+    /// Request a peer's manifest (like getheaders/getblocks).
     GetManifest,
-    Have {
+    /// Inventory announcement for a new tip (Bitcoin inv/block announcement).
+    Inv {
         height: u64,
         hashes: Vec<String>,
-        /// Cumulative work advertised by the sender; older peers omit it.
+        /// Cumulative work advertised by the sender.
         #[serde(default)]
         work: f64,
     },
-    Request {
+    /// Request a block by index (Bitcoin getdata).
+    GetData {
         index: u64,
     },
-    Piece {
+    /// Block payload (Bitcoin block).
+    Block {
         index: u64,
         /// Base64 of the JSON-serialized block.
         data: String,
     },
+    /// Broadcast a signed transaction (Bitcoin tx).
     Tx(Transaction),
-    /// Full mempool snapshot sent to a new peer so pending payments survive
-    /// disconnects and reach nodes that were offline when a transaction was sent.
+    /// Full mempool snapshot (non-standard but useful for partition repair).
     Mempool {
         txs: Vec<Transaction>,
     },
@@ -230,11 +228,13 @@ pub enum Message {
 }
 
 impl Message {
-    pub fn hello(peer: PeerRecord, genesis: String) -> Self {
-        Self::Hello {
+    pub fn version(peer: PeerRecord, genesis: String, height: u64, work: f64) -> Self {
+        Self::Version {
             version: PROTOCOL_VERSION,
             peer,
             genesis,
+            height,
+            work,
         }
     }
 }
@@ -242,18 +242,17 @@ impl Message {
 impl fmt::Display for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
-            Message::Hello { .. } => "hello",
-            Message::Peers { .. } => "peers",
-            Message::DhtPut { .. } => "dht_put",
-            Message::DhtGet { .. } => "dht_get",
-            Message::DhtData { .. } => "dht_data",
+            Message::Version { .. } => "version",
+            Message::Verack => "verack",
+            Message::GetAddr => "getaddr",
+            Message::Addr { .. } => "addr",
             Message::Ping { .. } => "ping",
             Message::Pong { .. } => "pong",
             Message::Manifest(_) => "manifest",
-            Message::GetManifest => "get_manifest",
-            Message::Have { .. } => "have",
-            Message::Request { .. } => "request",
-            Message::Piece { .. } => "piece",
+            Message::GetManifest => "getmanifest",
+            Message::Inv { .. } => "inv",
+            Message::GetData { .. } => "getdata",
+            Message::Block { .. } => "block",
             Message::Tx(_) => "tx",
             Message::Mempool { .. } => "mempool",
             Message::Error { .. } => "error",
@@ -326,11 +325,11 @@ mod tests {
         let mut peer = PeerRecord::new(onion, 7, "00".repeat(64));
         let identity = crate::net::identity::NodeIdentity::generate().unwrap();
         peer.sign(&identity).unwrap();
-        write_message(&mut a, &Message::hello(peer.clone(), "11".repeat(64)))
+        write_message(&mut a, &Message::version(peer.clone(), "11".repeat(64), 7, 0.0))
             .await
             .unwrap();
         match read_message(&mut b).await.unwrap().unwrap() {
-            Message::Hello { peer: got, .. } => assert_eq!(got, peer),
+            Message::Version { peer: got, .. } => assert_eq!(got, peer),
             other => panic!("unexpected {other}"),
         }
         assert!(peer.is_valid_onion());

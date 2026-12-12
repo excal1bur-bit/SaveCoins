@@ -1,6 +1,6 @@
 [package]
 name = "savecoins"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "SaveCoins (SVC): a P-521/SHA-512 early-beta blockchain with Arti peer-to-peer sync"
 license = "MIT OR Apache-2.0"

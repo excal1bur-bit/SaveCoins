@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 
 use crate::core::chain::{Block, Chain, difficulty, difficulty_bits};
 use crate::core::tx::{self, Transaction, check_transfer};
-use crate::net::dht::{self, Dht};
 use crate::net::endpoint::PeerEndpoint;
 use crate::net::peers::PeerStore;
 use crate::net::protocol::{PROTOCOL_VERSION, PeerRecord, now};
@@ -40,12 +39,11 @@ const PUBLIC_GET: [&str; 7] = [
 ];
 /// Extra read-only endpoints unlocked by `--public-api` for payment wallets.
 /// They expose chain history and account balances but never node control.
-const PUBLIC_PAYMENT_GET: [&str; 7] = [
+const PUBLIC_PAYMENT_GET: [&str; 6] = [
     "/api/block",
     "/api/manifest",
     "/api/balance",
     "/api/activity",
-    "/api/health",
     "/api/help",
     "/api/template",
 ];
@@ -106,7 +104,6 @@ fn restrict_token_file(_path: &Path) -> Result<()> {
 pub struct RpcContext {
     pub chain: Arc<Mutex<Chain>>,
     pub peers: Arc<Mutex<PeerStore>>,
-    pub dht: Arc<Mutex<Dht>>,
     pub mempool: Arc<Mutex<Vec<Transaction>>>,
     pub onion: String,
     pub onion_port: u16,
@@ -129,7 +126,6 @@ impl RpcContext {
     pub fn new(
         chain: Arc<Mutex<Chain>>,
         peers: Arc<Mutex<PeerStore>>,
-        dht: Arc<Mutex<Dht>>,
         mempool: Arc<Mutex<Vec<Transaction>>>,
         onion: String,
         onion_port: u16,
@@ -138,7 +134,6 @@ impl RpcContext {
         Self {
             chain,
             peers,
-            dht,
             mempool,
             onion,
             onion_port,
@@ -458,7 +453,7 @@ fn route(
         ("GET", "/api/manifest") => Ok(json!(context.chain.lock().unwrap().manifest())),
         ("GET", "/api/peers") => peer_list_json(context.peers.lock().unwrap().records()),
         ("GET", "/api/identity") => identity_json(context),
-        ("GET", "/api/dht") => dht_json(context),
+
         ("GET", "/api/seeds") => seeds_json(context),
         ("GET", "/api/mempool") => mempool_json(context),
         ("GET", "/api/template") => template_json(context, query),
@@ -521,13 +516,6 @@ fn peer_list_json(records: Vec<PeerRecord>) -> Result<Value> {
 
 fn status_json(context: &RpcContext) -> Result<Value> {
     let self_record = self_record(context)?;
-    let miner = context
-        .dht
-        .lock()
-        .unwrap()
-        .get(&dht::key(&self_record))
-        .map(|record| record.miner_address.clone())
-        .unwrap_or_default();
     let chain = context.chain.lock().unwrap();
     Ok(json!({
         "network": tx::NETWORK,
@@ -547,8 +535,6 @@ fn status_json(context: &RpcContext) -> Result<Value> {
         "genesis": chain.blocks[0].hash_hex(),
         "pieces": chain.blocks.len(),
         "peers": context.peers.lock().unwrap().len(),
-        "dht": context.dht.lock().unwrap().len(),
-        "miner": miner,
         "fee_policy": "size_to_block_miner",
         "fee_rate_per_byte": tx::FEE_RATE_PER_BYTE,
         "max_supply": tx::MAX_SUPPLY,
@@ -567,19 +553,7 @@ fn identity_json(context: &RpcContext) -> Result<Value> {
         "transport": record.transport(),
         "clearnet": context.clearnet,
         "public_key": context.identity_public,
-        "dht_key": hex::encode(dht::key(&record)),
     }))
-}
-
-fn dht_json(context: &RpcContext) -> Result<Value> {
-    let dht = context.dht.lock().unwrap();
-    let mut records: Vec<PeerRecord> = dht.records.values().cloned().collect();
-    records.sort_by_key(|record| record.endpoint());
-    let records = records
-        .into_iter()
-        .map(|record| peer_json(&record))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(json!({ "k": dht.k(), "count": records.len(), "records": records }))
 }
 
 fn seeds_json(context: &RpcContext) -> Result<Value> {
@@ -1019,7 +993,6 @@ mod tests {
         let context = RpcContext::new(
             Arc::new(Mutex::new(Chain::new())),
             Arc::new(Mutex::new(PeerStore::new(None))),
-            Arc::new(Mutex::new(Dht::new(20))),
             Arc::new(Mutex::new(Vec::new())),
             format!("{}.onion", "a".repeat(56)),
             80,
@@ -1051,7 +1024,6 @@ mod tests {
         let context = RpcContext::new(
             Arc::new(Mutex::new(Chain::new())),
             Arc::new(Mutex::new(PeerStore::new(None))),
-            Arc::new(Mutex::new(Dht::new(20))),
             Arc::new(Mutex::new(Vec::new())),
             format!("{}.onion", "a".repeat(56)),
             80,
@@ -1126,7 +1098,6 @@ mod tests {
         let context = RpcContext::new(
             Arc::new(Mutex::new(Chain::new())),
             Arc::new(Mutex::new(PeerStore::new(None))),
-            Arc::new(Mutex::new(Dht::new(20))),
             Arc::new(Mutex::new(Vec::new())),
             format!("{}.onion", "a".repeat(56)),
             80,
