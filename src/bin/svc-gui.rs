@@ -40,7 +40,8 @@ const DEFAULT_WALLET_NAME: &str = "savings";
     about = "SaveCoins native GUI (connects to remote/public node by default; local node/mining only when using a local RPC)"
 )]
 struct GuiArgs {
-    /// RPC address of the node to connect to
+    /// RPC address(es) of node(s) to connect to (comma-separated for failover),
+    /// e.g. "https://node.savecoin.eu,http://127.0.0.1:9400"
     #[arg(long = "rpc", alias = "node", default_value = DEFAULT_PUBLIC_NODE)]
     node: String,
     /// RPC bearer token (default: read/create <data-dir>/rpc-token)

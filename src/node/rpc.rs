@@ -881,9 +881,36 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+fn normalize_base(address: &str) -> String {
+    let a = address.trim().trim_end_matches('/');
+    if a.starts_with("http://") || a.starts_with("https://") {
+        a.to_string()
+    } else {
+        format!("http://{a}")
+    }
+}
+
+/// Parse a comma/whitespace-separated list of RPC endpoints.
+pub fn parse_rpc_endpoints(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in input.split(|c: char| c == ',' || c.is_whitespace()) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let base = normalize_base(p);
+        if !out.contains(&base) {
+            out.push(base);
+        }
+    }
+    out
+}
+
 /// Synchronous HTTP/HTTPS client for the CLI binaries and the desktop GUI.
-/// A bare `host:port` uses HTTP; an explicit `http://` or `https://` scheme is
-/// honored, which lets the GUI and wallet reach the public payment node.
+/// Accepts a single endpoint or a comma/whitespace-separated list. On failure
+/// it fails over to the next endpoint. For GET requests it prefers a reachable
+/// endpoint; for mutating POSTs it tries endpoints in order and returns the
+/// first success.
 pub fn call(
     address: &str,
     token: &str,
@@ -891,14 +918,24 @@ pub fn call(
     path: &str,
     body: Option<&str>,
 ) -> Result<Value> {
-    let base = if address.starts_with("http://") || address.starts_with("https://") {
-        address.trim_end_matches('/').to_string()
-    } else {
-        format!("http://{}", address.trim_end_matches('/'))
-    };
+    let endpoints = parse_rpc_endpoints(address);
+    if endpoints.is_empty() {
+        bail!("no RPC endpoint configured");
+    }
+    let mut errors = Vec::new();
+    for base in &endpoints {
+        match call_one(base, token, method, path, body) {
+            Ok(v) => return Ok(v),
+            Err(e) => errors.push(format!("{base}: {e:#}")),
+        }
+    }
+    bail!("all RPC endpoints failed: {}", errors.join(" | "))
+}
+
+fn call_one(base: &str, token: &str, method: &str, path: &str, body: Option<&str>) -> Result<Value> {
     let url = format!("{base}{path}");
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
+        .timeout_connect(Duration::from_secs(8))
         .timeout(Duration::from_secs(30))
         .build();
     let mut request = agent.request(method, &url);
@@ -918,33 +955,58 @@ pub fn call(
             bail!("node returned {status}: {body}");
         }
         Err(ureq::Error::Transport(error)) => {
-            bail!("cannot reach node at {address}: {error}");
+            bail!("cannot reach node: {error}");
         }
     };
     let text = response.into_string()?;
     Ok(serde_json::from_str(&text)?)
 }
 
-/// Fetch the full chain export (JSON Lines) from a running node.
+/// Fetch the full chain export (JSON Lines) from a running node (with failover).
 ///
 /// The caller is responsible for validating the payload with
 /// [`crate::core::chain::Chain::load`] before trusting it.
 pub fn fetch_chain(address: &str) -> Result<String> {
-    let base = if address.starts_with("http://") || address.starts_with("https://") {
-        address.trim_end_matches('/').to_string()
-    } else {
-        format!("http://{}", address.trim_end_matches('/'))
-    };
-    let url = format!("{base}/api/chain");
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout(Duration::from_secs(300))
-        .build();
-    let response = agent
-        .get(&url)
-        .call()
-        .map_err(|error| anyhow!("cannot reach {url}: {error}"))?;
-    Ok(response.into_string()?)
+    let endpoints = parse_rpc_endpoints(address);
+    if endpoints.is_empty() {
+        bail!("no RPC endpoint configured");
+    }
+    let mut errors = Vec::new();
+    for base in &endpoints {
+        let url = format!("{base}/api/chain");
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(8))
+            .timeout(Duration::from_secs(300))
+            .build();
+        match agent.get(&url).call() {
+            Ok(response) => match response.into_string() {
+                Ok(text) => return Ok(text),
+                Err(e) => errors.push(format!("{base}: {e}")),
+            },
+            Err(e) => errors.push(format!("{base}: {e}")),
+        }
+    }
+    bail!("all RPC endpoints failed: {}", errors.join(" | "))
+}
+
+/// Best-effort: ask reachable endpoints for their known peers and return any
+/// additional `http://host:9411`-style candidates as RPC endpoints is not
+/// reliable (RPC ports differ). Instead return the active peer P2P endpoints
+/// for display/bootstrapping.
+pub fn discover_peers(address: &str, token: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(v) = call(address, token, "GET", "/api/peers", None) {
+        if let Some(arr) = v.as_array() {
+            for p in arr {
+                if let Some(ep) = p.get("endpoint").and_then(|x| x.as_str()) {
+                    if !out.contains(&ep.to_string()) {
+                        out.push(ep.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

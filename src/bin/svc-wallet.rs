@@ -12,7 +12,7 @@ use serde_json::Value;
 #[derive(Parser, Debug)]
 #[command(
     name = "svc-wallet",
-    about = "SaveCoins wallet (P-521 keys, no legacy import)"
+    about = "SaveCoins wallet (P-521 keys). --node accepts comma-separated RPC endpoints for failover."
 )]
 struct Args {
     /// Wallet directory

@@ -11,28 +11,24 @@ permissions:
 
 jobs:
   build-desktop:
-    name: desktop (${{ matrix.os }}-${{ matrix.arch }})
+    name: desktop (${{ matrix.pkg }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
-            arch: x86_64
             target: x86_64-unknown-linux-gnu
             bins: svc-node svc-wallet svc-miner svc-gui
             pkg: linux-x86_64
           - os: macos-14
-            arch: aarch64
             target: aarch64-apple-darwin
             bins: svc-node svc-wallet svc-miner svc-gui
             pkg: macos-aarch64
-          - os: macos-13
-            arch: x86_64
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             bins: svc-node svc-wallet svc-miner svc-gui
             pkg: macos-x86_64
           - os: windows-2022
-            arch: x86_64
             target: x86_64-pc-windows-msvc
             bins: svc-node svc-wallet svc-miner svc-gui
             pkg: windows-x86_64
@@ -84,17 +80,12 @@ jobs:
           java-version: "17"
       - uses: android-actions/setup-android@v3
       - name: Install SDK packages
-        run: sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
       - name: Build APK
         working-directory: android
         run: |
-          chmod +x gradlew || true
-          if [ -f gradlew ]; then ./gradlew assembleRelease || ./gradlew assembleDebug; else echo "No gradle wrapper; skipping"; fi
+          chmod +x ./gradlew
+          ./gradlew --no-daemon assembleDebug
       - name: Collect APK
         run: |
           mkdir -p dist
@@ -104,22 +95,23 @@ jobs:
         with:
           name: savecoins-android
           path: dist/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
 
   publish:
     name: publish release
     needs: [build-desktop, build-android]
     runs-on: ubuntu-24.04
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
       - name: List artifacts
-        run: find artifacts -type f -maxdepth 3
+        run: find artifacts -type f -maxdepth 4
       - name: Version
         id: ver
+        shell: bash
         run: |
           v=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
           echo "version=v${v}" >> "$GITHUB_OUTPUT"
@@ -131,6 +123,7 @@ jobs:
           draft: false
           prerelease: true
           generate_release_notes: true
+          make_latest: true
           files: |
             artifacts/**/savecoins-*.tar.gz
             artifacts/**/savecoins-*.zip

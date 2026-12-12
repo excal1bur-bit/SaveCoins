@@ -6,7 +6,8 @@ SaveCoins is a **consensus-based** network: every node validates blocks/transact
 
 - **P2P (consensus) layer:** nodes connect to peers over TCP (port `9411` by default), exchange signed peer addresses (`getaddr`/`addr` gossip), and sync blocks (`inv`/`getdata`/`block`). This is where consensus happens.
 - **RPC (wallet/client) layer:** wallets/GUI/miners talk to a node's HTTP JSON RPC (`127.0.0.1:9400` by default). A public node may expose only the safe payment API over HTTPS via a reverse proxy.
-- **GUI/Wallet sync:** the GUI/wallet does not do P2P itself; it reads chain/balance and submits signed txs through a node RPC. To be trust-minimized, run your own node (it syncs from peers by consensus) and point your wallet/GUI at it (`--rpc http://127.0.0.1:9400`). You can also point it at a public node (e.g. `https://node.savecoin.eu`) for convenience.
+- **GUI/Wallet sync:** the GUI/wallet does not do P2P itself; it reads chain/balance and submits signed txs through a node RPC. For convenience you can point them at a public node (e.g. `https://node.savecoin.eu`). For trust-minimized multi-peer consensus, run your own node (it gossips/syncs from peers) and point wallet/GUI at it (`--rpc http://127.0.0.1:9400`). 
+- **RPC failover:** `--rpc` / `--node` accepts comma-separated endpoints (tried in order with failover), e.g. `--rpc "http://127.0.0.1:9400,https://node.savecoin.eu"`. The wallet/GUI will fall back to the next reachable node.
 
 ## Quick Linux server setup (bootstrap from main node)
 
