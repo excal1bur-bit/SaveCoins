@@ -63,6 +63,15 @@ public final class NodeClient {
         return (JSONObject) request("POST", "/api/tx", transaction);
     }
 
+    public JSONObject template(String miner) throws Exception {
+        return (JSONObject) request("GET",
+                "/api/template?miner=" + URLEncoder.encode(miner, "UTF-8"), null);
+    }
+
+    public JSONObject submitBlock(JSONObject block) throws Exception {
+        return (JSONObject) request("POST", "/api/block", block);
+    }
+
     private Object request(String method, String path, JSONObject body) throws Exception {
         HttpURLConnection connection = (HttpURLConnection) new URL(baseUrl + path).openConnection();
         connection.setConnectTimeout(15_000);

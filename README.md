@@ -164,9 +164,12 @@ export ANDROID_HOME=/path/to/android-sdk
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The app defaults to `https://node.savecoin.eu`. Create a wallet, **export the JSON
-backup**, and test with a small amount. Exported backups use the same wallet
-version 3 JSON as `svc-wallet`, so the two clients can share a key.
+The app defaults to `https://node.savecoin.eu`. Create a wallet, **export the
+JSON backup**, and test with a small amount. **QR** shows the receive address,
+and **Scan recipient QR** in the Send card fills in a scanned address. **Start
+mining** mines blocks to the wallet through the public node and reports hashes
+and hash rate. Exported backups use the same wallet version 3 JSON as
+`svc-wallet`, so the two clients can share a key.
 
 The app needs a node started with `--public-api` behind HTTPS. See
 [`docs/ANDROID.md`](docs/ANDROID.md) for build, signing, backup and security
@@ -210,11 +213,13 @@ The window has five tabs:
   and an Add-peer field for onion or clearnet endpoints.
 - **Wallets** — local wallets with balances/nonces synced from the node,
   encrypted-wallet creation with password confirmation, an unlock prompt and
-  session lock, controls to add/change/remove a password, a Receive panel,
-  transaction history, a recipient picker and sign/broadcast transfers.
+  session lock, controls to add/change/remove a password, a Receive panel with
+  a scannable address QR, wallet export/import, transaction history, a
+  recipient picker and sign/broadcast transfers.
 - **Miner** — reward address, continuous auto-mining status with an on/off
   toggle, and optional manual batch buttons.
-- **Chain** — recent blocks and the live mempool.
+- **Chain** — recent blocks, the live mempool, and a **Download chain** control
+  that saves and validates a full JSONL backup (for example to a USB drive).
 
 Wallet keys stay inside the GUI process; only signed transactions go to the
 node. Encrypted wallets are unlocked with a masked password prompt; the decrypted
@@ -281,12 +286,12 @@ with `--address`.
 - Coinbase: exactly one per block; subsidy starts at 100 SVC, halves every 210,000 blocks, and is bound to the miner address and height.
 - Fees: Bitcoin-style size-based minimum (1 base unit per serialized byte); the node quotes it automatically and every included fee is credited to the block miner in addition to the subsidy.
 - Supply: hard cap of 42,000,000 SVC total, reached by the halving schedule; transaction fees only redistribute existing coins.
-- Fork choice: first valid chain with strictly more blocks wins.
+- Fork choice: the heaviest fully validated chain wins, measured by cumulative work with a deterministic tip-hash tie-break.
 - Full replay validation on startup; no trust in stored account state.
 
 ## Known limits
 
-- Early-beta consensus: no cumulative-work fork choice, no Sybil/Eclipse protection.
+- Early-beta consensus: no Sybil/Eclipse protection, and an attacker with majority hash power can reorganize the chain.
 - DHT records are signed by their own node key, but identity is still only as
   strong as the onion address; record spam is bounded by store size and hop limit.
 - The bundled seed roster is only a first-contact hint. Add independent peers

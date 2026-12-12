@@ -53,7 +53,7 @@
                 android:hint="@string/node_url_hint"
                 android:inputType="textUri"
                 android:maxLines="1"
-                android:text="https://savecoin.eu" />
+                android:text="https://node.savecoin.eu" />
 
             <EditText
                 android:id="@+id/nodeToken"
@@ -155,6 +155,13 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:text="Export" />
+
+                <Button
+                    android:id="@+id/showQr"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="QR" />
             </LinearLayout>
 
             <LinearLayout
@@ -197,6 +204,12 @@
                 android:inputType="textNoSuggestions"
                 android:maxLines="1" />
 
+            <Button
+                android:id="@+id/scanAddress"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Scan recipient QR" />
+
             <EditText
                 android:id="@+id/amount"
                 android:layout_width="match_parent"
@@ -210,6 +223,46 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="Sign and broadcast" />
+        </LinearLayout>
+
+        <TextView
+            style="@style/SectionTitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Mining" />
+
+        <LinearLayout style="@style/Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/miningText"
+                style="@style/Mono"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Not mining. Blocks are mined to this wallet through the node." />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/startMining"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Start mining" />
+
+                <Button
+                    android:id="@+id/stopMining"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:enabled="false"
+                    android:text="Stop" />
+            </LinearLayout>
         </LinearLayout>
 
         <TextView

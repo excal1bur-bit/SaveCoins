@@ -5,6 +5,9 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
@@ -13,16 +16,30 @@ import android.text.InputType;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.EncodeHintType;
+import com.google.zxing.WriterException;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel;
+import com.google.zxing.integration.android.IntentIntegrator;
+import com.google.zxing.integration.android.IntentResult;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.EnumMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -35,6 +52,8 @@ public final class MainActivity extends Activity {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicBoolean busy = new AtomicBoolean(false);
+    private final AtomicBoolean mining = new AtomicBoolean(false);
+    private volatile Thread miningThread;
 
     private WalletStore store;
     private SvcWallet wallet;
@@ -54,10 +73,13 @@ public final class MainActivity extends Activity {
     private TextView walletNonce;
     private TextView activityText;
     private TextView logText;
+    private TextView miningText;
     private Button refreshButton;
     private Button sendButton;
     private Button copyButton;
     private Button exportButton;
+    private Button startMiningButton;
+    private Button stopMiningButton;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -93,10 +115,13 @@ public final class MainActivity extends Activity {
         walletNonce = findViewById(R.id.walletNonce);
         activityText = findViewById(R.id.activityText);
         logText = findViewById(R.id.logText);
+        miningText = findViewById(R.id.miningText);
         refreshButton = findViewById(R.id.refresh);
         sendButton = findViewById(R.id.send);
         copyButton = findViewById(R.id.copyAddress);
         exportButton = findViewById(R.id.exportWallet);
+        startMiningButton = findViewById(R.id.startMining);
+        stopMiningButton = findViewById(R.id.stopMining);
 
         findViewById(R.id.saveSettings).setOnClickListener(view -> {
             applySettings(true);
@@ -111,6 +136,10 @@ public final class MainActivity extends Activity {
         copyButton.setOnClickListener(view -> copyAddress());
         exportButton.setOnClickListener(view -> showExportDialog());
         sendButton.setOnClickListener(view -> confirmSend());
+        findViewById(R.id.showQr).setOnClickListener(view -> showAddressQr());
+        findViewById(R.id.scanAddress).setOnClickListener(view -> scanAddress());
+        startMiningButton.setOnClickListener(view -> startMining());
+        stopMiningButton.setOnClickListener(view -> stopMining());
     }
 
     private void applySettings(boolean announce) {
@@ -137,6 +166,7 @@ public final class MainActivity extends Activity {
             copyButton.setEnabled(false);
             exportButton.setEnabled(false);
             sendButton.setEnabled(false);
+            startMiningButton.setEnabled(false);
             return;
         }
         walletName.setText(wallet.getName() + " · P-521");
@@ -146,6 +176,7 @@ public final class MainActivity extends Activity {
         copyButton.setEnabled(true);
         exportButton.setEnabled(true);
         sendButton.setEnabled(true);
+        startMiningButton.setEnabled(!mining.get());
     }
 
     private void refreshAll() {
@@ -363,6 +394,297 @@ public final class MainActivity extends Activity {
     private void copyText(String label, String value) {
         ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         clipboard.setPrimaryClip(ClipData.newPlainText(label, value));
+    }
+
+    private void showAddressQr() {
+        if (wallet == null) {
+            toast("No wallet yet");
+            return;
+        }
+        final String address = wallet.getAddress();
+        try {
+            Map<EncodeHintType, Object> hints = new EnumMap<>(EncodeHintType.class);
+            hints.put(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M);
+            hints.put(EncodeHintType.MARGIN, 1);
+            BitMatrix matrix = new QRCodeWriter().encode(
+                    address, BarcodeFormat.QR_CODE, 720, 720, hints);
+            Bitmap bitmap = Bitmap.createBitmap(matrix.getWidth(), matrix.getHeight(),
+                    Bitmap.Config.ARGB_8888);
+            for (int y = 0; y < matrix.getHeight(); y++) {
+                for (int x = 0; x < matrix.getWidth(); x++) {
+                    bitmap.setPixel(x, y, matrix.get(x, y) ? Color.BLACK : Color.WHITE);
+                }
+            }
+            ImageView image = new ImageView(this);
+            image.setImageBitmap(bitmap);
+            image.setAdjustViewBounds(true);
+            image.setPadding(24, 24, 24, 24);
+            new AlertDialog.Builder(this)
+                    .setTitle("Receive SVC")
+                    .setMessage(address)
+                    .setView(image)
+                    .setPositiveButton("Copy address", (dialog, which) -> {
+                        copyText("SaveCoins address", address);
+                        toast("Address copied");
+                    })
+                    .setNegativeButton("Close", null)
+                    .show();
+        } catch (WriterException error) {
+            log("qr: " + error.getMessage());
+            toast("Could not draw the QR code");
+        }
+    }
+
+    private void scanAddress() {
+        new IntentIntegrator(this)
+                .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+                .setPrompt("Scan a SaveCoins address")
+                .setBeepEnabled(false)
+                .setOrientationLocked(false)
+                .initiateScan();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        IntentResult result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data);
+        if (result == null) {
+            super.onActivityResult(requestCode, resultCode, data);
+            return;
+        }
+        String contents = result.getContents();
+        if (contents == null) {
+            return;
+        }
+        String address = normalizeScannedAddress(contents);
+        if (address == null) {
+            toast("That QR code does not contain a SaveCoins address");
+            return;
+        }
+        ((EditText) findViewById(R.id.toAddress)).setText(address);
+        toast("Recipient scanned");
+    }
+
+    private static String normalizeScannedAddress(String contents) {
+        String value = contents.trim();
+        int colon = value.indexOf(':');
+        if (colon > 0 && colon < 16) {
+            value = value.substring(colon + 1);
+        }
+        if (value.startsWith("//")) {
+            value = value.substring(2);
+        }
+        int query = value.indexOf('?');
+        if (query >= 0) {
+            value = value.substring(0, query);
+        }
+        value = value.trim().toLowerCase(Locale.ROOT);
+        return SvcWallet.isValidAddress(value) ? value : null;
+    }
+
+    private void startMining() {
+        if (wallet == null) {
+            toast("Create or import a wallet first");
+            return;
+        }
+        if (!mining.compareAndSet(false, true)) {
+            return;
+        }
+        applySettings(false);
+        final String url = nodeUrl;
+        final String token = nodeToken;
+        final String miner = wallet.getAddress();
+        startMiningButton.setEnabled(false);
+        stopMiningButton.setEnabled(true);
+        miningText.setText("Fetching a mining template …");
+        Thread thread = new Thread(() -> mineLoop(url, token, miner), "svc-miner");
+        miningThread = thread;
+        thread.start();
+        log("mining to " + miner);
+    }
+
+    private void stopMining() {
+        mining.set(false);
+        stopMiningButton.setEnabled(false);
+        miningText.setText("Stopping after the current hash …");
+    }
+
+    /** Fetch a template, search nonces, submit the block, and repeat. */
+    private void mineLoop(String url, String token, String miner) {
+        long totalHashes = 0;
+        try {
+            while (mining.get()) {
+                NodeClient client = new NodeClient(url, token);
+                JSONObject template;
+                try {
+                    template = client.template(miner);
+                } catch (Exception error) {
+                    main.post(() -> {
+                        miningText.setText("Waiting for the node: " + error.getMessage());
+                        log("mining template: " + error.getMessage());
+                    });
+                    if (!sleepWhileMining(3000)) {
+                        break;
+                    }
+                    continue;
+                }
+                long index = template.getLong("index");
+                byte[] target = hexBytes(template.getString("target"));
+                byte[] prefix = canonicalBlockPrefix(template).getBytes(StandardCharsets.UTF_8);
+                byte[] buffer = new byte[prefix.length + 20];
+                System.arraycopy(prefix, 0, buffer, 0, prefix.length);
+                MessageDigest digest = MessageDigest.getInstance("SHA-512");
+                long nonce = 0;
+                long roundHashes = 0;
+                long roundStart = System.currentTimeMillis();
+
+                boolean found = false;
+                while (mining.get()) {
+                    int length = prefix.length + writeDecimal(buffer, prefix.length, nonce);
+                    digest.update(buffer, 0, length);
+                    byte[] hash = digest.digest();
+                    roundHashes++;
+                    if (isAtOrBelow(hash, target)) {
+                        template.put("nonce", nonce);
+                        found = true;
+                        break;
+                    }
+                    nonce++;
+                    if ((roundHashes & 0x1fff) == 0) {
+                        long elapsed = Math.max(1, System.currentTimeMillis() - roundStart);
+                        long hashes = totalHashes + roundHashes;
+                        long rate = roundHashes * 1000L / elapsed;
+                        main.post(() -> miningText.setText("Mining block #" + index
+                                + "\n" + hashes + " hashes · " + rate + " H/s"));
+                    }
+                }
+                if (!found) {
+                    break;
+                }
+                totalHashes += roundHashes;
+                final long minedHashes = totalHashes;
+                main.post(() -> miningText.setText("Block #" + index + " found, submitting …"));
+                try {
+                    client.submitBlock(template);
+                    main.post(() -> {
+                        miningText.setText("Mined block #" + index + "\n"
+                                + minedHashes + " hashes total");
+                        log("mined block #" + index);
+                        refreshAll();
+                    });
+                } catch (Exception error) {
+                    main.post(() -> log("block submit: " + error.getMessage()));
+                    if (!sleepWhileMining(1500)) {
+                        break;
+                    }
+                }
+            }
+        } catch (Exception error) {
+            main.post(() -> {
+                miningText.setText("Mining failed: " + error.getMessage());
+                log("mining: " + error.getMessage());
+            });
+        } finally {
+            main.post(() -> {
+                mining.set(false);
+                startMiningButton.setEnabled(wallet != null);
+                stopMiningButton.setEnabled(false);
+                if (miningText.getText().toString().startsWith("Stopping")) {
+                    miningText.setText("Mining stopped.");
+                }
+            });
+        }
+    }
+
+    private boolean sleepWhileMining(long millis) {
+        long deadline = System.currentTimeMillis() + millis;
+        while (mining.get() && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException error) {
+                return false;
+            }
+        }
+        return mining.get();
+    }
+
+    /** Everything before the nonce in `Block::canonical`. */
+    private static String canonicalBlockPrefix(JSONObject block) {
+        JSONArray txs = block.optJSONArray("transactions");
+        StringBuilder txids = new StringBuilder();
+        if (txs != null) {
+            for (int i = 0; i < txs.length(); i++) {
+                JSONObject tx = txs.optJSONObject(i);
+                if (tx == null) {
+                    continue;
+                }
+                if (txids.length() > 0) {
+                    txids.append(',');
+                }
+                txids.append(transactionId(tx));
+            }
+        }
+        return "SVC-BLOCK-v2|" + block.optLong("index")
+                + "|" + block.optString("previous_hash")
+                + "|" + block.optLong("timestamp")
+                + "|" + block.optString("target")
+                + "|" + block.optString("miner")
+                + "|" + txids + "|";
+    }
+
+    private static String transactionId(JSONObject tx) {
+        String canonical = SvcWallet.NETWORK + "|" + tx.optString("from")
+                + "|" + tx.optString("to")
+                + "|" + tx.optLong("amount")
+                + "|" + tx.optLong("fee")
+                + "|" + tx.optLong("nonce")
+                + "|" + tx.optLong("timestamp")
+                + "|" + tx.optString("public_key");
+        return SvcWallet.hex(SvcWallet.sha512(canonical.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /** Big-endian unsigned comparison: PoW accepts `hash <= target`. */
+    private static boolean isAtOrBelow(byte[] hash, byte[] target) {
+        if (hash.length != target.length) {
+            return false;
+        }
+        for (int i = 0; i < hash.length; i++) {
+            int left = hash[i] & 0xff;
+            int right = target[i] & 0xff;
+            if (left != right) {
+                return left < right;
+            }
+        }
+        return true;
+    }
+
+    private static byte[] hexBytes(String hex) {
+        if (hex == null || hex.length() % 2 != 0) {
+            throw new IllegalArgumentException("invalid hex");
+        }
+        byte[] bytes = new byte[hex.length() / 2];
+        for (int i = 0; i < bytes.length; i++) {
+            bytes[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        }
+        return bytes;
+    }
+
+    private static int writeDecimal(byte[] buffer, int offset, long value) {
+        if (value == 0) {
+            buffer[offset] = '0';
+            return 1;
+        }
+        long remaining = value;
+        int digits = 0;
+        while (remaining > 0) {
+            digits++;
+            remaining /= 10;
+        }
+        remaining = value;
+        for (int i = offset + digits - 1; i >= offset; i--) {
+            buffer[i] = (byte) ('0' + (remaining % 10));
+            remaining /= 10;
+        }
+        return digits;
     }
 
     private void showExportDialog() {

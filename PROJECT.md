@@ -105,8 +105,8 @@ and backup flow is in [`docs/ANDROID.md`](docs/ANDROID.md).
 
 ## Not yet solved
 
-Early-beta consensus has no cumulative-work fork choice, no Sybil/Eclipse
-defense and no audited cryptography. Wallet encryption, signature
+Early-beta consensus has no Sybil/Eclipse defense and no audited
+cryptography. Wallet encryption, signature
 canonicalization and token auth are local hardening, not a security audit. A
 joining node needs one peer invitation out of band.
 

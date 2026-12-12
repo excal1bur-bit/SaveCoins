@@ -60,6 +60,11 @@ impl Wallet {
         &self.file.name
     }
 
+    /// Path of the on-disk JSON file for this wallet.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn is_encrypted(&self) -> bool {
         self.file.secret.is_none()
     }
@@ -233,6 +238,69 @@ impl Wallet {
         key.verify_prehash(&message_prehash(message), &signature)?;
         address_from_public_key(public_key)
     }
+}
+
+/// Read and structurally validate a wallet JSON file without needing its
+/// password. Encrypted wallets are checked for a valid public key/address pair;
+/// pass `password` to `import_file` when you also want to verify the secret.
+pub fn read_wallet_file(path: &Path) -> Result<WalletFile> {
+    let contents =
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let file: WalletFile = serde_json::from_str(&contents).context("invalid wallet file")?;
+    if file.version != WALLET_VERSION {
+        bail!("unsupported wallet version");
+    }
+    let public_key = VerifyingKey::from_sec1_bytes(&hex::decode(&file.public_key)?)
+        .context("invalid public key")?;
+    let derived =
+        address_from_public_key(&hex::encode(public_key.to_encoded_point(true).as_bytes()))?;
+    if derived != file.address {
+        bail!("wallet file is inconsistent");
+    }
+    if file.secret.is_none() && file.encrypted.is_none() {
+        bail!("wallet has no key material");
+    }
+    if let Some(secret) = &file.secret {
+        let key = SigningKey::from_slice(&hex::decode(secret)?).context("invalid private key")?;
+        let secret_public = hex::encode(VerifyingKey::from(&key).to_encoded_point(true).as_bytes());
+        if secret_public != file.public_key {
+            bail!("wallet file is inconsistent");
+        }
+    }
+    Ok(file)
+}
+
+/// Copy a wallet JSON file into `directory`, optionally renaming it.
+///
+/// This is the "flash drive" import path: the source file is validated first
+/// and existing wallets are never overwritten unless `force` is set.
+pub fn import_file(
+    directory: &Path,
+    source: &Path,
+    name: Option<&str>,
+    password: Option<&str>,
+    force: bool,
+) -> Result<WalletFile> {
+    let mut file = read_wallet_file(source)?;
+    let name = name.unwrap_or(&file.name).trim().to_string();
+    let target = Wallet::wallet_path(directory, &name)?;
+    if target.exists() && !force {
+        bail!("wallet '{name}' already exists; pass --force to overwrite");
+    }
+    if let Some(blob) = &file.encrypted
+        && let Some(password) = password
+    {
+        let secret = decrypt_secret(blob, password)?;
+        let key = SigningKey::from_slice(&hex::decode(&secret)?).context("invalid private key")?;
+        let derived = hex::encode(VerifyingKey::from(&key).to_encoded_point(true).as_bytes());
+        if derived != file.public_key {
+            bail!("wallet file is inconsistent");
+        }
+    }
+    file.name = name;
+    fs::create_dir_all(directory)?;
+    fs::write(&target, serde_json::to_string_pretty(&file)?)?;
+    Ok(file)
 }
 
 fn message_prehash(message: &str) -> [u8; 64] {

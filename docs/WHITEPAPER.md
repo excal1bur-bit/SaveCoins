@@ -1,7 +1,7 @@
 # SaveCoins: A Tor-Native and Clearnet Testnet Cash System
 
 **Version 0.2 — 27 November 2026**  
-**Network:** `svc-v2` · **Protocol:** 3 · **Status:** experimental testnet
+**Network:** `svc-v2` · **Protocol:** 4 · **Status:** experimental testnet
 
 ## Abstract
 
@@ -219,11 +219,19 @@ new_target = min(new_target, pow_limit)
 ```
 
 `pow_limit` is the easiest target (`2^504 - 1`, equivalent to 8 leading zero
-bits). There is no upper limit: as hashpower grows, the target keeps shrinking
-and the equivalent difficulty keeps rising. This mirrors Bitcoin's retarget
-rule, with a much shorter interval because SaveCoins targets one-minute blocks
-and a young chain must converge quickly. The 42,000,000 SVC supply cap is
-independent of difficulty; it is enforced by the coinbase subsidy schedule.
+bits). As in Bitcoin, difficulty moves in both directions: when blocks arrive
+faster than 60 seconds the target shrinks; when they arrive slower it grows
+again, but never beyond `pow_limit`. A difficulty decrease after a burst of
+hash power is therefore normal protocol behaviour, not a reset. There is no
+artificial ceiling on difficulty; the equivalent difficulty keeps rising as
+hash power grows. This mirrors Bitcoin's retarget rule, with a much shorter
+interval because SaveCoins targets one-minute blocks and a young chain must
+converge quickly. The 42,000,000 SVC supply cap is independent of difficulty;
+it is enforced by the coinbase subsidy schedule.
+
+Proof of work is the Bitcoin predicate `H(block) <= target` over the full
+512-bit SHA-512 digest, not a search for an all-zero hash. The displayed
+leading-zero-bit count is only a human-readable summary of the target.
 
 ### 4.3 State transition
 
@@ -261,23 +269,42 @@ fn apply_transfer(
 
 ### 4.4 Fork choice
 
-The current testnet uses a simple longest-chain rule: a candidate chain
-replaces the local chain only if it is strictly longer and fully valid.
+Fork choice follows Bitcoin's heaviest-chain rule. Each block contributes
+`2^512 / (target + 1)` units of work; a node compares the sum over the whole
+candidate chain with its own accumulated work. A candidate replaces the local
+chain only when it is heavier, or when equal-work chains of the same length are
+broken deterministically by the lower tip hash. Before switching, the node
+replays every candidate block from genesis through the normal consensus checks,
+so a peer cannot buy a reorganisation with an invalid or fabricated manifest.
+Transactions confirmed only on the abandoned branch return to the mempool.
 
 ```rust
 // src/core/chain.rs (abridged)
 pub fn replace(&mut self, blocks: Vec<Block>, now: u64) -> Result<bool> {
-    if blocks.len() <= self.blocks.len() { return Ok(false); }
+    let candidate_work: f64 = blocks.iter().map(|b| Self::work(&b.target)).sum();
+    let local_work = self.total_work();
+    let tie_break = blocks.len() == self.blocks.len()
+        && blocks.last().map(Block::hash) < self.blocks.last().map(Block::hash);
+    if !(candidate_work > local_work || (candidate_work == local_work && tie_break)) {
+        return Ok(false);
+    }
     let mut candidate = Self::new();
-    for block in blocks { candidate.push(block, now, false)?; }
+    if blocks.first().map(Block::hash) != Some(candidate.blocks[0].hash()) {
+        bail!("candidate chain does not share our genesis block");
+    }
+    for block in blocks.into_iter().skip(1) {
+        candidate.push(block, now, false)?;
+    }
+    candidate.store = self.store.clone();
     *self = candidate;
+    self.save_all()?;
     Ok(true)
 }
 ```
 
-This is sufficient for a small testnet but is not a production rule: it compares
-block count rather than accumulated work. A cumulative-work fork rule is listed
-in the launch roadmap.
+This is Bitcoin's heaviest-chain rule adapted to SHA-512 targets. The equal-work
+tie-break is deterministic so two honest nodes that mined at the same height
+converge after exchanging manifests.
 
 ---
 
@@ -442,15 +469,25 @@ literally zero contacts cannot be discovered.
 ## 8. Block and transaction propagation
 
 The peer protocol carries messages including `Hello`, `Peers`, `DhtPut`,
-`DhtGet`, `Have`, `Request`, `Piece`, `Tx`, and `Mempool`. A joining node
-compares manifests, requests missing block indices, and verifies each piece.
+`DhtGet`, `Have`, `GetManifest`, `Manifest`, `Request`, `Piece`, `Tx`, and
+`Mempool`. A joining node compares manifests, requests missing block indices,
+and verifies each piece.
 
 ```text
-A Manifest lists one hash per block (one "piece") plus a Merkle infohash.
-Have(height, hashes) advertises a tip.
+A Manifest lists one hash per block (one "piece"), a Merkle infohash and the
+chain's cumulative work.
+Have(height, hashes, work) advertises a tip without paying for a full manifest.
+GetManifest asks a neighbour to publish its current manifest.
 Request(index) asks for one block.
 Piece(index, data) carries base64 JSON of a block.
 ```
+
+Every node also re-announces its tip once a minute. This anti-entropy step heals
+nodes that missed a broadcast or were temporarily partitioned: a lagging peer
+requests the manifest, compares work, downloads only the divergent suffix and
+validates the result before adopting it. Block broadcasts prune confirmed
+transactions from the mempool; a reorganisation restores transactions from the
+abandoned branch when they are still valid.
 
 A `Tx` is validated and broadcast immediately. A mempool snapshot in the
 handshake covers peers that were offline when the transaction was submitted.
@@ -466,6 +503,14 @@ The local JSON RPC is the boundary between the node and user-facing tools:
 | GET | `/api/template?miner=…` | unsigned mining template |
 | POST | `/api/tx` | broadcast a signed transfer |
 | POST | `/api/block` | submit a mined block |
+| GET | `/api/chain?from=0` | full chain as JSON Lines, matching `chain.jsonl` |
+
+`GET /api/chain` serves the same one-block-per-line format as the on-disk
+ledger, so an operator can keep an off-site copy and restore it like a file from
+a flash drive. `svc-node fetch-chain` downloads the response, replays every
+block through consensus validation and only then replaces the destination file.
+Wallets have a matching `svc-wallet export` / `svc-wallet import` pair, and the
+desktop GUI exposes the same backup controls.
 
 ---
 
@@ -538,11 +583,11 @@ therefore discouraged.
 
 ### Consensus attacks
 
-The prototype has no cumulative-work fork choice, no Sybil resistance, and no
-median-past-time rule. Difficulty now retargets with Bitcoin's ratio rule and
-has no ceiling, but an attacker with sufficient hash power can still reorganize
-the chain. These are acceptable testnet limitations but blocking issues for a
-live network.
+The prototype has no Sybil resistance or median-past-time rule, and peer
+identities are cheap to generate. The heaviest-chain rule and Bitcoin-style
+retargeting are implemented, but an attacker with a majority of hash power can
+still reorganize the chain. These are acceptable testnet limitations but
+blocking issues for a live network.
 
 ### Economic centralization
 
@@ -558,10 +603,9 @@ in the earliest miners.
 1. **Fee-rate priority.** Add fee-rate ordering and mempool eviction so
    higher-fee independent transactions can be prioritized, with a GUI preset
    for economy/normal/priority.
-2. **Cumulative-work fork choice.** Replace block count with accumulated proof
-   of work so the heaviest chain, not merely the longest, wins.
-3. **Miner telemetry.** Extend the new Miner tab with hash rate, accepted/stale
-   blocks, lifetime fees earned, CPU throttle, and a cancel button for batches.
+2. **Miner telemetry.** Extend the desktop Miner tab with accepted/stale block
+   history, lifetime fees earned and a CPU throttle; the Android miner already
+   shows hashes, hash rate and submits each block as it is found.
 4. **Seed resilience.** Recruit multiple independent seed operators and add
    GUI management of the default roster.
 5. **Light clients.** Add header sync and Merkle proofs so wallets need not
@@ -576,10 +620,12 @@ in the earliest miners.
 ## 12. Conclusion
 
 SaveCoins demonstrates a compact electronic cash testnet with onion and
-clearnet transports, signed distributed peer discovery, torrent-style block
-sync, account-based transfers, automatic miner-paid fees, and a GUI with a
-dedicated Miner tab. `svc-v2` has no premine or preset allocation; coins are
-created only by proof-of-work mining and issuance stops at 42,000,000 SVC.
+clearnet transports, signed distributed peer discovery, Bitcoin-style
+heaviest-chain fork choice and target retargeting, torrent-style block sync,
+account-based transfers, automatic miner-paid fees, QR address sharing, and
+desktop and Android wallets that can mine. `svc-v2` has no premine or preset
+allocation; coins are created only by proof-of-work mining and issuance stops at
+42,000,000 SVC.
 
 The system is usable as a research and development network. It is not yet a
 production currency. The remaining work is mostly in consensus hardening,

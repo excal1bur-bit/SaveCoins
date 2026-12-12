@@ -29,11 +29,12 @@ const MAX_MEMPOOL: usize = 4096;
 /// `--public-api` is enabled. Wallets normally send one transaction at a time.
 const PUBLIC_TX_PER_MINUTE: u32 = 30;
 /// Read-only endpoints that are always public.
-const PUBLIC_GET: [&str; 6] = [
+const PUBLIC_GET: [&str; 7] = [
     "/api/health",
     "/api/status",
     "/api/tip",
     "/api/blocks",
+    "/api/chain",
     "/api/peers",
     "/api/mempool",
 ];
@@ -462,6 +463,16 @@ fn route(
         ("GET", "/api/mempool") => mempool_json(context),
         ("GET", "/api/template") => template_json(context, query),
         ("GET", "/api/blocks") => blocks_json(context, query),
+        ("GET", "/api/chain") => {
+            return match chain_jsonl(context, query) {
+                Ok(payload) => (200, "application/x-ndjson; charset=utf-8", payload),
+                Err(error) => (
+                    400,
+                    "application/json",
+                    json!({ "error": error.to_string() }).to_string(),
+                ),
+            };
+        }
         ("GET", "/api/block") => block_json(context, query),
         ("GET", "/api/balance") => balance_json(context, query),
         ("GET", "/api/activity") => activity_json(context, query),
@@ -655,6 +666,23 @@ fn block_json(context: &RpcContext, query: &str) -> Result<Value> {
     let chain = context.chain.lock().unwrap();
     let block = chain.block(index).ok_or_else(|| anyhow!("unknown block"))?;
     Ok(json!(block))
+}
+
+/// Export the canonical chain as JSON Lines, one block per line.
+///
+/// The output matches the on-disk `chain.jsonl` format exactly, so a backup can
+/// be validated by replaying it and then dropped into a fresh data directory.
+fn chain_jsonl(context: &RpcContext, query: &str) -> Result<String> {
+    let from: usize = query_param(query, "from")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let chain = context.chain.lock().unwrap();
+    let mut payload = String::new();
+    for block in chain.blocks.iter().skip(from) {
+        payload.push_str(&serde_json::to_string(block)?);
+        payload.push('\n');
+    }
+    Ok(payload)
 }
 
 /// Next usable nonce for an address: after the highest pending nonce, not just
@@ -861,6 +889,7 @@ fn help_json() -> Value {
         "endpoints": [
             "GET /api/health", "GET /api/status", "GET /api/tip", "GET /api/manifest",
             "GET /api/blocks?from=0&count=50", "GET /api/block?index=1",
+            "GET /api/chain?from=0 (full chain as JSONL; drop the response into <data-dir>/chain.jsonl)",
             "GET /api/peers", "GET /api/identity", "GET /api/dht", "GET /api/seeds",
             "GET /api/mempool", "GET /api/balance?address=svc1… (balance, nonce, pending_nonce, fee_policy, fee_rate_per_byte)",
             "GET /api/activity?address=svc1…,svc1…",
@@ -920,6 +949,28 @@ pub fn call(
     };
     let text = response.into_string()?;
     Ok(serde_json::from_str(&text)?)
+}
+
+/// Fetch the full chain export (JSON Lines) from a running node.
+///
+/// The caller is responsible for validating the payload with
+/// [`crate::core::chain::Chain::load`] before trusting it.
+pub fn fetch_chain(address: &str) -> Result<String> {
+    let base = if address.starts_with("http://") || address.starts_with("https://") {
+        address.trim_end_matches('/').to_string()
+    } else {
+        format!("http://{}", address.trim_end_matches('/'))
+    };
+    let url = format!("{base}/api/chain");
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout(Duration::from_secs(300))
+        .build();
+    let response = agent
+        .get(&url)
+        .call()
+        .map_err(|error| anyhow!("cannot reach {url}: {error}"))?;
+    Ok(response.into_string()?)
 }
 
 #[cfg(test)]
@@ -988,10 +1039,35 @@ mod tests {
         assert!(!requires_token(false, "GET", "/api/health"));
         assert!(!requires_token(false, "GET", "/api/status"));
         assert!(!requires_token(false, "GET", "/api/mempool"));
+        assert!(!requires_token(false, "GET", "/api/chain"));
         assert!(requires_token(false, "GET", "/api/balance"));
         assert!(requires_token(false, "POST", "/api/tx"));
         assert!(requires_token(false, "POST", "/api/peers"));
         assert!(!requires_token(false, "GET", "/app.js"));
+    }
+
+    #[test]
+    fn chain_export_is_jsonl_matching_the_stored_chain() {
+        let context = RpcContext::new(
+            Arc::new(Mutex::new(Chain::new())),
+            Arc::new(Mutex::new(PeerStore::new(None))),
+            Arc::new(Mutex::new(Dht::new(20))),
+            Arc::new(Mutex::new(Vec::new())),
+            format!("{}.onion", "a".repeat(56)),
+            80,
+            "key".into(),
+        );
+        let (status, content_type, body) = route(&context, "GET", "/api/chain", "", &[]);
+        assert_eq!(status, 200);
+        assert!(content_type.starts_with("application/x-ndjson"));
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let block: Block = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(block, Chain::genesis());
+        // `from` skips already-known blocks.
+        let (status, _, body) = route(&context, "GET", "/api/chain", "from=1", &[]);
+        assert_eq!(status, 200);
+        assert!(body.is_empty());
     }
 
     #[test]

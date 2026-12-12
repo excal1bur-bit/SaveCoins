@@ -182,10 +182,27 @@ pub struct NodeState {
     pub connections: Mutex<HashMap<String, mpsc::UnboundedSender<Message>>>,
     /// Manifest advertised by each connected peer (keyed like `connections`).
     manifests: Mutex<HashMap<String, Manifest>>,
+    /// Divergent suffix downloads, one per connection.
+    forks: Mutex<HashMap<String, ForkPull>>,
     connecting: Mutex<HashSet<String>>,
     target_height: AtomicU64,
     max_peers: usize,
     next_connection: AtomicU64,
+}
+
+/// A contiguous download of a peer's blocks starting at the first point where
+/// its chain differs from ours. The buffered suffix replaces our tip only after
+/// the full candidate passes `Chain::replace` validation.
+#[derive(Clone, Debug)]
+struct ForkPull {
+    from: u64,
+    blocks: Vec<Block>,
+}
+
+impl ForkPull {
+    fn next(&self) -> u64 {
+        self.from + self.blocks.len() as u64
+    }
 }
 
 impl NodeState {
@@ -360,6 +377,7 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         local_extra_peers: Mutex::new(local_extra_peers),
         connections: Mutex::new(HashMap::new()),
         manifests: Mutex::new(HashMap::new()),
+        forks: Mutex::new(HashMap::new()),
         connecting: Mutex::new(HashSet::new()),
         target_height: AtomicU64::new(chain.lock().unwrap().height()),
         max_peers: config.max_peers,
@@ -711,18 +729,44 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     })?;
                     continue;
                 }
+                if !manifest.is_consistent() {
+                    sender.send(Message::Error {
+                        message: "inconsistent manifest".into(),
+                    })?;
+                    continue;
+                }
                 state
                     .manifests
                     .lock()
                     .unwrap()
                     .insert(key.clone(), manifest.clone());
                 state.note_height(manifest.height);
-                request_missing(state, sender)?;
+                sync_from_peer(state, key, &manifest, sender)?;
             }
-            Message::Have { height, hashes } => {
+            Message::GetManifest => {
+                sender.send(Message::Manifest(state.chain.lock().unwrap().manifest()))?;
+            }
+            Message::Have {
+                height,
+                hashes,
+                work,
+            } => {
                 state.note_height(height);
-                request_missing(state, sender)?;
-                let _ = hashes;
+                let tip = hashes.first().map(String::as_str);
+                if have_is_better(state, height, work, tip) {
+                    let cached = state.manifests.lock().unwrap().get(key).cloned();
+                    let usable = cached.as_ref().is_some_and(|manifest| {
+                        manifest.is_consistent()
+                            && manifest.height >= height
+                            && (work <= 0.0 || manifest.work >= work)
+                    });
+                    match (usable, cached) {
+                        (true, Some(manifest)) => {
+                            sync_from_peer(state, key, &manifest, sender)?;
+                        }
+                        _ => sender.send(Message::GetManifest)?,
+                    }
+                }
             }
             Message::Request { index } => match state.chain.lock().unwrap().piece(index) {
                 Some(data) => sender.send(Message::Piece {
@@ -748,22 +792,87 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                         continue;
                     }
                 };
-                // Torrent-style check: the piece must match the hash list the
-                // sender advertised in its manifest, not just our local chain.
-                let manifest_ok = {
-                    let manifests = state.manifests.lock().unwrap();
-                    match manifests.get(key) {
-                        Some(manifest) => manifest
-                            .pieces
-                            .get(index as usize)
-                            .is_some_and(|hash| *hash == block.hash()),
-                        None => true,
-                    }
-                };
-                if !manifest_ok {
+                // Torrent-style check: when the sender's manifest covers this
+                // index, the piece must match its advertised hash. A stale
+                // manifest simply omits the new tip; full block validation
+                // below is still the security boundary.
+                let manifest = state.manifests.lock().unwrap().get(key).cloned();
+                if let Some(manifest) = &manifest
+                    && let Some(expected) = manifest.pieces.get(index as usize)
+                    && *expected != block.hash()
+                {
                     tracing::debug!("piece {index} rejected: hash is not in peer manifest");
+                    state.forks.lock().unwrap().remove(key);
                     continue;
                 }
+
+                // While a divergent suffix is being downloaded, buffer pieces
+                // in order and replace the chain only after the full candidate
+                // validates.
+                enum ForkStep {
+                    Request(u64),
+                    Finish(ForkPull),
+                }
+                let step = {
+                    let mut forks = state.forks.lock().unwrap();
+                    match forks.get_mut(key) {
+                        None => None,
+                        Some(pull) => {
+                            let expected = pull.next();
+                            if index != expected {
+                                Some(ForkStep::Request(expected))
+                            } else {
+                                pull.blocks.push(block.clone());
+                                let next = pull.next();
+                                let target = manifest.as_ref().map(|m| m.height).unwrap_or(0);
+                                if next > target {
+                                    Some(ForkStep::Finish(forks.remove(key).expect("fork pull")))
+                                } else {
+                                    Some(ForkStep::Request(next))
+                                }
+                            }
+                        }
+                    }
+                };
+                match step {
+                    Some(ForkStep::Request(next)) => {
+                        sender.send(Message::Request { index: next })?;
+                        continue;
+                    }
+                    Some(ForkStep::Finish(pull)) => {
+                        let mut chain = state.chain.lock().unwrap();
+                        if pull.from as usize > chain.blocks.len() {
+                            drop(chain);
+                            tracing::debug!("fork pull starts beyond local chain");
+                            continue;
+                        }
+                        let mut candidate = chain.blocks[..pull.from as usize].to_vec();
+                        candidate.extend(pull.blocks);
+                        let old = chain.blocks.clone();
+                        let accepted = match chain.replace(candidate, now()) {
+                            Ok(accepted) => accepted,
+                            Err(error) => {
+                                drop(chain);
+                                tracing::debug!("peer chain failed validation: {error:#}");
+                                continue;
+                            }
+                        };
+                        drop(chain);
+                        if accepted {
+                            tracing::info!(
+                                "reorganized to heavier chain at height {}",
+                                state.chain.lock().unwrap().height()
+                            );
+                            reconcile_mempool(state, &old);
+                            on_chain_replaced(state);
+                        } else {
+                            tracing::debug!("peer chain was not heavier; discarded");
+                        }
+                        continue;
+                    }
+                    None => {}
+                }
+
                 let added = {
                     let mut chain = state.chain.lock().unwrap();
                     chain.add_piece(index, &bytes, now())
@@ -808,6 +917,86 @@ fn request_missing(state: &NodeState, sender: &mpsc::UnboundedSender<Message>) -
     Ok(())
 }
 
+/// First index where the peer's manifest differs from our chain, when its
+/// advertised chain is better by cumulative work. Returns the shared prefix
+/// length for a chain that simply extends ours.
+fn fork_start(chain: &Chain, manifest: &Manifest) -> Option<u64> {
+    if manifest.genesis != chain.blocks[0].hash() || !manifest.is_consistent() {
+        return None;
+    }
+    let local_work = chain.total_work();
+    let better = manifest.work > local_work
+        || manifest.height > chain.height()
+        || (manifest.height == chain.height() && manifest.tip < chain.tip().hash());
+    if !better {
+        return None;
+    }
+    let shared = (chain.height() as usize + 1).min(manifest.pieces.len());
+    for index in 0..shared {
+        if manifest.pieces[index] != chain.blocks[index].hash() {
+            return Some(index as u64);
+        }
+    }
+    Some(shared as u64)
+}
+
+/// Whether a tip announcement claims a chain we should examine.
+fn have_is_better(state: &NodeState, height: u64, work: f64, tip: Option<&str>) -> bool {
+    let chain = state.chain.lock().unwrap();
+    height > chain.height()
+        || (work.is_finite() && work > chain.total_work())
+        || (height == chain.height() && tip.is_some_and(|tip| tip != chain.tip().hash_hex()))
+}
+
+/// Ask a peer for the next block, or start/renew a divergent-suffix download.
+fn sync_from_peer(
+    state: &Arc<NodeState>,
+    key: &str,
+    manifest: &Manifest,
+    sender: &mpsc::UnboundedSender<Message>,
+) -> Result<()> {
+    let (start, local_height) = {
+        let chain = state.chain.lock().unwrap();
+        (fork_start(&chain, manifest), chain.height())
+    };
+    let Some(start) = start else {
+        state.forks.lock().unwrap().remove(key);
+        return Ok(());
+    };
+    if start > local_height {
+        state.forks.lock().unwrap().remove(key);
+        if start == local_height + 1 {
+            sender.send(Message::Request { index: start })?;
+        }
+        return Ok(());
+    }
+    let mut forks = state.forks.lock().unwrap();
+    let restart = match forks.get(key) {
+        Some(pull) => {
+            pull.from != start
+                || pull.blocks.iter().enumerate().any(|(offset, block)| {
+                    manifest.pieces.get(pull.from as usize + offset).copied() != Some(block.hash())
+                })
+        }
+        None => true,
+    };
+    if restart {
+        forks.insert(
+            key.to_string(),
+            ForkPull {
+                from: start,
+                blocks: Vec::new(),
+            },
+        );
+    }
+    let next = forks.get(key).map(ForkPull::next).unwrap_or(start);
+    drop(forks);
+    if next <= manifest.height {
+        sender.send(Message::Request { index: next })?;
+    }
+    Ok(())
+}
+
 fn accept_tx(state: &NodeState, tx: &Transaction) -> bool {
     if check_transfer(tx).is_err() {
         return false;
@@ -826,9 +1015,56 @@ fn accept_tx(state: &NodeState, tx: &Transaction) -> bool {
     true
 }
 
-fn on_new_block(state: &NodeState, block: &Block) {
+/// Remove transactions confirmed by a new block and put transactions from an
+/// abandoned fork back into the mempool so they can be mined again.
+fn reconcile_mempool(state: &NodeState, old_blocks: &[Block]) {
+    let (included, accounts) = {
+        let chain = state.chain.lock().unwrap();
+        let included: HashSet<Hash> = chain
+            .blocks
+            .iter()
+            .flat_map(|block| block.transactions.iter().map(Transaction::id))
+            .collect();
+        (included, chain.accounts.clone())
+    };
+    let mut restored = Vec::new();
+    {
+        let mut mempool = state.mempool.lock().unwrap();
+        mempool.retain(|tx| !included.contains(&tx.id()));
+        for block in old_blocks {
+            for tx in &block.transactions {
+                if tx.is_coinbase()
+                    || included.contains(&tx.id())
+                    || mempool.iter().any(|existing| existing.id() == tx.id())
+                    || mempool.len() >= MAX_MEMPOOL
+                    || check_transfer(tx).is_err()
+                {
+                    continue;
+                }
+                let Some(account) = accounts.get(&tx.from) else {
+                    continue;
+                };
+                if tx.nonce == account.nonce && account.balance >= tx.amount.saturating_add(tx.fee)
+                {
+                    mempool.push(tx.clone());
+                    restored.push(tx.clone());
+                }
+            }
+        }
+    }
+    for tx in restored {
+        broadcast(state, Message::Tx(tx), None);
+    }
+}
+
+/// Advertise our current tip without paying for a full manifest on every
+/// block. Peers request the manifest only when the tip is ahead of them.
+fn announce_tip(state: &NodeState) {
     state.update_local_peer();
-    state.note_height(block.index);
+    let (height, tip, work) = {
+        let chain = state.chain.lock().unwrap();
+        (chain.height(), chain.tip().hash_hex(), chain.total_work())
+    };
     broadcast(
         state,
         Message::Peers {
@@ -837,18 +1073,12 @@ fn on_new_block(state: &NodeState, block: &Block) {
         },
         None,
     );
-    // Send the new manifest before the announcement: receivers validate pieces
-    // against the sender's manifest, which would otherwise remain stale.
-    broadcast(
-        state,
-        Message::Manifest(state.chain.lock().unwrap().manifest()),
-        None,
-    );
     broadcast(
         state,
         Message::Have {
-            height: block.index,
-            hashes: vec![block.hash_hex()],
+            height,
+            hashes: vec![tip],
+            work,
         },
         None,
     );
@@ -860,6 +1090,21 @@ fn on_new_block(state: &NodeState, block: &Block) {
         },
         None,
     );
+}
+
+fn on_new_block(state: &NodeState, block: &Block) {
+    state.mempool.lock().unwrap().retain(|tx| {
+        !block
+            .transactions
+            .iter()
+            .any(|included| included.id() == tx.id())
+    });
+    state.note_height(block.index);
+    announce_tip(state);
+}
+
+fn on_chain_replaced(state: &NodeState) {
+    announce_tip(state);
 }
 
 /// Bounded snapshot of the peer roster for periodic sharing with neighbors.
@@ -969,6 +1214,24 @@ async fn maintenance(state: Arc<NodeState>) {
             }
         }
         state.update_local_peer();
+        // Anti-entropy: once a minute, re-announce our tip. Reliable tip
+        // delivery is what heals nodes that missed a block broadcast or were
+        // partitioned; a lagging neighbour then asks for the manifest.
+        if tick % 12 == 0 {
+            let (height, tip, work) = {
+                let chain = state.chain.lock().unwrap();
+                (chain.height(), chain.tip().hash_hex(), chain.total_work())
+            };
+            broadcast(
+                &state,
+                Message::Have {
+                    height,
+                    hashes: vec![tip],
+                    work,
+                },
+                None,
+            );
+        }
         // Share the whole known roster, not just our own record, so every
         // connected peer learns the creator hint and any peers we discovered.
         broadcast(
@@ -1077,6 +1340,7 @@ mod tests {
             local_extra_peers: Mutex::new(Vec::new()),
             connections: Mutex::new(HashMap::new()),
             manifests: Mutex::new(HashMap::new()),
+            forks: Mutex::new(HashMap::new()),
             connecting: Mutex::new(HashSet::new()),
             target_height: AtomicU64::new(0),
             max_peers: 24,
@@ -1128,7 +1392,7 @@ mod tests {
     }
 
     #[test]
-    fn new_block_broadcasts_updated_manifest() {
+    fn new_block_announces_the_new_tip() {
         let state = test_state("a");
         let template = {
             let chain = state.chain.lock().unwrap();
@@ -1152,16 +1416,15 @@ mod tests {
             .insert("peer".into(), sender);
         on_new_block(&state, &outcome.block);
 
-        let mut manifest = None;
+        let mut announcement = None;
         while let Ok(message) = receiver.try_recv() {
-            if let Message::Manifest(advertised) = message {
-                manifest = Some(advertised);
+            if let Message::Have { height, work, .. } = message {
+                announcement = Some((height, work));
             }
         }
-        assert_eq!(
-            manifest.expect("no manifest was broadcast").height,
-            outcome.block.index
-        );
+        let (height, work) = announcement.expect("no Have was broadcast");
+        assert_eq!(height, outcome.block.index);
+        assert_eq!(work, state.chain.lock().unwrap().total_work());
     }
 
     #[tokio::test]
@@ -1220,6 +1483,60 @@ mod tests {
                 .get(&dht::key(&a.local_peer.lock().unwrap().clone()))
                 .is_some()
         );
+        task_a.abort();
+        task_b.abort();
+    }
+
+    fn mine_blocks(state: &Arc<NodeState>, count: usize, offset: u64) {
+        for _ in 0..count {
+            let template = {
+                let chain = state.chain.lock().unwrap();
+                chain
+                    .template(&chain.tip().miner.clone(), &[], now() + offset)
+                    .unwrap()
+            };
+            let outcome = mine(template, Arc::new(AtomicBool::new(false))).unwrap();
+            state
+                .chain
+                .lock()
+                .unwrap()
+                .push(outcome.block, now(), false)
+                .unwrap();
+        }
+        state.update_local_peer();
+        let height = state.chain.lock().unwrap().height();
+        state.note_height(height);
+    }
+
+    #[tokio::test]
+    async fn equal_height_forks_converge_to_the_same_tip() {
+        let (a_stream, b_stream) = tokio::io::duplex(1024 * 1024);
+        let a = test_state("a");
+        let b = test_state("b");
+        mine_blocks(&a, 2, 0);
+        mine_blocks(&b, 2, 1);
+        assert_ne!(
+            a.chain.lock().unwrap().tip().hash(),
+            b.chain.lock().unwrap().tip().hash()
+        );
+
+        let task_a = tokio::spawn(handle_connection(a.clone(), a_stream, None));
+        let task_b = tokio::spawn(handle_connection(b.clone(), b_stream, None));
+
+        let converged = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let tip_a = a.chain.lock().unwrap().tip().hash();
+                let tip_b = b.chain.lock().unwrap().tip().hash();
+                if tip_a == tip_b {
+                    return tip_a;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("forks did not converge");
+        assert_eq!(converged, a.chain.lock().unwrap().tip().hash());
+        assert_eq!(converged, b.chain.lock().unwrap().tip().hash());
         task_a.abort();
         task_b.abort();
     }

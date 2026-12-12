@@ -17,12 +17,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use eframe::egui;
+use savecoins::core::chain::Chain;
 use savecoins::core::tx::{Transaction, auto_fee, is_valid_address};
 use savecoins::miner;
 use savecoins::net::protocol::now;
-use savecoins::node::rpc::{call, resolve_rpc_token};
+use savecoins::node::rpc::{call, fetch_chain, resolve_rpc_token};
 use savecoins::node::service::DEFAULT_CLEARNET_PORT;
-use savecoins::wallet::{Wallet, format_amount, parse_amount};
+use savecoins::wallet::{Wallet, format_amount, import_file, parse_amount};
 use serde_json::{Value, json};
 
 const TABS: [&str; 5] = ["Overview", "Network", "Wallets", "Miner", "Chain"];
@@ -141,6 +142,9 @@ struct App {
     peer_input: String,
     contacts: Vec<Contact>,
     contact_name: String,
+    backup_path: String,
+    import_path: String,
+    chain_path: String,
 }
 
 fn default_wallet_dir() -> PathBuf {
@@ -230,6 +234,28 @@ fn strip_ansi(line: &str) -> String {
         }
     }
     clean
+}
+
+/// Download a chain export and validate it by replaying every block. The
+/// destination is only replaced after validation succeeds.
+fn download_chain_to(rpc: &str, out: &Path) -> Result<(usize, u64)> {
+    let payload = fetch_chain(rpc)?;
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = out.with_extension("jsonl.tmp");
+    fs::write(&temporary, payload.as_bytes())?;
+    let (blocks, height) = match Chain::load(&temporary) {
+        Ok(chain) => (chain.blocks.len(), chain.height()),
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(error).context("downloaded chain failed validation");
+        }
+    };
+    fs::rename(&temporary, out)?;
+    Ok((blocks, height))
 }
 
 /// Named or unnamed recipients saved after a successful send.
@@ -506,6 +532,9 @@ impl App {
             peer_input: String::new(),
             contacts,
             contact_name: String::new(),
+            backup_path: String::new(),
+            import_path: String::new(),
+            chain_path: String::new(),
         }
     }
 
@@ -798,6 +827,95 @@ impl App {
             Err(error) => self.notify(format!("Could not add peer: {error}")),
         }
         self.next_poll = Instant::now();
+    }
+
+    fn export_wallet(&mut self, name: &str) {
+        let source = self.wallet_dir.join(format!("{name}.json"));
+        let raw = self.backup_path.trim();
+        let default_dir = self
+            .wallet_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.wallet_dir.clone());
+        let requested = if raw.is_empty() {
+            default_dir.join(format!("{name}.svc-wallet"))
+        } else {
+            PathBuf::from(raw)
+        };
+        let out = if requested.is_dir() {
+            requested.join(format!("{name}.svc-wallet"))
+        } else {
+            requested
+        };
+        let result = (|| -> Result<()> {
+            if !source.exists() {
+                bail!("wallet file not found: {}", source.display());
+            }
+            if out == source {
+                bail!("choose a destination other than the live wallet file");
+            }
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&source, &out)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.notify(format!("Backed up {name} to {}", out.display()));
+                self.backup_path.clear();
+            }
+            Err(error) => self.notify(format!("Backup failed: {error:#}")),
+        }
+    }
+
+    fn import_wallet(&mut self) {
+        let raw = self.import_path.trim().to_string();
+        if raw.is_empty() {
+            self.notify("Enter the path of a wallet backup to import");
+            return;
+        }
+        match import_file(&self.wallet_dir, Path::new(&raw), None, None, false) {
+            Ok(file) => {
+                let name = file.name.clone();
+                let address = file.address.clone();
+                self.import_path.clear();
+                self.refresh_wallets();
+                self.selected = Some(name.clone());
+                self.notify(format!("Imported {name}: {address}"));
+            }
+            Err(error) => self.notify(format!("Import failed: {error:#}")),
+        }
+    }
+
+    fn download_chain(&mut self) {
+        let raw = self.chain_path.trim();
+        let default_dir = self
+            .wallet_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.wallet_dir.clone());
+        let out = if raw.is_empty() {
+            default_dir.join(format!("chain-{}.jsonl", now()))
+        } else {
+            PathBuf::from(raw)
+        };
+        let rpc = self.rpc.clone();
+        let notice = self.notice.clone();
+        let path = out.clone();
+        self.notify(format!("Downloading chain to {}…", path.display()));
+        thread::spawn(move || {
+            let outcome = download_chain_to(&rpc, &path);
+            *notice.lock().unwrap() = match outcome {
+                Ok((blocks, height)) => format!(
+                    "Chain backup: {blocks} blocks (height {height}) saved to {}",
+                    path.display()
+                ),
+                Err(error) => format!("Chain backup failed: {error:#}"),
+            };
+        });
     }
 
     fn create_wallet(&mut self) {
@@ -1495,6 +1613,47 @@ impl App {
         let Some(selected) = self.selected.clone() else {
             return;
         };
+        ui.separator();
+        ui.heading("Backup and restore");
+        ui.label(
+            "Export the selected wallet file for a USB drive. The file is the key; the server never holds it.",
+        );
+        ui.horizontal(|ui| {
+            ui.label("wallet file");
+            ui.add_sized(
+                [380.0, 20.0],
+                egui::TextEdit::singleline(&mut self.backup_path)
+                    .hint_text("destination path (blank = next to the wallet folder)"),
+            );
+            if ui.button("Export wallet").clicked() {
+                self.export_wallet(&selected);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("import");
+            ui.add_sized(
+                [380.0, 20.0],
+                egui::TextEdit::singleline(&mut self.import_path)
+                    .hint_text("path to a wallet backup (.json or .svc-wallet)"),
+            );
+            if ui.button("Import wallet").clicked() {
+                self.import_wallet();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("chain file");
+            ui.add_sized(
+                [380.0, 20.0],
+                egui::TextEdit::singleline(&mut self.chain_path)
+                    .hint_text("destination chain.jsonl (blank = next to the wallet folder)"),
+            );
+            if ui.button("Download chain").clicked() {
+                self.download_chain();
+            }
+        });
+        ui.small(
+            "A chain backup is replayed and verified block by block before it is saved. Wallet files stay local.",
+        );
         let account = array(&snapshot.accounts)
             .iter()
             .find(|account| field(account, "name") == selected.as_str());
@@ -1623,6 +1782,40 @@ impl App {
                 ui.ctx().copy_text(uri);
             }
             ui.small("Share this address so another wallet can send to you.");
+        });
+        ui.collapsing("Show QR code", |ui| {
+            let code = match qrcode::QrCode::new(wallet.address().as_bytes()) {
+                Ok(code) => code,
+                Err(error) => {
+                    ui.colored_label(egui::Color32::RED, format!("QR error: {error}"));
+                    return;
+                }
+            };
+            let modules = code.width();
+            let colors = code.to_colors();
+            let scale = 4.0;
+            // One quiet-zone module on each side keeps phone cameras happy.
+            let side = (modules as f32 + 2.0) * scale;
+            let (response, painter) =
+                ui.allocate_painter(egui::vec2(side, side), egui::Sense::hover());
+            painter.rect_filled(response.rect, 0.0, egui::Color32::WHITE);
+            for y in 0..modules {
+                for x in 0..modules {
+                    if colors[y * modules + x] == qrcode::Color::Dark {
+                        let origin = response.rect.min
+                            + egui::vec2((x as f32 + 1.0) * scale, (y as f32 + 1.0) * scale);
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(origin, egui::vec2(scale, scale)),
+                            0.0,
+                            egui::Color32::BLACK,
+                        );
+                    }
+                }
+            }
+            ui.small(format!(
+                "{} modules · scan with the Android wallet's recipient scanner.",
+                modules
+            ));
         });
         if account.is_none() {
             ui.label("Syncing wallet with node…");

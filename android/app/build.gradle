@@ -44,4 +44,7 @@ dependencies {
     // P-521 (secp521r1) ECDSA. Android's platform provider is not consistent
     // across devices, so the wallet ships its own curve implementation.
     implementation 'org.bouncycastle:bcprov-jdk15to18:1.78.1'
+    // Camera scanning uses the embedded ZXing capture activity. The core
+    // artifact also renders the receive-address QR code.
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
 }

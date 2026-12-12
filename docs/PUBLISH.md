@@ -11,10 +11,10 @@ than inviting peers.
 
 ## Part 1 — Protocol publication todo
 
-- [x] Write a versioned wire/RPC spec (`docs/PROTOCOL.md`, protocol v3).
+- [x] Write a versioned wire/RPC spec (`docs/PROTOCOL.md`, protocol v4).
 - [x] Document architecture and threat model basics (`ARCHITECTURE.md`).
 - [x] Add an MIT license so others may implement and cite the protocol.
-- [ ] Freeze protocol v3 into `docs/SPEC-v3.md` with:
+- [ ] Freeze protocol v4 into `docs/SPEC-v4.md` with:
   - semantic version, date, and a changelog from the retired testnet;
   - canonical test vectors: peer-record signature, transaction id/signature,
     block hash, Merkle infohash, manifest encoding;
@@ -56,9 +56,9 @@ been an independent audit. There is nothing to speculate on yet.
 
 ### Consensus and chain safety
 
-- Replace block-count fork choice with **cumulative work**; add timestamp
-  validation (median-past-time). Bitcoin-style 4x difficulty retargeting is
-  already implemented and has no upper difficulty cap.
+- Add median-past-time timestamp validation and signed checkpoints for fast
+  joins. Cumulative-work fork choice and Bitcoin-style 4x bidirectional
+  retargeting are already implemented.
 - Separate network ids/genesis checksums so test and future live chains cannot
   be mixed; add signed checkpoints or weak subjectivity for fast join.
 - Freeze and review the emission schedule, supply cap and fee rules. `svc-v2`
@@ -106,15 +106,15 @@ been an independent audit. There is nothing to speculate on yet.
 
 - [x] Native Android wallet with local P-521 signing, Android Keystore
   sealing, wallet v3 export/import, balance/nonce/activity and send/receive UI.
-- [x] `--public-api` payment allowlist: chain reads plus rate-limited
-  `POST /api/tx`, with block/peer/template/identity/DHT/seed control still
-  token-only.
+- [x] `--public-api` payment allowlist: chain reads, mining templates and
+  block submission plus rate-limited `POST /api/tx`; peer/identity/DHT/seed
+  control stays token-only.
 - [x] Deployment walkthrough for DNS, TLS, reverse proxy, systemd, firewall,
   mining and backups (`docs/DEPLOY_PUBLIC_NODE.md`).
 - [ ] Produce a release-signed APK with a documented, reproducible build and a
   published SHA-256 checksum. Do not ship the debug key.
-- [ ] Add QR receive/scan, an address book, multi-account support and optional
-  offline signing.
+- [x] QR receive/scan and on-device mining.
+- [ ] Add an address book, multi-account support and optional offline signing.
 - [ ] Replace node-trusted reads with header/Merkle-proof verification (SPV), or
   query several independent nodes and compare.
 - [ ] Add an edge rate limit and abuse monitoring for the public payment API;

@@ -191,7 +191,7 @@ pub enum ChainError {
 }
 
 /// Torrent-style description of the chain: one piece per block.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Manifest {
     #[serde(with = "hash_hex")]
     pub genesis: Hash,
@@ -202,6 +202,11 @@ pub struct Manifest {
     pub pieces: Vec<Hash>,
     #[serde(with = "hash_hex")]
     pub infohash: Hash,
+    /// Cumulative proof of work advertised by this chain. It lets peers see
+    /// that a shorter chain can still be heavier. Receivers recompute it while
+    /// validating blocks before switching chains.
+    #[serde(default)]
+    pub work: f64,
 }
 
 impl Manifest {
@@ -213,6 +218,7 @@ impl Manifest {
             height: chain.height(),
             infohash: merkle_root(&pieces),
             pieces,
+            work: chain.total_work(),
         }
     }
 
@@ -222,6 +228,18 @@ impl Manifest {
             .iter()
             .position(|piece| piece == hash)
             .map(|i| i as u64)
+    }
+
+    /// Reject malformed manifests before they can steer a download. The work
+    /// figure is advisory; a peer may only compare it, never trust a block on
+    /// its word.
+    pub fn is_consistent(&self) -> bool {
+        self.pieces.len() as u64 == self.height.saturating_add(1)
+            && self.pieces.first() == Some(&self.genesis)
+            && self.pieces.last() == Some(&self.tip)
+            && merkle_root(&self.pieces) == self.infohash
+            && self.work.is_finite()
+            && self.work >= 0.0
     }
 }
 
@@ -289,6 +307,28 @@ impl Chain {
 
     pub fn manifest(&self) -> Manifest {
         Manifest::from_chain(self)
+    }
+
+    /// Expected number of hashes needed to find one block at `target`.
+    ///
+    /// Bitcoin compares accumulated work rather than block count. Using `f64`
+    /// is enough here: one additional block contributes roughly `2^504` work to
+    /// sums around `10^157`, far above the ~15 significant digits available.
+    pub fn work(target: &Hash) -> f64 {
+        let target = target_to_f64(target);
+        if target <= 0.0 {
+            0.0
+        } else {
+            2f64.powi(512) / (target + 1.0)
+        }
+    }
+
+    /// Cumulative proof of work of every block in this chain.
+    pub fn total_work(&self) -> f64 {
+        self.blocks
+            .iter()
+            .map(|block| Self::work(&block.target))
+            .sum()
     }
 
     /// Proof-of-work target for the *next* block.
@@ -382,13 +422,22 @@ impl Chain {
         Ok(())
     }
 
-    /// Replace our chain with a longer valid chain (fork choice: most blocks).
+    /// Replace our chain with a heavier valid chain (Bitcoin-style fork
+    /// choice). Equal-work forks are broken deterministically by the lower tip
+    /// hash so two nodes cannot remain split at the same height.
     pub fn replace(&mut self, blocks: Vec<Block>, now: u64) -> Result<bool> {
-        if blocks.len() <= self.blocks.len() {
+        let candidate_work: f64 = blocks.iter().map(|block| Self::work(&block.target)).sum();
+        let local_work = self.total_work();
+        let tie_break = blocks.len() == self.blocks.len()
+            && blocks.last().map(Block::hash) < self.blocks.last().map(Block::hash);
+        if !(candidate_work > local_work || (candidate_work == local_work && tie_break)) {
             return Ok(false);
         }
         let mut candidate = Self::new();
-        for block in blocks {
+        if blocks.first().map(Block::hash) != Some(candidate.blocks[0].hash()) {
+            bail!("candidate chain does not share our genesis block");
+        }
+        for block in blocks.into_iter().skip(1) {
             candidate.push(block, now, false)?;
         }
         candidate.store = self.store.clone();
@@ -682,6 +731,41 @@ mod tests {
         // Two fast 10-block intervals, each limited to a 4x increase.
         assert_eq!(difficulty_bits(&chain.tip().target), 12);
         assert_eq!(difficulty_bits(&chain.expected_target()), 12);
+    }
+
+    #[test]
+    fn replace_switches_to_a_heavier_divergent_chain() {
+        let mut local = Chain::new();
+        let first = local
+            .template(&genesis_address(), &[], GENESIS_TIMESTAMP + 1)
+            .unwrap();
+        local
+            .push(mine(first), GENESIS_TIMESTAMP + 1, false)
+            .unwrap();
+
+        let mut heavier = Chain::new();
+        for offset in 1..=2 {
+            let timestamp = GENESIS_TIMESTAMP + 10 + offset;
+            let block = heavier
+                .template(&genesis_address(), &[], timestamp)
+                .unwrap();
+            heavier.push(mine(block), timestamp, false).unwrap();
+        }
+
+        assert!(
+            local
+                .replace(heavier.blocks.clone(), GENESIS_TIMESTAMP + 20)
+                .unwrap()
+        );
+        assert_eq!(local.tip().hash(), heavier.tip().hash());
+
+        // The abandoned one-block branch cannot replace the heavier chain.
+        let old = Chain::new();
+        assert!(
+            !local
+                .replace(old.blocks.clone(), GENESIS_TIMESTAMP + 20)
+                .unwrap()
+        );
     }
 
     #[test]

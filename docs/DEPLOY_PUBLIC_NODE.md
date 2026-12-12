@@ -294,7 +294,7 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    location ~ ^/api/(health|status|tip|manifest|blocks|balance|activity|help|mempool|peers|template)$ {
+    location ~ ^/api/(health|status|tip|manifest|blocks|chain|balance|activity|help|mempool|peers|template)$ {
         limit_req zone=svc_read burst=40 nodelay;
         proxy_pass http://127.0.0.1:9500;
         proxy_set_header Host $host;
@@ -320,15 +320,16 @@ second layer.
 From a machine that is not the server:
 
 ```bash
-curl -fsS https://savecoin.eu/api/health
-curl -fsS https://savecoin.eu/api/status
-curl -fsS "https://savecoin.eu/api/blocks?from=0&count=3"
-curl -fsS "https://savecoin.eu/api/template?miner=svc1…"
+curl -fsS https://node.savecoin.eu/api/health
+curl -fsS https://node.savecoin.eu/api/status
+curl -fsS "https://node.savecoin.eu/api/blocks?from=0&count=3"
+curl -fsS "https://node.savecoin.eu/api/template?miner=svc1…"
+curl -fsS --max-time 60 https://node.savecoin.eu/api/chain -o /tmp/chain.jsonl
 ```
 
 Expected:
 
-- `network` is `svc-v2`, `protocol` is `3`.
+- `network` is `svc-v2`, `protocol` is `4`.
 - `height` grows after a miner submits blocks.
 - The template endpoint returns a candidate block for permissionless mining.
 - `POST /api/tx` returns `{"ok":true,"id":"..."}` for a correctly signed
@@ -339,15 +340,21 @@ Expected:
 Check the P2P listener from another host:
 
 ```bash
-nc -vz savecoin.eu 9411
+nc -vz node.savecoin.eu 9411
 ```
 
 Then start a second node and bootstrap from the public one:
 
 ```bash
 svc-node --data-dir data/peer --rpc 127.0.0.1:9401 \
-  --bootstrap savecoin.eu:9411 --no-default-seeds
+  --bootstrap node.savecoin.eu:9411 --no-default-seeds
 ```
+
+The two nodes stay in sync automatically. Each one advertises its tip every
+minute, compares cumulative work, downloads any divergent suffix, and validates
+the candidate from genesis before switching to a heavier chain. Give a second
+node its own data directory, RPC port and P2P port; never share a data
+directory between processes.
 
 ## 9. Mining and receiving funds
 
@@ -407,9 +414,14 @@ Build and install the app from `android/` (see
 
 1. The app defaults to `https://node.savecoin.eu`; press **Save** to keep it.
 2. Press **New wallet**, then **Export** and store the JSON offline.
-3. Copy the address and mine or transfer a small test amount to it.
-4. Press **Refresh** and confirm the balance and nonce.
-5. Send a small test payment and wait for a miner to confirm it.
+3. Press **QR** to show your receive address; the sender can scan it from the
+   Send card with **Scan recipient QR**.
+4. Copy the address and mine or transfer a small test amount to it.
+5. Press **Refresh** and confirm the balance and nonce.
+6. Press **Start mining** to mine directly to the wallet address; **Stop** ends
+   the loop after the current hash. The miner shows hashes and hash rate and
+   submits each block it finds.
+7. Send a small test payment and wait for a miner to confirm it.
 
 The app signs transactions locally with a P-521 key sealed by the Android
 Keystore. The node only ever receives the signed transaction.
@@ -423,10 +435,40 @@ Back up at least:
 - Any wallet JSON and its passphrase, stored offline.
 - `chain.jsonl` if you want a fast restore; otherwise a new node can re-sync.
 
+The public node also exposes the chain as a backup stream:
+
+```bash
+# Download, validate and save a chain copy (can target a USB drive)
+svc-node fetch-chain --node https://node.savecoin.eu --out /media/usb/chain.jsonl
+
+# Restore by stopping the node and copying the validated file into place
+sudo systemctl stop savecoins-miner savecoins-node
+sudo -u savecoins cp /media/usb/chain.jsonl /var/lib/savecoins/chain.jsonl
+sudo systemctl start savecoins-node savecoins-miner
+```
+
+`GET /api/chain` writes one full block per line, matching `chain.jsonl`
+exactly. `svc-node fetch-chain` replays every block through consensus checks
+before replacing the destination, so a partial or corrupted download is
+rejected. Use `?from=N` to resume an interrupted copy.
+
+Wallet backups use the same flash-drive model:
+
+```bash
+svc-wallet --wallet-dir /var/lib/savecoins/wallet export \
+  --name treasury --out /media/usb/treasury.svc-wallet
+svc-wallet --wallet-dir /var/lib/savecoins/wallet import \
+  --file /media/usb/treasury.svc-wallet
+```
+
+The GUI exposes equivalent **Download chain**, **Export wallet** and
+**Import wallet** controls. An encrypted wallet keeps its password; store the
+passphrase separately from the backup file.
+
 Useful checks:
 
 ```bash
-curl -fsS https://savecoin.eu/api/health
+curl -fsS https://node.savecoin.eu/api/health
 sudo journalctl -u savecoins-node --since '1 hour ago'
 sudo systemctl status savecoins-node savecoins-miner caddy
 ```

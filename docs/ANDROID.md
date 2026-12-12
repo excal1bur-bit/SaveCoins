@@ -124,9 +124,15 @@ The release APK is under `android/app/build/outputs/apk/release/`.
 3. Press **Export** and store the JSON offline. The key is sealed with an
    Android Keystore AES-256-GCM key; uninstalling the app or wiping the device
    destroys that key. Without an export, the funds are unrecoverable.
-4. Copy the address, mine or receive a small test amount, then press
-   **Refresh**.
-5. Send a small test transfer. The app signs locally, asks for confirmation,
+4. Press **QR** to display the receive address as a scannable code, or
+   **Copy address**. The sender can scan it with **Scan recipient QR** in the
+   Send card.
+5. Mine or receive a small test amount, then press **Refresh**.
+6. Press **Start mining** to mine blocks directly to the wallet address. The
+   miner fetches a template, searches nonces with SHA-512, submits every block
+   it finds and shows the running hash count and rate. **Stop** ends the loop
+   after the current hash. Mining uses the phone CPU and will warm the device.
+7. Send a small test transfer. The app signs locally, asks for confirmation,
    and posts the signed transaction to `/api/tx`.
 
 To migrate from the Rust CLI, paste a wallet v3 JSON file or the 132-hex
@@ -153,7 +159,9 @@ The app uses only:
 | `GET` | `/api/blocks` | recent block summaries |
 | `GET` | `/api/balance?address=…` | confirmed balance and next nonce |
 | `GET` | `/api/activity?address=…` | confirmed and pending history |
+| `GET` | `/api/template?miner=…` | unsigned mining template |
 | `POST` | `/api/tx` | raw signed transaction |
+| `POST` | `/api/block` | mined block with a valid nonce |
 
 No RPC token is stored by default. The optional **RPC token** field exists for
 a private node that has not enabled `--public-api`. Never put the public
@@ -176,8 +184,11 @@ TLS, DNS, firewall and reverse-proxy setup.
   moving to a new phone.
 - **The wallet is a hot wallet.** Keep only spending money on the phone; keep
   the treasury key offline.
-- **No QR scanner, address book, multi-account support, background sync, or
-  push notifications yet.** The app is a first usable client, not a finished
+- **Mining trusts the node's template.** The app verifies the proof-of-work
+  target before searching and the node revalidates the submitted block, but the
+  app does not independently verify every transaction in the template.
+- **No address book, multi-account support, background sync, or push
+  notifications yet.** The app is a first usable client, not a finished
   consumer product.
 - **Unaudited beta.** Do not store real value.
 

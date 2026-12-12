@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use savecoins::core::tx::Transaction;
 use savecoins::net::protocol::now;
 use savecoins::node::rpc::{DEFAULT_RPC, call, resolve_rpc_token};
-use savecoins::wallet::{Wallet, format_amount, parse_amount};
+use savecoins::wallet::{Wallet, format_amount, import_file, parse_amount};
 use serde_json::Value;
 
 #[derive(Parser, Debug)]
@@ -110,6 +110,29 @@ enum Command {
         name: String,
         #[arg(long)]
         password: String,
+    },
+    /// Copy a wallet to a backup file (for example on a USB drive).
+    Export {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        password: Option<String>,
+        /// Destination file or directory (defaults to ./<name>.svc-wallet)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Copy a wallet JSON file into the wallet directory.
+    Import {
+        #[arg(long)]
+        file: PathBuf,
+        /// Rename the wallet (defaults to the name stored in the file)
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        password: Option<String>,
+        /// Overwrite an existing wallet with the same name
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -281,6 +304,50 @@ fn main() -> Result<()> {
             let mut wallet = Wallet::load(directory, &name, Some(&password))?;
             wallet.set_password(None)?;
             println!("wallet '{name}' decrypted");
+        }
+        Command::Export {
+            name,
+            password,
+            out,
+        } => {
+            let wallet = Wallet::load(directory, &name, password.as_deref())?;
+            let fallback = PathBuf::from(format!("{name}.svc-wallet"));
+            let out = out.unwrap_or(fallback);
+            let out = if out.is_dir() {
+                out.join(format!("{name}.svc-wallet"))
+            } else {
+                out
+            };
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(wallet.path(), &out)?;
+            println!("exported '{}' to {}", wallet.name(), out.display());
+            println!("address: {}", wallet.address());
+            if !wallet.is_encrypted() {
+                println!("WARNING: this backup contains an unencrypted private key");
+            }
+        }
+        Command::Import {
+            file,
+            name,
+            password,
+            force,
+        } => {
+            let imported = import_file(
+                directory,
+                &file,
+                name.as_deref(),
+                password.as_deref(),
+                force,
+            )?;
+            println!("imported '{}' from {}", imported.name, file.display());
+            println!("address: {}", imported.address);
+            if imported.secret.is_some() {
+                println!("WARNING: this wallet is unencrypted; set a password before use");
+            }
         }
     }
     Ok(())

@@ -179,10 +179,12 @@ control, and the reverse proxy should expose only the payment allowlist. See
 - Blocks and transactions are fully validated; the account model prevents
   double spends and nonce reuse.
 - The RPC is loopback-only and token-authenticated. The public dashboard has a
-  deliberately small read-only endpoint set. A public payment node adds only the
-  wallet-read and signed-transaction routes, rate-limits `POST /api/tx`, and
-  must sit behind a TLS reverse proxy; the RPC port itself is never exposed.
-- Proof of work is not a security guarantee yet; forks use block count, not
-  accumulated work. Cumulative-work fork choice and Sybil/Eclipse defenses are
-  still open launch tasks.
+  deliberately small read-only endpoint set. A public payment node adds the
+  wallet-read, chain-backup, mining-template, signed-transaction and
+  mined-block routes, rate-limits submissions, and must sit behind a TLS
+  reverse proxy; the RPC port itself is never exposed.
+- Proof of work is not a security guarantee yet, but forks follow Bitcoin's
+  heaviest-chain rule: cumulative work decides, and the candidate is replayed
+  from genesis before switching. Sybil/Eclipse defenses remain open launch
+  tasks.
 - Wallet encryption and signature canonicalization are unaudited.

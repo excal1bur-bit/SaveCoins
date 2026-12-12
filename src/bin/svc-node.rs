@@ -1,8 +1,10 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use savecoins::node::rpc::{DEFAULT_RPC, call, resolve_rpc_token};
+use savecoins::core::chain::Chain;
+use savecoins::node::rpc::{DEFAULT_RPC, call, fetch_chain, resolve_rpc_token};
 use savecoins::node::service::{self, DEFAULT_CLEARNET_PORT, NodeConfig};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(name = "svc-node", about = "SaveCoins node with an Arti onion service")]
@@ -65,6 +67,15 @@ enum Command {
         #[arg(long, default_value = DEFAULT_RPC)]
         rpc: String,
     },
+    /// Download and verify a full chain backup as JSONL
+    FetchChain {
+        /// Node RPC base URL
+        #[arg(long, default_value = "https://node.savecoin.eu")]
+        node: String,
+        /// Destination file; can be a path on a USB drive
+        #[arg(long, default_value = "chain.jsonl")]
+        out: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -77,13 +88,21 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let token = resolve_rpc_token(&args.data_dir, args.rpc_token.as_deref())?;
-    if let Some(Command::Status { rpc }) = args.command {
-        let status = call(&rpc, &token, "GET", "/api/status", None)?;
-        println!("{}", serde_json::to_string_pretty(&status)?);
-        return Ok(());
+    match args.command {
+        Some(Command::Status { rpc }) => {
+            let token = resolve_rpc_token(&args.data_dir, args.rpc_token.as_deref())?;
+            let status = call(&rpc, &token, "GET", "/api/status", None)?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            return Ok(());
+        }
+        Some(Command::FetchChain { node, out }) => {
+            download_chain(&node, &out)?;
+            return Ok(());
+        }
+        None => {}
     }
 
+    let token = resolve_rpc_token(&args.data_dir, args.rpc_token.as_deref())?;
     let config = NodeConfig {
         data_dir: args.data_dir,
         rpc: args.rpc,
@@ -102,4 +121,33 @@ async fn main() -> Result<()> {
         public_api: args.public_api,
     };
     service::run(config).await
+}
+
+/// Download `/api/chain` and validate every block before replacing `out`.
+///
+/// The temporary file is replayed through the same consensus rules used at
+/// startup, so a corrupted or malicious backup is rejected instead of silently
+/// becoming the local chain.
+fn download_chain(node: &str, out: &Path) -> Result<()> {
+    let payload = fetch_chain(node)?;
+    if let Some(parent) = out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = out.with_extension("jsonl.tmp");
+    fs::write(&temporary, payload.as_bytes())?;
+    let (blocks, height, tip) = match Chain::load(&temporary) {
+        Ok(chain) => (chain.blocks.len(), chain.height(), chain.tip().hash_hex()),
+        Err(error) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(error).context("downloaded chain failed validation");
+        }
+    };
+    fs::rename(&temporary, out)?;
+    println!("saved {blocks} blocks");
+    println!("height: {height}");
+    println!("tip:    {tip}");
+    println!("file:   {}", out.display());
+    Ok(())
 }
