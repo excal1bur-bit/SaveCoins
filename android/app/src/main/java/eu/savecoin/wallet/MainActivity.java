@@ -476,11 +476,11 @@ public final class MainActivity extends Activity {
             integrator.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE);
             integrator.setPrompt("Scan a SaveCoins address");
             integrator.setBeepEnabled(false);
-            integrator.setOrientationLocked(false);
-            integrator.setCameraId(0);
+            integrator.setOrientationLocked(true);
+            integrator.setCaptureActivity(com.journeyapps.barcodescanner.CaptureActivity.class);
             integrator.initiateScan();
-        } catch (Exception error) {
-            log("scan: " + error.getMessage());
+        } catch (Throwable error) {
+            log("scan: " + error);
             toast("QR scanner unavailable: " + error.getMessage());
         }
     }

@@ -78,19 +78,28 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
-      - name: Install SDK packages
-        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
       - name: Build APK
         working-directory: android
+        shell: bash
         run: |
+          set -euo pipefail
           chmod +x ./gradlew
           ./gradlew --no-daemon assembleDebug
       - name: Collect APK
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
           find android -name '*.apk' -exec cp {} dist/ \; || true
           ls -la dist
+          test -n "$(ls -A dist/*.apk 2>/dev/null)" 
       - uses: actions/upload-artifact@v4
         with:
           name: savecoins-android
