@@ -20,7 +20,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             bins: svc-node svc-wallet svc-miner svc-gui
             pkg: linux-x86_64
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             bins: svc-node svc-wallet svc-miner svc-gui
             pkg: macos-aarch64
