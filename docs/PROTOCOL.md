@@ -126,14 +126,14 @@ hashed with full SHA-512. Unsigned or invalid-endpoint records are rejected.
 
 ### Consensus and difficulty
 
-Each block carries a 64-byte big-endian `target` (128 hex characters). A block is valid when `SHA-512(block) <= target`, and the target must equal the value computed from the previous interval. Every 10 blocks the node compares the 9 timestamp gaps in the interval with the 540-second target, clamps the observed span to 4x in either direction, and scales the target by `actual / 540`:
+Each block carries a 64-byte big-endian `target` (128 hex characters). A block is valid when `SHA-512(block) <= target`, and the target must equal the value computed from the previous interval. The chain targets one block every **300 seconds (five minutes)**. Every 10 blocks the node compares the 9 timestamp gaps in the interval with the 2700-second target, clamps the observed span to 4x in either direction, and scales the target by `actual / 2700`:
 
 ```text
-new_target = old_target * clamp(actual_span, 135, 2160) / 540
+new_target = old_target * clamp(actual_span, 675, 10800) / 2700
 new_target = min(new_target, pow_limit)
 ```
 
-`pow_limit` is the easiest target (8 leading zero bits). Difficulty moves in both directions and there is no maximum. Fork choice uses cumulative work: each block contributes `2^512 / (target + 1)`, and the chain with the greater sum wins. Equal-work chains of equal length are ordered by the lower tip hash.
+`pow_limit` is the easiest allowed target (`2^488 - 1`, 24 leading zero bits). Genesis starts at that floor and difficulty never drops below it. Difficulty moves in both directions and there is no maximum. Fork choice uses cumulative work: each block contributes `2^512 / (target + 1)`, and the chain with the greater sum wins. Equal-work chains of equal length are ordered by the lower tip hash.
 
 ### Initial distribution
 

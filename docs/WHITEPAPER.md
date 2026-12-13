@@ -1,17 +1,17 @@
 # SaveCoins: A Tor-Native and Clearnet Testnet Cash System
 
-**Version 0.2 — 27 November 2026**  
-**Network:** `svc-v2` · **Protocol:** 4 · **Status:** experimental testnet
+**Version 0.3 — 13 December 2026**  
+**Network:** `svc-v2` · **Protocol:** 5 · **Status:** experimental testnet
 
 ## Abstract
 
 We propose SaveCoins, an account-based electronic cash  whose peer-to-peer
 layer runs over embedded Arti v3 onion services or
 clearnet TCP. Peers are identified by signed onion or clearnet endpoints and
-publish directory records into an XOR-distance distributed hash table (DHT).
-First contact is supplied by an editable, I2P-style roster; after one successful
+exchange address records over Bitcoin-style `getaddr`/`addr` gossip. First
+contact is supplied by an editable, I2P-style roster; after one successful
 connection, peer knowledge spreads by gossip and does not depend on a central
-tracker. Blocks are downloaded torrent-style, one block per piece, and every
+tracker. Blocks are downloaded inventory-first, one block per piece, and every
 piece is fully validated before it is appended.
 
 The ledger is a sequence of blocks containing one coinbase transaction followed
@@ -44,9 +44,10 @@ SaveCoins explores the same problem with two different constraints:
 1. **Transport privacy is available by default.** Nodes publish Arti onion
    services without an external Tor process, while operators may also advertise
    a signed clearnet endpoint for peers that cannot or need not use Tor.
-2. **Discovery is a signed directory, not a tracker.** Signed peer records are
-   stored in an XOR DHT and gossiped between neighbors. The bundled seed file is
-   only an entry hint, analogous to I2P reseed data, and has no authority.
+2. **Discovery is signed gossip, not a tracker.** Signed peer records are merged
+   into a local peer store and re-gossiped between neighbours. The bundled seed
+   file is only an entry hint, analogous to I2P reseed data, and has no
+   authority.
 
 The implementation is written in Rust and consists of four binaries:
 `svc-node`, `svc-wallet`, `svc-miner`, and `svc-gui`. The GUI connects to a
@@ -209,25 +210,27 @@ the miner and the block; extra proof-of-work zeros never change the amount.
 ### 4.2.1 Difficulty retargeting
 
 Every 10 blocks the node compares the timestamp span of those blocks with the
-540-second target (nine timestamp gaps at 60 seconds each). It then scales the
+2700-second target (nine timestamp gaps at 300 seconds each). It then scales the
 target by `actual / target`, clamping the observed span to a factor of four in
 either direction:
 
 ```text
-new_target = old_target * clamp(actual_span, 135, 2160) / 540
+new_target = old_target * clamp(actual_span, 675, 10800) / 2700
 new_target = min(new_target, pow_limit)
 ```
 
-`pow_limit` is the easiest target (`2^504 - 1`, equivalent to 8 leading zero
-bits). As in Bitcoin, difficulty moves in both directions: when blocks arrive
-faster than 60 seconds the target shrinks; when they arrive slower it grows
-again, but never beyond `pow_limit`. A difficulty decrease after a burst of
-hash power is therefore normal protocol behaviour, not a reset. There is no
-artificial ceiling on difficulty; the equivalent difficulty keeps rising as
-hash power grows. This mirrors Bitcoin's retarget rule, with a much shorter
-interval because SaveCoins targets one-minute blocks and a young chain must
-converge quickly. The 42,000,000 SVC supply cap is independent of difficulty;
-it is enforced by the coinbase subsidy schedule.
+`pow_limit` is the easiest allowed target (`2^488 - 1`, equivalent to 24
+leading zero bits). Genesis starts at that floor, so the chain never begins at a
+trivially mineable difficulty. As in Bitcoin, difficulty moves in both
+directions: when blocks arrive faster than five minutes the target shrinks;
+when they arrive slower it grows again, but never beyond `pow_limit`. A
+difficulty decrease after a burst of hash power is therefore normal protocol
+behaviour, not a reset. There is no artificial ceiling on difficulty; the
+equivalent difficulty keeps rising as hash power grows. This mirrors Bitcoin's
+retarget rule, with a much shorter interval because a young chain with a handful
+of miners cannot wait two weeks to adapt. The 42,000,000 SVC supply cap is
+independent of difficulty; it is enforced by the coinbase subsidy schedule.
+At five minutes per block, one 420,000-block halving epoch is about four years.
 
 Proof of work is the Bitcoin predicate `H(block) <= target` over the full
 512-bit SHA-512 digest, not a search for an all-zero hash. The displayed
@@ -422,8 +425,8 @@ such as `203.0.113.7:9401`, `[2001:db8::1]:9401`, or `node.example.org:9401`.
 Onion addresses retain strict 56-character base32 validation; clearnet hosts are
 validated syntactically without DNS resolution during parsing. Each node signs
 one `PeerRecord` per transport, containing its endpoint, height, tip, miner
-address, and timestamp. Records are inserted into a local XOR DHT keyed by the
-hash of their transport and endpoint, then shared with neighbors.
+address, and timestamp. Records are merged into a local peer store and re-gossiped to
+neighbours with a hop limit.
 
 A node that enables clearnet runs a TCP listener and advertises the configured
 endpoint in its signed record. Outbound connections use Arti streams for onion
@@ -437,8 +440,8 @@ First contact comes from three sources:
 2. `--bootstrap <endpoint>`: repeatable onion or clearnet invitations.
 3. `<data-dir>/seeds.txt`: persistent user-maintained contacts.
 
-None of these has authority. After one connection succeeds, DHT lookups and
-gossip discover the rest of the network. Every maintenance tick shares a bounded
+None of these has authority. After one connection succeeds, address gossip
+discovers the rest of the network. Every maintenance tick shares a bounded
 snapshot of the known peer list, not just the local node's own record:
 
 ```rust
@@ -451,7 +454,7 @@ fn known_peer_gossip(state: &NodeState, limit: usize) -> Vec<PeerRecord> {
 
 broadcast(
     &state,
-    Message::Peers {
+    Message::Addr {
         peers: known_peer_gossip(&state, 32),
         hops: 0,
     },
@@ -468,26 +471,26 @@ literally zero contacts cannot be discovered.
 
 ## 8. Block and transaction propagation
 
-The peer protocol carries messages including `Hello`, `Peers`, `DhtPut`,
-`DhtGet`, `Have`, `GetManifest`, `Manifest`, `Request`, `Piece`, `Tx`, and
-`Mempool`. A joining node compares manifests, requests missing block indices,
-and verifies each piece.
+The peer protocol carries `version`, `verack`, `getaddr`, `addr`, `ping`,
+`pong`, `manifest`, `getmanifest`, `inv`, `getdata`, `block`, `tx`, `mempool`
+and `error`. A joining node compares cumulative work, requests a manifest, then
+downloads only the missing or divergent blocks and verifies each piece.
 
 ```text
-A Manifest lists one hash per block (one "piece"), a Merkle infohash and the
-chain's cumulative work.
-Have(height, hashes, work) advertises a tip without paying for a full manifest.
+version/verack exchange genesis, height and cumulative work.
+Manifest lists one hash per block (one "piece"), a Merkle infohash and work.
 GetManifest asks a neighbour to publish its current manifest.
-Request(index) asks for one block.
-Piece(index, data) carries base64 JSON of a block.
+Inv(height, hashes, work) announces a tip without a full manifest.
+GetData(index) asks for one block.
+Block(index, data) carries base64 JSON of a block.
 ```
 
-Every node also re-announces its tip once a minute. This anti-entropy step heals
+Every node also re-announces its tip periodically. This anti-entropy step heals
 nodes that missed a broadcast or were temporarily partitioned: a lagging peer
-requests the manifest, compares work, downloads only the divergent suffix and
-validates the result before adopting it. Block broadcasts prune confirmed
-transactions from the mempool; a reorganisation restores transactions from the
-abandoned branch when they are still valid.
+compares work, downloads only the divergent suffix and validates the result
+before adopting it. Block broadcasts prune confirmed transactions from the
+mempool; a reorganisation restores transactions from the abandoned branch when
+they are still valid.
 
 A `Tx` is validated and broadcast immediately. A mempool snapshot in the
 handshake covers peers that were offline when the transaction was submitted.
@@ -497,7 +500,7 @@ The local JSON RPC is the boundary between the node and user-facing tools:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/status` | height, tip, peers, DHT count, fee policy, 42M supply cap |
+| GET | `/api/status` | height, tip, peers, fee policy, 42M supply cap |
 | GET | `/api/balance?address=…` | balance, nonce, `pending_nonce` |
 | GET | `/api/activity?address=…` | confirmed and pending history |
 | GET | `/api/template?miner=…` | unsigned mining template |

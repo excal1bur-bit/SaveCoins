@@ -24,7 +24,7 @@ See [`PROJECT.md`](PROJECT.md) for a short project description,
 | Peer discovery | Bitcoin-style signed peer records, `getaddr`/`addr` gossip, editable first-contact seeds |
 | First contact | editable `seeds.default.txt` roster plus `--bootstrap` / `seeds.txt`; disable with `--no-default-seeds` |
 | Chain sync | Bitcoin-style `version`/`verack`, `inv`/`getmanifest`/`manifest`, `getdata`/`block` |
-| Consensus | SHA-512 hashes, account + nonce state, P-521 ECDSA over full SHA-512, cumulative PoW fork choice (heaviest valid chain wins), retargeting with no difficulty ceiling |
+| Consensus | SHA-512 hashes, account + nonce state, P-521 ECDSA over full SHA-512, cumulative PoW fork choice (heaviest valid chain wins), a 24-bit proof-of-work floor, five-minute target blocks and Bitcoin-style retargeting with no difficulty ceiling |
 | Wallets | P-521 key files, encrypted with PBKDF2-HMAC-SHA512 + AES-256-GCM; session-only decrypted keys |
 | GUI | native **egui/eframe** desktop app plus a read-only browser dashboard |
 | Android | native P-521 wallet app that signs locally and reads a public node over HTTPS |
@@ -59,7 +59,8 @@ There is no premine and no initial allocation. A new data directory contains
 only the deterministic genesis block. The desktop GUI auto-mines to its default
 local wallet by default, while the CLI miner only mines when you ask it to; in
 both cases coins enter circulation only after proof-of-work mining earns the
-50 SVC coinbase, halved every 420,000 blocks. The schedule has a
+50 SVC coinbase, halved every 420,000 blocks. Blocks target five minutes,
+so one halving epoch spans roughly four years. The schedule has a
 hard cap of **42,000,000 SVC** (twice Bitcoin's 21 million).
 
 Archive or delete old `svc-tor-v1` and `svc-v1` data before starting. `svc-v2`

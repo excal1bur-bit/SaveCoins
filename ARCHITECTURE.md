@@ -11,7 +11,7 @@ native Android project in `android/`.
 | `src/core/merkle.rs` | Merkle roots/paths for the piece infohash |
 | `src/core/tx.rs` | Account transactions, canonical bytes, P-521 signing/verification over SHA-512, addresses |
 | `src/core/chain.rs` | Blocks, genesis, difficulty, account replay, storage, manifest/pieces, mining template |
-| `src/net/protocol.rs` | NDJSON frames, signed onion/clearnet peer records, gossip/DHT/mempool messages, base64 pieces |
+| `src/net/protocol.rs` | NDJSON frames, signed onion/clearnet peer records, address gossip, inventory sync and mempool messages |
 | `src/net/endpoint.rs` | Shared onion/clearnet endpoint parsing and validation |
 | `src/net/identity.rs` | Persistent P-521 node key used to sign directory records |
 | `src/net/dht.rs` | Distributed peer directory keyed by XOR distance to SHA-512 endpoint keys |

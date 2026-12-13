@@ -932,7 +932,13 @@ pub fn call(
     bail!("all RPC endpoints failed: {}", errors.join(" | "))
 }
 
-fn call_one(base: &str, token: &str, method: &str, path: &str, body: Option<&str>) -> Result<Value> {
+fn call_one(
+    base: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<Value> {
     let url = format!("{base}{path}");
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
@@ -995,14 +1001,14 @@ pub fn fetch_chain(address: &str) -> Result<String> {
 /// for display/bootstrapping.
 pub fn discover_peers(address: &str, token: &str) -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(v) = call(address, token, "GET", "/api/peers", None) {
-        if let Some(arr) = v.as_array() {
-            for p in arr {
-                if let Some(ep) = p.get("endpoint").and_then(|x| x.as_str()) {
-                    if !out.contains(&ep.to_string()) {
-                        out.push(ep.to_string());
-                    }
-                }
+    if let Ok(v) = call(address, token, "GET", "/api/peers", None)
+        && let Some(arr) = v.as_array()
+    {
+        for p in arr {
+            if let Some(ep) = p.get("endpoint").and_then(|x| x.as_str())
+                && !out.iter().any(|known| known == ep)
+            {
+                out.push(ep.to_string());
             }
         }
     }

@@ -11,10 +11,10 @@ than inviting peers.
 
 ## Part 1 — Protocol publication todo
 
-- [x] Write a versioned wire/RPC spec (`docs/PROTOCOL.md`, protocol v4).
+- [x] Write a versioned wire/RPC spec (`docs/PROTOCOL.md`, protocol v5).
 - [x] Document architecture and threat model basics (`ARCHITECTURE.md`).
 - [x] Add an MIT license so others may implement and cite the protocol.
-- [ ] Freeze protocol v4 into `docs/SPEC-v4.md` with:
+- [ ] Freeze protocol v5 into `docs/SPEC-v5.md` with:
   - semantic version, date, and a changelog from the retired testnet;
   - canonical test vectors: peer-record signature, transaction id/signature,
     block hash, Merkle infohash, manifest encoding;

@@ -547,7 +547,12 @@ where
         let chain = state.chain.lock().unwrap();
         (chain.height(), chain.total_work())
     };
-    let version = Message::version(state.local_peer.lock().unwrap().clone(), genesis, height, work);
+    let version = Message::version(
+        state.local_peer.lock().unwrap().clone(),
+        genesis,
+        height,
+        work,
+    );
     sender.send(version)?;
 
     let mut key = temporary_key.clone();
@@ -1468,4 +1473,3 @@ mod tests {
         task_b.abort();
     }
 }
-

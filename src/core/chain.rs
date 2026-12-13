@@ -18,17 +18,42 @@ use crate::core::tx::{
     Transaction, block_subsidy, check_transfer, genesis_address, is_valid_address,
 };
 
-pub const GENESIS_TIMESTAMP: u64 = 1_764_000_000;
-/// Starting proof-of-work target, equivalent to 8 leading zero bits.
+pub const GENESIS_TIMESTAMP: u64 = 1_797_000_000;
+/// Live network proof-of-work floor: 24 leading zero bits. The genesis block is
+/// pre-mined at this target, and difficulty can never fall below it. At the
+/// current CPU hash rate this is a healthy starting point; the retarget rule
+/// then settles the chain on the five-minute block target.
+pub const NETWORK_MIN_BITS: u16 = 24;
+/// Consensus floor actually used by this build. Unit tests run with a low
+/// target so the suite does not spend hours mining; release binaries always use
+/// [`NETWORK_MIN_BITS`]. The proof-of-work predicate is independent of the bit
+/// count, so this does not change the code path being tested.
+#[cfg(not(test))]
+pub const GENESIS_BITS: u16 = NETWORK_MIN_BITS;
+#[cfg(test)]
 pub const GENESIS_BITS: u16 = 8;
 /// Easiest allowed target. Bitcoin calls this the proof-of-work limit.
+#[cfg(not(test))]
+pub const MIN_BITS: u16 = NETWORK_MIN_BITS;
+#[cfg(test)]
 pub const MIN_BITS: u16 = 8;
 /// Retarget every 10 blocks so a young chain converges quickly. Bitcoin uses
-/// 2016 because its 10-minute target makes that a two-week window.
+/// 2016 because its 10-minute target makes that a two-week window; a fresh
+/// chain with a handful of miners cannot wait that long.
 pub const RETARGET_INTERVAL: u64 = 10;
+/// Target time between blocks. Five minutes matches Bitcoin's cadence while a
+/// 420,000-block halving interval still spans roughly four years.
+pub const TARGET_BLOCK_SECONDS: u64 = 300;
 /// Timestamp span covered by one retarget window: 10 blocks contain 9 gaps.
-/// At the 60-second block target this is 540 seconds.
-pub const TARGET_EPOCH_SECONDS: u64 = 60 * (RETARGET_INTERVAL - 1);
+/// At the five-minute block target this is 2700 seconds.
+pub const TARGET_EPOCH_SECONDS: u64 = TARGET_BLOCK_SECONDS * (RETARGET_INTERVAL - 1);
+/// Nonce that gives the live genesis block 24 leading zero bits. Keeping it
+/// fixed makes chain construction instant instead of mining on every startup.
+const GENESIS_NONCE: u64 = 14_462_325;
+/// Nonce for the easier test-only target. The nonce is part of the hashed
+/// header, so a different target needs its own solution.
+#[cfg(test)]
+const TEST_GENESIS_NONCE: u64 = 445;
 pub const MAX_BLOCKS_PER_TEMPLATE: usize = 1_000;
 
 /// The easiest target the network accepts (`2^(512-bits) - 1`). This is the
@@ -253,21 +278,31 @@ pub struct Chain {
 impl Chain {
     /// Deterministic genesis: every node computes the same block locally.
     pub fn genesis() -> Block {
+        Self::genesis_with_bits(GENESIS_BITS)
+    }
+
+    /// Build the genesis block for a given floor. The nonce was found for the
+    /// live 24-bit target, so the same block also satisfies any easier target.
+    fn genesis_with_bits(bits: u16) -> Block {
         let miner = genesis_address();
         let coinbase = Transaction::coinbase(&miner, 0, GENESIS_TIMESTAMP);
-        let mut block = Block {
+        #[cfg(test)]
+        let nonce = if bits >= NETWORK_MIN_BITS {
+            GENESIS_NONCE
+        } else {
+            TEST_GENESIS_NONCE
+        };
+        #[cfg(not(test))]
+        let nonce = GENESIS_NONCE;
+        Block {
             index: 0,
             previous_hash: ZERO,
             timestamp: GENESIS_TIMESTAMP,
-            target: target_from_bits(GENESIS_BITS),
-            nonce: 0,
+            target: target_from_bits(bits),
+            nonce,
             miner,
             transactions: vec![coinbase],
-        };
-        while !meets_target(&block.hash(), &block.target) {
-            block.nonce += 1;
         }
-        block
     }
 
     pub fn new() -> Self {
@@ -705,6 +740,13 @@ mod tests {
     fn genesis_is_deterministic() {
         assert_eq!(Chain::genesis(), Chain::genesis());
         assert!(meets_target(&Chain::genesis().hash(), &pow_limit()));
+    }
+
+    #[test]
+    fn live_genesis_meets_the_24_bit_network_floor() {
+        let genesis = Chain::genesis_with_bits(NETWORK_MIN_BITS);
+        assert_eq!(difficulty_bits(&genesis.target), NETWORK_MIN_BITS);
+        assert!(meets_target(&genesis.hash(), &genesis.target));
     }
 
     #[test]

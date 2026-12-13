@@ -58,18 +58,19 @@ the wallet/signing and node-client layers in Java. See
 | --- | --- |
 | Network id | `svc-v2` |
 | Genesis | deterministic fresh genesis, no allocation or premine |
-| Hash | SHA-512 (64 bytes) for blocks, transactions, addresses, DHT keys and PoW |
+| Hash | SHA-512 (64 bytes) for blocks, transactions, addresses and PoW |
 | Address | `svc1` + hex(SHA-512(compressed P-521 public key)) = 128 hex chars |
 | Amounts | 1 SVC = 10^8 base units |
 | Signature | P-521 ECDSA over the full 64-byte SHA-512 digest of a domain-separated canonical byte string |
-| Proof of work | 512-bit target, Bitcoin-style 4x retarget every 10 blocks, no maximum difficulty |
+| Proof of work | 512-bit target, 24-bit network floor, five-minute target block time, Bitcoin-style 4x retarget every 10 blocks, no maximum difficulty |
+| Block target | 300 seconds (five minutes); 420,000 blocks is about four years |
 | Block subsidy | 50 SVC initially, halved every 420,000 blocks (Bitcoin-style) |
 | Total supply | 42,000,000 SVC hard cap (twice Bitcoin's 21 million) |
 | Block reward | Subsidy plus transaction fees paid to the confirming miner |
 | Automatic fee | Bitcoin-style size-based minimum, 1 base unit per serialized byte; calculated by the node RPC |
 | State | account balances + sequential nonces, full replay on startup |
-| Fork choice | first valid chain with strictly more blocks wins |
-| Wire protocol | version 2 |
+| Fork choice | heaviest fully validated chain by cumulative work; equal-work tips by lower hash |
+| Wire protocol | version 5 (Bitcoin-style gossip/consensus) |
 
 ## Fresh start
 

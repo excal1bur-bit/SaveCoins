@@ -325,9 +325,12 @@ mod tests {
         let mut peer = PeerRecord::new(onion, 7, "00".repeat(64));
         let identity = crate::net::identity::NodeIdentity::generate().unwrap();
         peer.sign(&identity).unwrap();
-        write_message(&mut a, &Message::version(peer.clone(), "11".repeat(64), 7, 0.0))
-            .await
-            .unwrap();
+        write_message(
+            &mut a,
+            &Message::version(peer.clone(), "11".repeat(64), 7, 0.0),
+        )
+        .await
+        .unwrap();
         match read_message(&mut b).await.unwrap().unwrap() {
             Message::Version { peer: got, .. } => assert_eq!(got, peer),
             other => panic!("unexpected {other}"),

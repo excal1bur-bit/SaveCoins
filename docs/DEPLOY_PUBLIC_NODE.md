@@ -328,7 +328,7 @@ curl -fsS --max-time 60 https://node.savecoin.eu/api/chain -o /tmp/chain.jsonl
 
 Expected:
 
-- `network` is `svc-v2`, `protocol` is `4`.
+- `network` is `svc-v2`, `protocol` is `5`.
 - `height` grows after a miner submits blocks.
 - The template endpoint returns a candidate block for permissionless mining.
 - `POST /api/tx` returns `{"ok":true,"id":"..."}` for a correctly signed
@@ -476,7 +476,7 @@ Monitor height, peer count, mempool size, disk space and certificate expiry.
 Alert if `/api/health` fails or the height stops advancing for longer than the
 expected block interval.
 
-To update:
+To update a protocol-compatible release:
 
 ```bash
 sudo systemctl stop savecoins-miner savecoins-node
@@ -485,8 +485,32 @@ sudo install -o root -g root -m 0755 target/release/svc-miner /opt/savecoins/
 sudo systemctl start savecoins-node savecoins-miner
 ```
 
-Never replace the data directory during a protocol-compatible update. A future
-consensus change needs a new network id, not an in-place migration.
+Never replace wallet files during a software update.
+
+### Consensus reset (five-minute target, 24-bit floor)
+
+A consensus change that alters genesis or the retarget rule cannot replay an old
+`chain.jsonl`. Reset the chain while keeping wallets and the mining address:
+
+```bash
+sudo systemctl stop savecoins-miner savecoins-node
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+sudo -u savecoins cp /var/lib/savecoins/chain.jsonl \
+  /var/lib/savecoins/chain.jsonl.bak-$ts
+sudo -u savecoins rm /var/lib/savecoins/chain.jsonl
+sudo install -o root -g root -m 0755 target/release/svc-node /opt/savecoins/
+sudo install -o root -g root -m 0755 target/release/svc-miner /opt/savecoins/
+sudo systemctl start savecoins-node
+curl -fsS http://127.0.0.1:9500/api/status | grep -o '"height":[0-9]*'
+sudo systemctl start savecoins-miner
+```
+
+The fresh chain starts at height 0 with `bits: 24`, a five-minute block target
+and protocol 5. The first retarget happens after 10 blocks and is clamped to a
+4x change, so the chain reaches its target interval within a few windows.
+Wallet JSON and the configured miner address are unchanged, but balances restart
+at zero. Every peer and client must run the matching release; protocol 4 peers
+are rejected at the handshake, and an old chain does not share the new genesis.
 
 ## 12. Security checklist
 
