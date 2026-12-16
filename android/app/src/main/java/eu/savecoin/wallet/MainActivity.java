@@ -30,8 +30,8 @@ import com.google.zxing.WriterException;
 import com.google.zxing.common.BitMatrix;
 import com.google.zxing.qrcode.QRCodeWriter;
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel;
-import com.google.zxing.integration.android.IntentIntegrator;
-import com.google.zxing.integration.android.IntentResult;
+import com.journeyapps.barcodescanner.ScanIntentResult;
+import com.journeyapps.barcodescanner.ScanOptions;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -461,9 +461,11 @@ public final class MainActivity extends Activity {
     }
 
     private static final int REQ_CAMERA = 7101;
+    private static final int REQ_SCAN = 7102;
 
     private void scanAddress() {
-        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+                && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
             return;
         }
@@ -472,16 +474,15 @@ public final class MainActivity extends Activity {
 
     private void launchScanner() {
         try {
-            IntentIntegrator integrator = new IntentIntegrator(this);
-            integrator.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE);
-            integrator.setPrompt("Scan a SaveCoins address");
-            integrator.setBeepEnabled(false);
-            integrator.setOrientationLocked(true);
-            integrator.setCaptureActivity(com.journeyapps.barcodescanner.CaptureActivity.class);
-            integrator.initiateScan();
+            ScanOptions options = new ScanOptions()
+                    .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                    .setPrompt("Scan a SaveCoins address")
+                    .setBeepEnabled(false)
+                    .setOrientationLocked(true);
+            startActivityForResult(options.createScanIntent(this), REQ_SCAN);
         } catch (Throwable error) {
             log("scan: " + error);
-            toast("QR scanner unavailable: " + error.getMessage());
+            toast("QR scanner unavailable: " + String.valueOf(error.getMessage()));
         }
     }
 
@@ -499,22 +500,32 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        IntentResult result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data);
-        if (result == null) {
+        if (requestCode != REQ_SCAN) {
             super.onActivityResult(requestCode, resultCode, data);
             return;
         }
-        String contents = result.getContents();
-        if (contents == null) {
-            return;
+        try {
+            ScanIntentResult result = data == null
+                    ? null
+                    : ScanIntentResult.parseActivityResult(resultCode, data);
+            String contents = result == null ? null : result.getContents();
+            if (contents == null) {
+                if (resultCode != RESULT_CANCELED) {
+                    toast("No QR code was scanned");
+                }
+                return;
+            }
+            String address = normalizeScannedAddress(contents);
+            if (address == null) {
+                toast("That QR code does not contain a SaveCoins address");
+                return;
+            }
+            ((EditText) findViewById(R.id.toAddress)).setText(address);
+            toast("Recipient scanned");
+        } catch (Throwable error) {
+            log("scan result: " + error);
+            toast("Could not read the QR code: " + String.valueOf(error.getMessage()));
         }
-        String address = normalizeScannedAddress(contents);
-        if (address == null) {
-            toast("That QR code does not contain a SaveCoins address");
-            return;
-        }
-        ((EditText) findViewById(R.id.toAddress)).setText(address);
-        toast("Recipient scanned");
     }
 
     private static String normalizeScannedAddress(String contents) {
