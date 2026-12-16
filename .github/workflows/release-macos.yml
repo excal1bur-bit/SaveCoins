@@ -1,0 +1,76 @@
+name: Release macOS assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to attach macOS assets to (for example v0.4.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: desktop (${{ matrix.pkg }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Cross-compile arm64 on Intel to avoid scarce native arm64 runners.
+          - os: macos-15-intel
+            target: aarch64-apple-darwin
+            bins: svc-node svc-wallet svc-miner svc-gui
+            pkg: macos-aarch64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            bins: svc-node svc-wallet svc-miner svc-gui
+            pkg: macos-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          export MACOSX_DEPLOYMENT_TARGET=11.0
+          cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for b in ${{ matrix.bins }}; do
+            cp "target/${{ matrix.target }}/release/${b}" "dist/${b}-${{ matrix.pkg }}"
+          done
+          cd dist
+          tar czf "../savecoins-${{ matrix.pkg }}.tar.gz" *
+      - uses: actions/upload-artifact@v4
+        with:
+          name: savecoins-${{ matrix.pkg }}
+          path: savecoins-${{ matrix.pkg }}.tar.gz
+          if-no-files-found: error
+
+  attach:
+    name: attach macOS assets
+    needs: build-macos
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: List artifacts
+        run: find artifacts -type f -maxdepth 4 | sort
+      - name: Attach to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: artifacts/**/savecoins-macos-*.tar.gz
+          overwrite_files: true
+          fail_on_unmatched_files: false
