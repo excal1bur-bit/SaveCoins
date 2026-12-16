@@ -479,9 +479,9 @@ impl App {
         };
         let pid = node_child.as_ref().map(|child| child.id());
         let mut notice = match pid {
-            Some(pid) => format!("Started local node (pid {pid}); connected to {rpc}"),
-            None if local_node => format!("Connected to running node at {rpc}"),
-            None => format!("Connected to remote node at {rpc} (local node not started)"),
+            Some(pid) => format!("Started local node (pid {pid}); connecting to {rpc}"),
+            None if local_node => format!("Connecting to running node at {rpc}"),
+            None => format!("Connecting to remote node at {rpc} (local node not started)"),
         };
         if let Some(wallet) = &created_wallet {
             notice = format!(
@@ -1367,10 +1367,20 @@ impl eframe::App for App {
 impl App {
     fn overview(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         let Some(status) = &snapshot.status else {
-            ui.label("Connecting to node…");
-            if ui.button("Start local node").clicked() {
-                self.start_node();
+            ui.heading("Node unreachable");
+            ui.label(format!("Trying to reach {}", self.rpc));
+            if let Some(error) = &snapshot.error {
+                ui.colored_label(egui::Color32::YELLOW, format!("Last error: {error}"));
             }
+            ui.small("The GUI keeps retrying every 2 seconds. If this is the public node, it may be temporarily offline.");
+            ui.horizontal(|ui| {
+                if ui.button("Retry now").clicked() {
+                    self.next_poll = Instant::now();
+                }
+                if ui.button("Start local node").clicked() {
+                    self.start_node();
+                }
+            });
             return;
         };
         ui.heading("Chain");
@@ -1790,7 +1800,14 @@ impl App {
             ));
         });
         if account.is_none() {
-            ui.label("Syncing wallet with node…");
+            if let Some(error) = &snapshot.error {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    format!("Wallet data unavailable: {error}"),
+                );
+            } else {
+                ui.label("Syncing wallet with node…");
+            }
         }
         if let Some(address) = account.map(|account| field(account, "address")) {
             ui.separator();
