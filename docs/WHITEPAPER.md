@@ -1,11 +1,11 @@
-# SaveCoins: A Tor-Native and Clearnet Testnet Cash System
+# SaveCoins: A Tor-Native and Clearnet Experimental Cash System
 
-**Version 0.3 — 13 December 2026**  
-**Network:** `svc-v2` · **Protocol:** 5 · **Status:** experimental testnet
+**Version 0.4 — 18 December 2026**<br>
+**Network:** `svc-v2` · **Protocol:** 5 · **Status:** experimental public early-beta network
 
 ## Abstract
 
-We propose SaveCoins, an account-based electronic cash  whose peer-to-peer
+We propose SaveCoins, an account-based electronic cash whose peer-to-peer
 layer runs over embedded Arti v3 onion services or
 clearnet TCP. Peers are identified by signed onion or clearnet endpoints and
 exchange address records over Bitcoin-style `getaddr`/`addr` gossip. First
@@ -27,7 +27,7 @@ premine or preset allocation. The subsidy is Bitcoin-style in its halving shape:
 50 SVC per block, halved every 420,000 blocks, with a hard cap of 42,000,000
 SVC. We describe the data structures,
 consensus rules, network protocol, fee policy, and implementation, and we
-identify the work still required before any public live launch.
+identify the work still required before any production launch.
 
 ---
 
@@ -421,7 +421,7 @@ gives priority only within a sender's nonce sequence.
 
 Nodes publish Arti v3 onion endpoints of the form
 `<56-char-onion>.onion:80`. They may additionally publish a clearnet endpoint
-such as `203.0.113.7:9401`, `[2001:db8::1]:9401`, or `node.example.org:9401`.
+such as `203.0.113.7:9411`, `[2001:db8::1]:9411`, or `node.example.org:9411`.
 Onion addresses retain strict 56-character base32 validation; clearnet hosts are
 validated syntactically without DNS resolution during parsing. Each node signs
 one `PeerRecord` per transport, containing its endpoint, height, tip, miner
@@ -462,10 +462,11 @@ broadcast(
 );
 ```
 
-The current bundled roster contains one live onion, so operators should add
-independent onion or clearnet peers for resilience. Onion addresses are
-unguessable and clearnet hosts require a reachable address; a network with
-literally zero contacts cannot be discovered.
+The bundled roster starts empty, so operators should add an independent onion
+or clearnet peer for first contact. The public `svc-v2` deployment advertises
+`node.savecoin.eu:9411` for this purpose. Onion addresses are unguessable and
+clearnet hosts require a reachable address; a node with zero contacts cannot be
+discovered.
 
 ---
 
@@ -536,7 +537,7 @@ its coins are not spendable unless that key is known. The old `--premine`,
 previous test allocation is not part of this chain. The current GUI can
 auto-mine continuously to the user's default local wallet.
 
-Reproduction command for a fresh v1 node:
+Reproduction command for a fresh `svc-v2` node:
 
 ```bash
 ./target/release/svc-node \
@@ -572,9 +573,10 @@ verifies over the domain-separated canonical payload.
 ### Censorship and single points of failure
 
 First-contact seeds are hints, not authorities. After one successful
-connection, discovery is peer-to-peer. However, the current default roster has
-one live peer, so availability depends on that onion until more independent
-onion or clearnet seeds are published.
+connection, discovery is peer-to-peer. The bundled roster starts empty and the
+public deployment currently advertises one clearnet invitation,
+`node.savecoin.eu:9411`; resilience requires additional independent onion or
+clearnet peers.
 
 ### Privacy
 
@@ -589,8 +591,8 @@ therefore discouraged.
 The prototype has no Sybil resistance or median-past-time rule, and peer
 identities are cheap to generate. The heaviest-chain rule and Bitcoin-style
 retargeting are implemented, but an attacker with a majority of hash power can
-still reorganize the chain. These are acceptable testnet limitations but
-blocking issues for a live network.
+still reorganize the chain. These are acceptable early-beta limitations but
+blocking issues for a production network.
 
 ### Economic centralization
 
@@ -609,20 +611,21 @@ in the earliest miners.
 2. **Miner telemetry.** Extend the desktop Miner tab with accepted/stale block
    history, lifetime fees earned and a CPU throttle; the Android miner already
    shows hashes, hash rate and submits each block as it is found.
-4. **Seed resilience.** Recruit multiple independent seed operators and add
+3. **Seed resilience.** Recruit multiple independent seed operators and add
    GUI management of the default roster.
-5. **Light clients.** Add header sync and Merkle proofs so wallets need not
+4. **Light clients.** Add header sync and Merkle proofs so wallets need not
    store the full `chain.jsonl`.
-6. **Formal review.** Fuzz the wire decoder, audit cryptographic code paths,
+5. **Formal review.** Fuzz the wire decoder, audit cryptographic code paths,
    and publish reproducible signed binaries.
-7. **Emission review.** The subsidy is fixed at 50 SVC with a halving every
-   210,000 blocks; review this schedule before any production launch.
+6. **Emission review.** The subsidy is fixed at 50 SVC with a halving every
+   420,000 blocks and a 42,000,000 SVC cap; review this schedule before any
+   production launch.
 
 ---
 
 ## 12. Conclusion
 
-SaveCoins demonstrates a compact electronic cash testnet with onion and
+SaveCoins demonstrates a compact experimental electronic cash network with onion and
 clearnet transports, signed distributed peer discovery, Bitcoin-style
 heaviest-chain fork choice and target retargeting, torrent-style block sync,
 account-based transfers, automatic miner-paid fees, QR address sharing, and

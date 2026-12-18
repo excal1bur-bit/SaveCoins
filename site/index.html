@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SaveCoins (SVC) — P-521/SHA-512 cash network</title>
+  <meta name="description" content="SaveCoins is an experimental public early-beta blockchain: SHA-512 proof of work, P-521 signatures, five-minute blocks, onion and clearnet peers, and a 42,000,000 SVC cap.">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap bar">
+      <a class="brand" href="/">SaveCoins <span>SVC</span></a>
+      <nav>
+        <a class="active" href="/">Overview</a>
+        <a href="/whitepaper/">Whitepaper</a>
+        <a href="#network">Network</a>
+        <a href="https://github.com/excal1bur-bit/SaveCoins">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero wrap">
+      <div>
+        <p class="eyebrow">Public early-beta network · protocol 5</p>
+        <h1>Electronic cash with<br><em>private transport</em> and local keys.</h1>
+        <p class="lede">
+          SaveCoins is a small, self-contained blockchain written in Rust. Peers
+          meet over embedded Arti onion services or clearnet TCP, discover each
+          other by signed gossip, and agree on a SHA-512 proof-of-work chain
+          with a five-minute target block time.
+        </p>
+        <div class="actions">
+          <a class="button primary" href="/whitepaper/">Read the whitepaper</a>
+          <a class="button" href="https://github.com/excal1bur-bit/SaveCoins/releases/latest">Download v0.4.0</a>
+        </div>
+      </div>
+      <div class="hero-card">
+        <p class="hero-card-title">Live public network</p>
+        <div id="live" class="live-grid">
+          <div><b id="height">—</b><span>height</span></div>
+          <div><b id="bits">—</b><span>tip bits</span></div>
+          <div><b id="difficulty">—</b><span>difficulty</span></div>
+          <div><b id="peers">—</b><span>peers</span></div>
+        </div>
+        <p id="live-note" class="live-note">Connecting to node.savecoin.eu…</p>
+      </div>
+    </section>
+
+    <div class="wrap">
+      <p class="warning">
+        <strong>Experimental, unaudited.</strong> Coins have no value. Consensus
+        and cryptography have not been reviewed. Do not store real value.
+      </p>
+    </div>
+
+    <section class="wrap section">
+      <h2>What makes it different</h2>
+      <div class="features">
+        <article>
+          <h3>No central tracker</h3>
+          <p>A bundled first-contact roster is only a hint. Once connected, signed
+          peer records spread by Bitcoin-style <code>getaddr</code>/<code>addr</code>
+          gossip. Every joining node validates the whole chain itself.</p>
+        </article>
+        <article>
+          <h3>Transport privacy by default</h3>
+          <p>Nodes can publish Arti v3 onion endpoints with no external Tor process.
+          A signed clearnet record is optional and can be disabled with
+          <code>--no-clearnet</code>.</p>
+        </article>
+        <article>
+          <h3>Simple, explicit money</h3>
+          <p>No premine. Coins appear only through proof-of-work mining. The
+          subsidy starts at 50 SVC, halves every 420,000 blocks, and stops at a
+          hard cap of 42,000,000 SVC.</p>
+        </article>
+        <article>
+          <h3>Fees follow work</h3>
+          <p>Fees are calculated by the node from serialized transaction size,
+          never chosen by the user, and paid to the miner that confirms the
+          transfer.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="wrap section" id="network">
+      <h2>Network parameters</h2>
+      <div class="table-wrap">
+        <table>
+          <tbody>
+            <tr><th>Network / wire protocol</th><td><code>svc-v2</code> · protocol 5</td></tr>
+            <tr><th>Hash · signature</th><td>SHA-512 (64 bytes) · P-521 ECDSA over full SHA-512 digests</td></tr>
+            <tr><th>Address</th><td><code>svc1</code> + 128 hex characters of SHA-512(compressed public key)</td></tr>
+            <tr><th>Block target</th><td>300 seconds; retarget every 10 blocks with a 4× clamp, no difficulty ceiling</td></tr>
+            <tr><th>Proof of work floor</th><td>24 leading zero bits (<code>2^488 - 1</code> target)</td></tr>
+            <tr><th>Subsidy · cap</th><td>50 SVC → halved every 420,000 blocks · 42,000,000 SVC</td></tr>
+            <tr><th>Fee</th><td>1 base unit per serialized byte, quoted by the node RPC, paid to the confirming miner</td></tr>
+            <tr><th>Fork choice</th><td>Heaviest fully validated chain by cumulative work; lower tip hash breaks ties</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="wrap section endpoints">
+      <h2>Connect</h2>
+      <div class="endpoint-grid">
+        <div>
+          <h3>HTTPS API / wallets</h3>
+          <code>https://node.savecoin.eu</code>
+          <p>Used by the desktop GUI and Android wallet for balances, history,
+          fee quotes and signed transaction broadcast.</p>
+        </div>
+        <div>
+          <h3>P2P bootstrap</h3>
+          <code>node.savecoin.eu:9411</code>
+          <p>Bitcoin-style peer handshake and block sync. Open TCP 9411 and keep
+          the JSON RPC bound to loopback.</p>
+        </div>
+      </div>
+      <pre><code>./target/release/svc-node --data-dir data/node2 --rpc 127.0.0.1:9402 \
+  --no-tor --clearnet YOUR_PUBLIC_IP_OR_DNS:9411 \
+  --clearnet-bind 0.0.0.0:9411 \
+  --bootstrap node.savecoin.eu:9411 --no-default-seeds</code></pre>
+    </section>
+
+    <section class="wrap section cta">
+      <div>
+        <h2>Read the protocol</h2>
+        <p>The whitepaper covers data structures, consensus, fees, peer gossip,
+        sync, initial distribution, limitations and future work.</p>
+      </div>
+      <a class="button primary" href="/whitepaper/">Open whitepaper (HTML)</a>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap bar">
+      <span>SaveCoins · experimental public early-beta network · no value, no warranty</span>
+      <span><a href="/whitepaper.md">Whitepaper source</a> · <a href="https://github.com/excal1bur-bit/SaveCoins">GitHub</a></span>
+    </div>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

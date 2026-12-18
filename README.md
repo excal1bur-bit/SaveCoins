@@ -9,11 +9,15 @@ clean deterministic genesis and **never reads or migrates** an `svc-tor-v1` or
 `svc-v1` chain or wallet. Old data directories and wallet files are intentionally
 incompatible.
 
+Project site: <https://www.savecoin.eu>; current whitepaper:
+<https://www.savecoin.eu/whitepaper/>.
+
 See [`PROJECT.md`](PROJECT.md) for a short project description,
 [`ARCHITECTURE.md`](ARCHITECTURE.md) for internals,
 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the wire/RPC format,
-[`docs/ANDROID.md`](docs/ANDROID.md) for the mobile wallet, and
-[`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md) for deployment.
+[`docs/ANDROID.md`](docs/ANDROID.md) for the mobile wallet,
+[`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md) for node deployment,
+and [`docs/WEBSITE.md`](docs/WEBSITE.md) for the project site.
 [`docs/PUBLISH.md`](docs/PUBLISH.md) lists launch tasks that are still open.
 
 ## What is here

@@ -14,9 +14,11 @@ that file or `--bootstrap`; those hints have no authority and can be disabled.
 Nodes find each other through a signed distributed peer directory and
 gossip, then download blocks torrent-style, one block per piece.
 
-The whitepaper in [`docs/WHITEPAPER.md`](docs/WHITEPAPER.md) is an older research
-draft for the retired testnet; the code and [`README.md`](README.md) are the
-authoritative description of `svc-v2`.
+The whitepaper in [`docs/WHITEPAPER.md`](docs/WHITEPAPER.md) describes the
+current `svc-v2` protocol 5 network. It is published as HTML at
+<https://www.savecoin.eu/whitepaper/>; the code, [`README.md`](README.md) and
+[`docs/PROTOCOL.md`](docs/PROTOCOL.md) remain authoritative for implementation
+details.
 
 ## Goals
 
