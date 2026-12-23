@@ -293,7 +293,7 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    location ~ ^/api/(health|status|tip|manifest|blocks|chain|balance|activity|help|mempool|peers|template)$ {
+    location ~ ^/api/(health|status|tip|manifest|blocks|chain|balance|activity|help|mempool|peers|template|header|headers|proof|checkpoints)$ {
         limit_req zone=svc_read burst=40 nodelay;
         proxy_pass http://127.0.0.1:9500;
         proxy_set_header Host $host;
@@ -487,30 +487,34 @@ sudo systemctl start savecoins-node savecoins-miner
 
 Never replace wallet files during a software update.
 
-### Consensus reset (five-minute target, 24-bit floor)
+### Consensus reset to protocol 5.0.0 (`tx_root`, five-minute target)
 
-A consensus change that alters genesis or the retarget rule cannot replay an old
-`chain.jsonl`. Reset the chain while keeping wallets and the mining address:
+Protocol 5 commits `tx_root` in every block hash, so a pre-v5 `chain.jsonl`
+cannot be replayed. Back up the retired chain and clear stale peer records,
+while keeping wallets and the mining address:
 
 ```bash
 sudo systemctl stop savecoins-miner savecoins-node
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 sudo -u savecoins cp /var/lib/savecoins/chain.jsonl \
-  /var/lib/savecoins/chain.jsonl.bak-$ts
-sudo -u savecoins rm /var/lib/savecoins/chain.jsonl
+  /var/lib/savecoins/chain.jsonl.retired-v4-$ts
+sudo -u savecoins rm /var/lib/savecoins/chain.jsonl /var/lib/savecoins/peers.json
 sudo install -o root -g root -m 0755 target/release/svc-node /opt/savecoins/
 sudo install -o root -g root -m 0755 target/release/svc-miner /opt/savecoins/
 sudo systemctl start savecoins-node
-curl -fsS http://127.0.0.1:9500/api/status | grep -o '"height":[0-9]*'
+curl -fsS http://127.0.0.1:9500/api/status
+curl -fsS 'http://127.0.0.1:9500/api/headers?from=0&count=1'
+curl -fsS http://127.0.0.1:9500/api/checkpoints
 sudo systemctl start savecoins-miner
 ```
 
 The fresh chain starts at height 0 with `bits: 24`, a five-minute block target
-and protocol 5. The first retarget happens after 10 blocks and is clamped to a
-4x change, so the chain reaches its target interval within a few windows.
-Wallet JSON and the configured miner address are unchanged, but balances restart
-at zero. Every peer and client must run the matching release; protocol 4 peers
-are rejected at the handshake, and an old chain does not share the new genesis.
+and frozen protocol 5.0.0 genesis. The first retarget happens after 10 blocks
+and is clamped to a 4x change, so the chain reaches its target interval within
+a few windows. Wallet JSON and the configured miner address are unchanged, but
+balances restart at zero. Every peer and client must run the matching release;
+protocol < 5 peers are rejected at the handshake, and an old chain does not
+share the new genesis.
 
 ## 12. Security checklist
 

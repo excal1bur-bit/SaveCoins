@@ -40,6 +40,24 @@ public final class NodeClient {
         return (JSONObject) request("GET", "/api/status", null);
     }
 
+    public JSONObject tip() throws Exception {
+        return (JSONObject) request("GET", "/api/tip", null);
+    }
+
+    public JSONObject header(long index) throws Exception {
+        return (JSONObject) request("GET", "/api/header?index=" + Math.max(0, index), null);
+    }
+
+    public JSONArray headers(long from, int count) throws Exception {
+        return (JSONArray) request("GET",
+                "/api/headers?from=" + Math.max(0, from) + "&count=" + Math.max(1, count), null);
+    }
+
+    public JSONObject proof(String txid) throws Exception {
+        return (JSONObject) request("GET",
+                "/api/proof?txid=" + URLEncoder.encode(txid, "UTF-8"), null);
+    }
+
     public JSONObject balance(String address) throws Exception {
         return (JSONObject) request("GET",
                 "/api/balance?address=" + URLEncoder.encode(address, "UTF-8"), null);

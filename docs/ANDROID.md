@@ -74,44 +74,23 @@ testing but must not be distributed as a production build.
 
 ### Release build
 
-Create a keystore once and keep it offline:
+`android/app/build.gradle` signs the release build when all four environment
+variables are set (the GitHub release workflow receives them from repository
+secrets; never commit a keystore or passwords):
 
 ```bash
-keytool -genkeypair -v -keystore savecoins-release.jks \
-  -alias savecoins -keyalg RSA -keysize 4096 -validity 10000
-```
-
-Add a signing config to `android/app/build.gradle` (do not commit the keystore
-or passwords):
-
-```gradle
-android {
-    signingConfigs {
-        release {
-            storeFile file(System.getenv("SVC_KEYSTORE"))
-            storePassword System.getenv("SVC_STORE_PASSWORD")
-            keyAlias System.getenv("SVC_KEY_ALIAS")
-            keyPassword System.getenv("SVC_KEY_PASSWORD")
-        }
-    }
-    buildTypes {
-        release {
-            signingConfig signingConfigs.release
-            minifyEnabled false
-        }
-    }
-}
-```
-
-Then:
-
-```bash
-SVC_KEYSTORE=/secure/savecoins-release.jks \
-SVC_STORE_PASSWORD=... SVC_KEY_ALIAS=savecoins SVC_KEY_PASSWORD=... \
+SVC_KEYSTORE_PATH=/secure/savecoins-release.jks \
+SVC_KEYSTORE_PASSWORD=... SVC_KEY_ALIAS=savecoins-release SVC_KEY_PASSWORD=... \
 ./gradlew assembleRelease
 ```
 
-The release APK is under `android/app/build/outputs/apk/release/`.
+The release APK is written to `android/app/build/outputs/apk/release/app-release.apk`.
+The published release certificate has SHA-256
+`2471493c7dc4be0bc421b087b5b20a59982420de665b77dad995070c0a3598aa`
+(`CN=SaveCoins Release`); verify it with
+`apksigner verify --print-certs app-release.apk` and check the APK's SHA-256
+against `SHA256SUMS` / `SHA256SUMS.asc` in the GitHub release (see
+`SECURITY.md` and `scripts/verify-release.sh`).
 
 ## First run
 

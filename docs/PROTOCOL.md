@@ -1,5 +1,11 @@
 # Wire protocol and RPC (`svc-v2`)
 
+> **Frozen at protocol v5.0.0 (2026-12-22).** Normative consensus constants,
+> canonical encodings and conformance vectors live in [`SPEC-v5.md`](SPEC-v5.md)
+> and [`v5-vectors.json`](v5-vectors.json). This document explains the wire and
+> RPC design; any consensus-affecting change requires a new major version and a
+> new genesis.
+
 ## Transport
 
 Peer traffic runs over either Arti onion-service streams or ordinary clearnet
@@ -153,7 +159,8 @@ The node creates a random 256-bit token in `<data-dir>/rpc-token` (0600 on
 Unix). State-changing or sensitive `/api/*` requests require
 `Authorization: Bearer <token>` or `X-SVC-Token: <token>`. Read-only dashboard
 endpoints (`/api/health`, `/api/status`, `/api/tip`, `/api/blocks`, `/api/chain`,
-`/api/peers`, `/api/mempool`) and static files are public by default.
+`/api/peers`, `/api/mempool`, `/api/header`, `/api/headers`, `/api/proof`,
+`/api/checkpoints`) and static files are public by default.
 
 `--public-api` also unlocks payment/mining read/write routes: `/api/manifest`,
 `/api/block`, `/api/balance`, `/api/activity`, `/api/help`, `/api/template`,
@@ -171,6 +178,10 @@ rate-limited per source IP.
 | GET | `/api/blocks?from=0&count=50` | public | public |
 | GET | `/api/chain?from=0` | public (JSONL) | public |
 | GET | `/api/block?index=N` | token | public |
+| GET | `/api/header?index=N` | public (SPV header) | public |
+| GET | `/api/headers?from=0&count=100` | public (≤1000) | public |
+| GET | `/api/proof?txid=<128 hex>` | public (Merkle proof) | public |
+| GET | `/api/checkpoints` | public | public |
 | GET | `/api/template?miner=svc1…` | token | public |
 | GET | `/api/peers` | public | public |
 | GET | `/api/seeds` | token | token |
@@ -184,6 +195,22 @@ rate-limited per source IP.
 | GET | `/api/help` | token | public |
 
 Errors are HTTP 400/401/429/500. Body limit: 16 MiB.
+
+## SPV headers, proofs and payment requests
+
+Each block header commits `tx_root`, the Merkle root of the ordered transaction
+ids, inside its canonical hash. `/api/headers` returns contiguous header objects
+(index, previous_hash, timestamp, target, nonce, miner, tx_root, txids) so a
+wallet can verify linkage, retarget, PoW, median-past-time and checkpoints
+locally. `/api/proof?txid=…` returns `{header, txid, index, path}`; the wallet
+recomputes `root_from_path(txid, path, index) == header.tx_root` and accepts the
+proof only if `header` is in its locally verified chain. A node's balance or
+activity response is never proof of settlement.
+
+Payment requests use `svc:<address>?amount=<base units>&label=<text>&note=<text>`
+(or the equivalent JSON object). Wallets treat a confirmed incoming payment as
+settled only when it is SPV-verified and has at least 1, 3 or 6 confirmations for
+amounts up to 100 SVC, up to 1,000 SVC, or above 1,000 SVC respectively.
 
 ## CLI examples
 

@@ -18,10 +18,11 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use eframe::egui;
 use savecoins::core::chain::Chain;
+use savecoins::core::spv::{Header, LightClient, TxProof};
 use savecoins::core::tx::{Transaction, auto_fee, is_valid_address};
 use savecoins::miner;
 use savecoins::net::protocol::now;
-use savecoins::node::rpc::{call, fetch_chain, resolve_rpc_token};
+use savecoins::node::rpc::{call, call_all, fetch_chain, resolve_rpc_token};
 use savecoins::node::service::DEFAULT_CLEARNET_PORT;
 use savecoins::wallet::{Wallet, format_amount, import_file, parse_amount};
 use serde_json::{Value, json};
@@ -86,6 +87,8 @@ struct Snapshot {
     mempool: Option<Value>,
     accounts: Option<Value>,
     activity: Option<Value>,
+    /// Locally verified header chain and payment inclusion proofs.
+    spv: Option<Value>,
     /// Bounded plain-text tail of the node log written by an auto-started node.
     log: Option<String>,
     error: Option<String>,
@@ -112,6 +115,8 @@ struct App {
     auto_node: bool,
     next_start: Instant,
     snapshot: Arc<Mutex<Snapshot>>,
+    /// Independently validated header chain (genesis, PoW, retarget, MTP, checkpoints).
+    light: Arc<Mutex<LightClient>>,
     fetching: Arc<AtomicBool>,
     /// A bounded manual batch is running.
     manual_mining: Arc<AtomicBool>,
@@ -508,6 +513,7 @@ impl App {
             auto_node,
             next_start: Instant::now() + Duration::from_secs(10),
             snapshot: Arc::new(Mutex::new(Snapshot::default())),
+            light: Arc::new(Mutex::new(LightClient::new())),
             fetching: Arc::new(AtomicBool::new(false)),
             manual_mining: Arc::new(AtomicBool::new(false)),
             auto_mine,
@@ -719,6 +725,7 @@ impl App {
         let rpc = self.rpc.clone();
         let token = self.rpc_token.clone();
         let snapshot = self.snapshot.clone();
+        let light = self.light.clone();
         let fetching = self.fetching.clone();
         let log_path = self
             .node_child
@@ -799,6 +806,7 @@ impl App {
                     Err(error) => next.error = Some(format!("activity sync failed: {error}")),
                 }
             }
+            next.spv = Some(sync_spv(&rpc, &token, &light, &mut next));
 
             *snapshot.lock().unwrap() = next;
             fetching.store(false, Ordering::Relaxed);
@@ -1265,6 +1273,147 @@ where
     }
 }
 
+/// Independently verify the header chain and payment proofs reported by the
+/// node. A node's balance/history answer is never treated as proof of payment:
+/// every confirmed wallet transaction must have a valid Merkle proof against a
+/// locally validated proof-of-work header.
+fn sync_spv(rpc: &str, token: &str, light: &Arc<Mutex<LightClient>>, next: &mut Snapshot) -> Value {
+    let mut spv = json!({ "status": "syncing" });
+    let tips = call_all(rpc, token, "GET", "/api/tip", None);
+    let ok_tips: Vec<&Value> = tips.iter().filter_map(|(_, r)| r.as_ref().ok()).collect();
+    let mut unique_tips = std::collections::BTreeSet::new();
+    for tip in &ok_tips {
+        unique_tips.insert((
+            tip.get("height").and_then(Value::as_u64).unwrap_or(0),
+            field(tip, "hash").to_string(),
+        ));
+    }
+    let agreement = !ok_tips.is_empty() && unique_tips.len() == 1;
+    spv["endpoints_checked"] = json!(tips.len());
+    spv["tip_agreement"] = json!(agreement);
+    if !agreement {
+        spv["warning"] = json!("configured nodes disagree about the chain tip");
+    }
+
+    let target = ok_tips
+        .iter()
+        .filter_map(|tip| tip.get("height").and_then(Value::as_u64))
+        .max()
+        .unwrap_or(0);
+    let mut client = light.lock().unwrap();
+    let now_ts = now();
+    let mut error = None;
+    for _ in 0..8 {
+        if client.height() >= target {
+            break;
+        }
+        let from = client.height() + 1;
+        let path = format!("/api/headers?from={from}&count=1000");
+        let Ok(value) = call(rpc, token, "GET", &path, None) else {
+            error = Some(format!("could not fetch headers from {from}"));
+            break;
+        };
+        let Ok(batch) = serde_json::from_value::<Vec<Header>>(value) else {
+            error = Some("node returned malformed headers".into());
+            break;
+        };
+        if batch.is_empty() {
+            break;
+        }
+        match client.add_headers(&batch, now_ts) {
+            Ok(_) => {}
+            Err(first_error) => {
+                // Try a bounded reorganization from a recent common ancestor.
+                let reorg_start = client.height().saturating_sub(100) + 1;
+                let Ok(value) = call(
+                    rpc,
+                    token,
+                    "GET",
+                    &format!("/api/headers?from={reorg_start}&count=1000"),
+                    None,
+                ) else {
+                    error = Some(first_error.to_string());
+                    break;
+                };
+                let Ok(candidate) = serde_json::from_value::<Vec<Header>>(value) else {
+                    error = Some(first_error.to_string());
+                    break;
+                };
+                let mut recovered = None;
+                for cut in (reorg_start..=client.height()).rev() {
+                    let offset = (cut - reorg_start) as usize;
+                    let mut trial = client.clone();
+                    trial.reorg_from(cut);
+                    if trial.add_headers(&candidate[offset..], now_ts).is_ok() {
+                        recovered = Some(trial);
+                        break;
+                    }
+                }
+                if let Some(trial) = recovered {
+                    *client = trial;
+                } else {
+                    error = Some(first_error.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut verified_payments = 0usize;
+    let mut failed_payments = Vec::new();
+    if let Some(activity) = next.activity.as_mut().and_then(Value::as_array_mut) {
+        for entry in activity.iter_mut().take(60) {
+            if entry.get("pending").and_then(Value::as_bool) == Some(true) {
+                entry["spv"] = json!("unconfirmed");
+                continue;
+            }
+            let Some(txid) = entry.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(value) = call(rpc, token, "GET", &format!("/api/proof?txid={txid}"), None)
+            else {
+                failed_payments.push(format!("missing proof for {txid}"));
+                entry["spv"] = json!("proof unavailable");
+                continue;
+            };
+            match serde_json::from_value::<TxProof>(value) {
+                Ok(proof) => match client.verify_payment(&proof) {
+                    Ok(()) => {
+                        verified_payments += 1;
+                        entry["spv"] = json!("verified");
+                        entry["confirmations"] =
+                            json!(client.height().saturating_sub(proof.header.index) + 1);
+                    }
+                    Err(e) => {
+                        failed_payments.push(format!("{txid}: {e}"));
+                        entry["spv"] = json!("failed");
+                    }
+                },
+                Err(e) => {
+                    failed_payments.push(format!("{txid}: malformed proof ({e})"));
+                    entry["spv"] = json!("failed");
+                }
+            }
+        }
+    }
+
+    spv["verified_height"] = json!(client.height());
+    spv["verified_tip"] = json!(client.tip().hash_hex());
+    spv["verified_payments"] = json!(verified_payments);
+    if !failed_payments.is_empty() {
+        spv["payment_errors"] = json!(failed_payments);
+    }
+    if let Some(error) = error {
+        spv["error"] = json!(error);
+        spv["status"] = json!("partial");
+    } else if agreement && client.height() >= target {
+        spv["status"] = json!("verified");
+    } else {
+        spv["status"] = json!("partial");
+    }
+    spv
+}
+
 fn array(value: &Option<Value>) -> &[Value] {
     value
         .as_ref()
@@ -1349,6 +1498,30 @@ impl eframe::App for App {
             }
 
             let snapshot = self.snapshot.lock().unwrap().clone();
+            if let Some(spv) = &snapshot.spv {
+                let status = field(spv, "status");
+                let height = number(spv, "verified_height");
+                let label = if status == "verified" {
+                    format!("SPV verified · header {height}")
+                } else {
+                    format!("SPV {status} · header {height}")
+                };
+                let color = if status == "verified" {
+                    egui::Color32::from_rgb(120, 220, 150)
+                } else {
+                    egui::Color32::YELLOW
+                };
+                ui.colored_label(color, label);
+                if spv.get("warning").is_some() || spv.get("error").is_some() {
+                    ui.small(
+                        spv.get("error")
+                            .or_else(|| spv.get("warning"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    );
+                }
+            }
             if let Some(error) = &snapshot.error {
                 ui.colored_label(egui::Color32::RED, format!("RPC: {error}"));
             }

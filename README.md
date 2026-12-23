@@ -14,7 +14,11 @@ Project site: <https://www.savecoin.eu>; current whitepaper:
 
 See [`PROJECT.md`](PROJECT.md) for a short project description,
 [`ARCHITECTURE.md`](ARCHITECTURE.md) for internals,
-[`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the wire/RPC format,
+[`docs/SPEC-v5.md`](docs/SPEC-v5.md) for the frozen protocol 5.0.0 specification
+and canonical vectors, [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the wire/RPC format,
+[`SECURITY.md`](SECURITY.md) for the disclosure policy,
+[`docs/INCIDENT.md`](docs/INCIDENT.md) for incident response and
+[`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) for community standards,
 [`docs/ANDROID.md`](docs/ANDROID.md) for the mobile wallet,
 [`docs/DEPLOY_PUBLIC_NODE.md`](docs/DEPLOY_PUBLIC_NODE.md) for node deployment,
 and [`docs/WEBSITE.md`](docs/WEBSITE.md) for the project site.
@@ -28,7 +32,8 @@ and [`docs/WEBSITE.md`](docs/WEBSITE.md) for the project site.
 | Peer discovery | Bitcoin-style signed peer records, `getaddr`/`addr` gossip, editable first-contact seeds |
 | First contact | editable `seeds.default.txt` roster plus `--bootstrap` / `seeds.txt`; disable with `--no-default-seeds` |
 | Chain sync | Bitcoin-style `version`/`verack`, `inv`/`getmanifest`/`manifest`, `getdata`/`block` |
-| Consensus | SHA-512 hashes, account + nonce state, P-521 ECDSA over full SHA-512, cumulative PoW fork choice (heaviest valid chain wins), a 24-bit proof-of-work floor, five-minute target blocks and Bitcoin-style retargeting with no difficulty ceiling |
+| Consensus | SHA-512 hashes, committed `tx_root` Merkle root, account + nonce state, P-521 ECDSA over full SHA-512, cumulative PoW fork choice (heaviest valid chain wins), a 24-bit proof-of-work floor, median-past-time and frozen checkpoints, five-minute target blocks and Bitcoin-style retargeting with no difficulty ceiling |
+| Wallet safety | local SPV header + Merkle proof verification in desktop and Android wallets, payment requests (`svc:` URI), amount-based confirmation policy, independent-tip comparison |
 | Wallets | P-521 key files, encrypted with PBKDF2-HMAC-SHA512 + AES-256-GCM; session-only decrypted keys |
 | GUI | native **egui/eframe** desktop app plus a read-only browser dashboard |
 | Android | native P-521 wallet app that signs locally and reads a public node over HTTPS |

@@ -74,6 +74,8 @@ jobs:
     name: android
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      SVC_KEYSTORE_BASE64: ${{ secrets.SVC_KEYSTORE_BASE64 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -87,13 +89,27 @@ jobs:
           SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+      - name: Prepare release keystore
+        if: env.SVC_KEYSTORE_BASE64 != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$SVC_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/savecoins-release.jks"
       - name: Build APK
         working-directory: android
+        env:
+          SVC_KEYSTORE_PATH: ${{ runner.temp }}/savecoins-release.jks
+          SVC_KEYSTORE_PASSWORD: ${{ secrets.SVC_KEYSTORE_PASSWORD }}
+          SVC_KEY_ALIAS: ${{ secrets.SVC_KEY_ALIAS }}
+          SVC_KEY_PASSWORD: ${{ secrets.SVC_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
           chmod +x ./gradlew
           ./gradlew --no-daemon assembleDebug
+          if [ -f "$SVC_KEYSTORE_PATH" ]; then
+            ./gradlew --no-daemon assembleRelease
+          fi
       - name: Collect APK
         shell: bash
         run: |
@@ -113,6 +129,9 @@ jobs:
     needs: [build-desktop, build-android]
     runs-on: ubuntu-24.04
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    env:
+      RELEASE_GPG_KEY: ${{ secrets.RELEASE_GPG_KEY }}
+      RELEASE_GPG_FINGERPRINT: ${{ secrets.RELEASE_GPG_FINGERPRINT }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -126,6 +145,27 @@ jobs:
         run: |
           v=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
           echo "version=v${v}" >> "$GITHUB_OUTPUT"
+      - name: Checksums and SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.apk' \) -print0 \
+            | sort -z | xargs -0 sha256sum > artifacts/SHA256SUMS
+          cat artifacts/SHA256SUMS
+          cargo metadata --format-version 1 > artifacts/sbom.json
+      - name: Import release signing key
+        if: env.RELEASE_GPG_KEY != ''
+        shell: bash
+        run: echo "$RELEASE_GPG_KEY" | gpg --batch --import
+      - name: Sign checksums
+        if: env.RELEASE_GPG_KEY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          keyopt=()
+          [ -n "$RELEASE_GPG_FINGERPRINT" ] && keyopt=(--default-key "$RELEASE_GPG_FINGERPRINT")
+          gpg --batch --yes "${keyopt[@]}" --detach-sign --armor \
+            -o artifacts/SHA256SUMS.asc artifacts/SHA256SUMS
       - name: Create/Update release
         uses: softprops/action-gh-release@v2
         with:
@@ -141,3 +181,6 @@ jobs:
             artifacts/**/savecoins-*.tar.gz
             artifacts/**/savecoins-*.zip
             artifacts/**/*.apk
+            artifacts/SHA256SUMS
+            artifacts/SHA256SUMS.asc
+            artifacts/sbom.json

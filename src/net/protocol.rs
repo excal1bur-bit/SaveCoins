@@ -19,6 +19,9 @@ pub use crate::net::endpoint::{PeerEndpoint, is_valid_onion};
 /// consensus: getaddr/addr peer exchange, inventory-driven sync, and
 /// cumulative-proof-of-work fork choice.
 pub const PROTOCOL_VERSION: u32 = 5;
+/// Old protocol versions are rejected at the handshake. Keeping an explicit
+/// floor makes future downgrade negotiation auditable.
+pub const MIN_PROTOCOL_VERSION: u32 = 5;
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_GOSSIP_HOPS: u8 = 6;
 

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SaveCoins Whitepaper — Protocol 5</title>
-  <meta name="description" content="SaveCoins svc-v2 protocol 5 whitepaper: P-521/SHA-512 proof-of-work cash with onion and clearnet peers.">
+  <title>SaveCoins Whitepaper — Protocol 5.0.0</title>
+  <meta name="description" content="SaveCoins svc-v2 protocol 5.0.0 whitepaper: P-521/SHA-512 proof-of-work cash with SPV, onion and clearnet peers.">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
 </head>
@@ -35,8 +35,8 @@
     </p>
     <article class="markdown">
 <h1 id="savecoins-a-tor-native-and-clearnet-experimental-cash-system">SaveCoins: A Tor-Native and Clearnet Experimental Cash System</h1>
-<p><strong>Version 0.4 — 18 December 2026</strong><br>
-<strong>Network:</strong> <code>svc-v2</code> · <strong>Protocol:</strong> 5 · <strong>Status:</strong> experimental public early-beta network</p>
+<p><strong>Version 0.5 — 23 December 2026</strong><br>
+<strong>Network:</strong> <code>svc-v2</code> · <strong>Protocol:</strong> 5.0.0 (frozen, <a href="SPEC-v5.md"><code>SPEC-v5.md</code></a>) · <strong>Status:</strong> experimental public early-beta network</p>
 <h2 id="abstract">Abstract</h2>
 <p>We propose SaveCoins, an account-based electronic cash whose peer-to-peer
 layer runs over embedded Arti v3 onion services or
@@ -151,11 +151,14 @@ while still binding all policy-relevant fields to the signature.</p>
 </code></pre>
 <h3 id="32-blocks">3.2 Blocks</h3>
 <p>A block contains an index, parent hash, timestamp, a 512-bit proof-of-work
-target, nonce, miner address, and an ordered transaction list. The first
-transaction must be the coinbase; additional coinbase transactions are
-rejected. The target is stored as a big-endian hex integer and compared
-directly with the block hash; the leading-zero-bit count shown in the UI is
-derived from it for readability.</p>
+target, nonce, miner address, a transaction-id Merkle root (<code>tx_root</code>), and an
+ordered transaction list. The first transaction must be the coinbase;
+additional coinbase transactions are rejected. The target is stored as a
+big-endian hex integer and compared directly with the block hash; the
+leading-zero-bit count shown in the UI is derived from it for readability.
+Because <code>tx_root</code> is committed in the block hash, light clients can verify a
+transaction's inclusion with a Merkle authentication path against a validated
+header.</p>
 <pre><code class="language-text">Block
  ├─ index
  ├─ previous_hash
@@ -163,6 +166,7 @@ derived from it for readability.</p>
  ├─ target (64-byte big-endian)
  ├─ nonce
  ├─ miner
+ ├─ tx_root (Merkle root of ordered txids)
  └─ transactions[0..n]
       ├─ coinbase (index 0)
       └─ signed transfers (index 1..n)
@@ -488,6 +492,21 @@ The mempool is capped at 4096 entries.</p>
 <td><code>/api/chain?from=0</code></td>
 <td>full chain as JSON Lines, matching <code>chain.jsonl</code></td>
 </tr>
+<tr>
+<td>GET</td>
+<td><code>/api/headers?from=0&amp;count=100</code></td>
+<td>SPV headers with ordered txids and <code>tx_root</code></td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/proof?txid=…</code></td>
+<td>Merkle inclusion proof for one transaction</td>
+</tr>
+<tr>
+<td>GET</td>
+<td><code>/api/checkpoints</code></td>
+<td>frozen weak-subjectivity checkpoints</td>
+</tr>
 </tbody>
 </table>
 <p><code>GET /api/chain</code> serves the same one-block-per-line format as the on-disk
@@ -563,11 +582,14 @@ assume it is public. Neither transport makes the ledger private: addresses,
 amounts, and graph structure are public to every node. Address reuse is
 therefore discouraged.</p>
 <h3 id="consensus-attacks">Consensus attacks</h3>
-<p>The prototype has no Sybil resistance or median-past-time rule, and peer
-identities are cheap to generate. The heaviest-chain rule and Bitcoin-style
-retargeting are implemented, but an attacker with a majority of hash power can
-still reorganize the chain. These are acceptable early-beta limitations but
-blocking issues for a production network.</p>
+<p>Protocol v5 adds median-past-time validation from height 12, frozen
+weak-subjectivity checkpoints, signed gossip with identity and network diversity
+quotas, bounded queues and per-connection message rate limits. These mitigate
+timestamp manipulation, record flooding and casual Sybil/Eclipse attempts, but
+peer identities are still cheap to generate: an attacker with a majority of hash
+power can reorganize recent blocks, and a well-resourced network attacker can
+still partition a small early-beta swarm. Independent adversarial review remains
+a blocking requirement before real-value use.</p>
 <h3 id="economic-centralization">Economic centralization</h3>
 <p>No wallet holds a premine or privileged allocation. Supply comes only from
 block subsidies and fees paid to miners who submit valid blocks. A public
@@ -584,8 +606,11 @@ in the earliest miners.</p>
    shows hashes, hash rate and submits each block as it is found.</li>
 <li><strong>Seed resilience.</strong> Recruit multiple independent seed operators and add
    GUI management of the default roster.</li>
-<li><strong>Light clients.</strong> Add header sync and Merkle proofs so wallets need not
-   store the full <code>chain.jsonl</code>.</li>
+<li><strong>Light clients.</strong> Protocol v5 commits a transaction-id Merkle root
+   (<code>tx_root</code>) in each block header; the desktop and Android wallets locally
+   verify contiguous headers and transaction inclusion proofs without trusting
+   a node's balance or history response. Further work: compare multiple
+   independent nodes for chain agreement and add checkpoints as the chain matures.</li>
 <li><strong>Formal review.</strong> Fuzz the wire decoder, audit cryptographic code paths,
    and publish reproducible signed binaries.</li>
 <li><strong>Emission review.</strong> The subsidy is fixed at 50 SVC with a halving every

@@ -1,6 +1,6 @@
 //! Merkle trees (odd leaf counts duplicate the last leaf).
 
-use crate::core::hash::{Hash, ZERO, hash_pair};
+use crate::core::hash::{Hash, ZERO, from_hex, hash_pair};
 
 pub fn merkle_root(leaves: &[Hash]) -> Hash {
     if leaves.is_empty() {
@@ -57,6 +57,17 @@ pub fn root_from_path(mut leaf: Hash, path: &[Hash], mut index: usize) -> Hash {
         index /= 2;
     }
     leaf
+}
+
+/// Convenience helper for clients that receive Merkle paths as hex.
+pub fn root_from_path_hex(leaf_hex: &str, path_hex: &[String], index: usize) -> Option<Hash> {
+    let leaf = from_hex(leaf_hex).ok()?;
+    let path = path_hex
+        .iter()
+        .map(|s| from_hex(s))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()?;
+    Some(root_from_path(leaf, &path, index))
 }
 
 #[cfg(test)]

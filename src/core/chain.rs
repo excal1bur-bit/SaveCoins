@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::core::hash::{
-    Hash, ZERO, hash_hex, hash_vec_hex, leading_zero_bits, meets_target, sha512, to_hex,
+    Hash, ZERO, from_hex, hash_hex, hash_vec_hex, leading_zero_bits, meets_target, sha512, to_hex,
 };
-use crate::core::merkle::merkle_root;
+use crate::core::merkle::{merkle_path, merkle_root};
 use crate::core::tx::{
     Transaction, block_subsidy, check_transfer, genesis_address, is_valid_address,
 };
@@ -47,14 +47,32 @@ pub const TARGET_BLOCK_SECONDS: u64 = 300;
 /// Timestamp span covered by one retarget window: 10 blocks contain 9 gaps.
 /// At the five-minute block target this is 2700 seconds.
 pub const TARGET_EPOCH_SECONDS: u64 = TARGET_BLOCK_SECONDS * (RETARGET_INTERVAL - 1);
-/// Nonce that gives the live genesis block 24 leading zero bits. Keeping it
-/// fixed makes chain construction instant instead of mining on every startup.
-const GENESIS_NONCE: u64 = 14_462_325;
+/// Nonce that gives the protocol-5 genesis block 24 leading zero bits with
+/// the transaction-root commitment in its header. Keeping it fixed makes chain
+/// construction instant instead of mining on every startup.
+const GENESIS_NONCE: u64 = 13_907_518;
 /// Nonce for the easier test-only target. The nonce is part of the hashed
 /// header, so a different target needs its own solution.
 #[cfg(test)]
-const TEST_GENESIS_NONCE: u64 = 445;
+const TEST_GENESIS_NONCE: u64 = 24;
 pub const MAX_BLOCKS_PER_TEMPLATE: usize = 1_000;
+
+/// Median-past-time becomes consensus-enforced at this height. The value is
+/// above the last pre-v5 block, so replaying the retired chain is unaffected;
+/// every node that starts from the new v5 genesis applies it to block 12 and
+/// later. MTP prevents a miner from dragging timestamps arbitrarily far into
+/// the future to manipulate the 10-block retarget window.
+pub const MTP_ACTIVATION_HEIGHT: u64 = 12;
+pub const MTP_WINDOW: usize = 11;
+
+/// Frozen weak-subjectivity checkpoints. Genesis is hardcoded in every node;
+/// later checkpoints are added by signed releases when the chain is long
+/// enough that a rewrite of those heights is economically implausible. A
+/// checkpoint mismatch is rejected even if the competing chain has more work.
+pub const CHECKPOINTS: &[(u64, &str)] = &[(
+    0,
+    "0000008f08d55db5182576509f9df27ea7d6086bc797fb378320f476b019e4f905d66cc717393fbfed25ff5ecb334dce1ad37bfaa6386354080b964132564191",
+)];
 
 /// The easiest target the network accepts (`2^(512-bits) - 1`). This is the
 /// equivalent of Bitcoin's `pow_limit`: difficulty may fall back to it but
@@ -117,7 +135,7 @@ fn target_to_f64(target: &Hash) -> f64 {
 /// Multiply a big-endian target by `multiplier` and divide by `divisor`,
 /// without needing a big-integer dependency. Retarget multipliers are small
 /// (at most 4x the span), so a 72-byte scratch buffer is enough.
-fn adjust_target(target: &Hash, multiplier: u64, divisor: u64) -> Hash {
+pub(crate) fn adjust_target(target: &Hash, multiplier: u64, divisor: u64) -> Hash {
     let mut wide = [0u8; 72];
     let mut carry = 0u128;
     for i in (0..64).rev() {
@@ -161,19 +179,46 @@ pub struct Block {
     pub target: Hash,
     pub nonce: u64,
     pub miner: String,
+    /// Merkle root of the ordered transaction ids. It is committed in the
+    /// block hash so light clients can prove transaction inclusion without
+    /// downloading every transaction in the block.
+    #[serde(with = "hash_hex")]
+    pub tx_root: Hash,
     pub transactions: Vec<Transaction>,
 }
 
 impl Block {
+    /// Ordered transaction ids committed by this block.
+    pub fn txids(&self) -> Vec<Hash> {
+        self.transactions.iter().map(Transaction::id).collect()
+    }
+
+    /// Canonical transaction-id Merkle root. Odd counts duplicate the last leaf.
+    pub fn computed_tx_root(&self) -> Hash {
+        merkle_root(&self.txids())
+    }
+
+    /// Fill in the transaction root after building a template.
+    pub fn with_tx_root(mut self) -> Self {
+        self.tx_root = self.computed_tx_root();
+        self
+    }
+
+    /// Merkle authentication path for transaction `index`.
+    pub fn tx_path(&self, index: usize) -> Vec<Hash> {
+        merkle_path(&self.txids(), index)
+    }
+
     pub fn canonical(&self) -> Vec<u8> {
         let txids: Vec<String> = self.transactions.iter().map(Transaction::id_hex).collect();
         format!(
-            "SVC-BLOCK-v2|{}|{}|{}|{}|{}|{}|{}",
+            "SVC-BLOCK-v2|{}|{}|{}|{}|{}|{}|{}|{}",
             self.index,
             to_hex(&self.previous_hash),
             self.timestamp,
             to_hex(&self.target),
             self.miner,
+            to_hex(&self.tx_root),
             txids.join(","),
             self.nonce
         )
@@ -281,28 +326,28 @@ impl Chain {
         Self::genesis_with_bits(GENESIS_BITS)
     }
 
-    /// Build the genesis block for a given floor. The nonce was found for the
-    /// live 24-bit target, so the same block also satisfies any easier target.
+    /// Build the genesis block for a given floor. Each nonce is bound to the
+    /// canonical header, including `tx_root`, so test and live targets need
+    /// separate solutions.
     fn genesis_with_bits(bits: u16) -> Block {
         let miner = genesis_address();
         let coinbase = Transaction::coinbase(&miner, 0, GENESIS_TIMESTAMP);
-        #[cfg(test)]
-        let nonce = if bits >= NETWORK_MIN_BITS {
-            GENESIS_NONCE
-        } else {
-            TEST_GENESIS_NONCE
-        };
-        #[cfg(not(test))]
-        let nonce = GENESIS_NONCE;
-        Block {
+        let mut block = Block {
             index: 0,
             previous_hash: ZERO,
             timestamp: GENESIS_TIMESTAMP,
             target: target_from_bits(bits),
-            nonce,
+            nonce: GENESIS_NONCE,
             miner,
+            tx_root: ZERO,
             transactions: vec![coinbase],
+        };
+        block.tx_root = block.computed_tx_root();
+        #[cfg(test)]
+        if bits < NETWORK_MIN_BITS {
+            block.nonce = TEST_GENESIS_NONCE;
         }
+        block
     }
 
     pub fn new() -> Self {
@@ -374,22 +419,12 @@ impl Chain {
     /// capped only at the easy end (`pow_limit`); there is no maximum
     /// difficulty, so hashpower growth keeps raising it indefinitely.
     pub fn expected_target(&self) -> Hash {
-        let next = self.height() + 1;
-        if !next.is_multiple_of(RETARGET_INTERVAL) || self.blocks.len() < RETARGET_INTERVAL as usize
-        {
-            return self.tip().target;
-        }
-        let previous = &self.blocks[self.blocks.len() - RETARGET_INTERVAL as usize];
-        let actual = self
-            .tip()
-            .timestamp
-            .saturating_sub(previous.timestamp)
-            .max(1);
-        // Like Bitcoin, limit a single retarget to a 4x change in either
-        // direction by clamping the observed timespan.
-        let clamped = actual.clamp(TARGET_EPOCH_SECONDS / 4, TARGET_EPOCH_SECONDS * 4);
-        let adjusted = adjust_target(&self.tip().target, clamped, TARGET_EPOCH_SECONDS);
-        adjusted.min(pow_limit())
+        let history = self
+            .blocks
+            .iter()
+            .map(|block| (block.timestamp, block.target))
+            .collect::<Vec<_>>();
+        expected_target_from(&history)
     }
 
     /// Load the chain from JSONL. Missing files start at the fresh genesis.
@@ -447,8 +482,19 @@ impl Chain {
         }
         let previous = self.tip().clone();
         let expected_target = self.expected_target();
-        let next_accounts =
-            validate_block(&block, &previous, &expected_target, &self.accounts, now)?;
+        let next_accounts = validate_block(
+            &block,
+            &previous,
+            &expected_target,
+            &self.accounts,
+            now,
+            &self.blocks,
+        )?;
+        if let Some(expected) = checkpoint_hash(block.index)
+            && block.hash() != expected
+        {
+            return Err(ChainError::Invalid(block.index, "checkpoint mismatch".into()).into());
+        }
         self.accounts = next_accounts;
         self.blocks.push(block);
         if persist {
@@ -549,8 +595,10 @@ impl Chain {
             target: self.expected_target(),
             nonce: 0,
             miner: miner.into(),
+            tx_root: ZERO,
             transactions: txs,
-        })
+        }
+        .with_tx_root())
     }
 
     fn append_last(&self) -> Result<()> {
@@ -593,6 +641,44 @@ impl Default for Chain {
     }
 }
 
+/// Retarget rule shared by full nodes and light clients. `history` contains
+/// `(timestamp, target)` pairs for blocks up to and including the parent.
+pub fn expected_target_from(history: &[(u64, Hash)]) -> Hash {
+    let Some((_, last_target)) = history.last() else {
+        return pow_limit();
+    };
+    let next = history.len() as u64;
+    if !next.is_multiple_of(RETARGET_INTERVAL) || history.len() < RETARGET_INTERVAL as usize {
+        return *last_target;
+    }
+    let (previous_time, _) = history[history.len() - RETARGET_INTERVAL as usize];
+    let (last_time, _) = history[history.len() - 1];
+    let actual = last_time.saturating_sub(previous_time).max(1);
+    let clamped = actual.clamp(TARGET_EPOCH_SECONDS / 4, TARGET_EPOCH_SECONDS * 4);
+    adjust_target(last_target, clamped, TARGET_EPOCH_SECONDS).min(pow_limit())
+}
+
+/// Median of the previous eleven timestamps, or `None` before the window fills.
+pub fn median_past_time(history: &[Block]) -> Option<u64> {
+    if history.len() < MTP_WINDOW {
+        return None;
+    }
+    let mut times: Vec<u64> = history[history.len() - MTP_WINDOW..]
+        .iter()
+        .map(|block| block.timestamp)
+        .collect();
+    times.sort_unstable();
+    Some(times[MTP_WINDOW / 2])
+}
+
+/// Frozen checkpoint hash for a height, if one is defined in this build.
+pub fn checkpoint_hash(height: u64) -> Option<Hash> {
+    CHECKPOINTS
+        .iter()
+        .find(|(checkpoint_height, _)| *checkpoint_height == height)
+        .and_then(|(_, hash)| from_hex(hash).ok())
+}
+
 /// Validate a block against the current tip and account state; return the new state.
 pub fn validate_block(
     block: &Block,
@@ -600,6 +686,7 @@ pub fn validate_block(
     expected_target: &Hash,
     accounts: &HashMap<String, Account>,
     now: u64,
+    history: &[Block],
 ) -> Result<HashMap<String, Account>> {
     if block.index != previous.index + 1 {
         return Err(ChainError::WrongHeight(block.index).into());
@@ -613,8 +700,21 @@ pub fn validate_block(
     if block.timestamp <= previous.timestamp || block.timestamp > now.saturating_add(120) {
         return Err(ChainError::BadTimestamp(block.index).into());
     }
+    // Median-past-time stops a miner from using an extreme timestamp to steer
+    // the next retarget. It activates above the retired chain and is checked
+    // against the previous eleven blocks rather than local wall time.
+    if block.index >= MTP_ACTIVATION_HEIGHT
+        && median_past_time(history).is_none_or(|median| block.timestamp <= median)
+    {
+        return Err(ChainError::BadTimestamp(block.index).into());
+    }
     if !meets_target(&block.hash(), &block.target) {
         return Err(ChainError::WeakPoW(block.index).into());
+    }
+    if block.tx_root != block.computed_tx_root() {
+        return Err(
+            ChainError::Invalid(block.index, "transaction Merkle root mismatch".into()).into(),
+        );
     }
     if !is_valid_address(&block.miner) {
         return Err(ChainError::Invalid(block.index, "invalid miner address".into()).into());
@@ -747,6 +847,10 @@ mod tests {
         let genesis = Chain::genesis_with_bits(NETWORK_MIN_BITS);
         assert_eq!(difficulty_bits(&genesis.target), NETWORK_MIN_BITS);
         assert!(meets_target(&genesis.hash(), &genesis.target));
+        assert_eq!(
+            crate::core::hash::to_hex(&genesis.hash()),
+            crate::core::hash::to_hex(&checkpoint_hash(0).unwrap())
+        );
     }
 
     #[test]
@@ -957,5 +1061,38 @@ mod tests {
         block = mine(block);
         block.target = target_from_bits(9);
         assert!(chain.push(block, GENESIS_TIMESTAMP + 10, false).is_err());
+    }
+
+    #[test]
+    fn median_past_time_rejects_stale_timestamps_after_activation() {
+        let mut chain = Chain::new();
+        let mut timestamp = GENESIS_TIMESTAMP;
+        for _ in 1..=MTP_ACTIVATION_HEIGHT + 1 {
+            timestamp += 300;
+            let template = chain.template(&genesis_address(), &[], timestamp).unwrap();
+            chain.push(mine(template), timestamp, false).unwrap();
+        }
+        assert_eq!(chain.height(), MTP_ACTIVATION_HEIGHT + 1);
+        assert!(
+            median_past_time(&chain.blocks)
+                .is_some_and(|median| median == GENESIS_TIMESTAMP + 300 * 8)
+        );
+        let stale = chain
+            .template(&genesis_address(), &[], GENESIS_TIMESTAMP + 1)
+            .unwrap();
+        assert!(
+            chain
+                .push(mine(stale), GENESIS_TIMESTAMP + 1, false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn block_with_mismatched_tx_root_is_rejected() {
+        let mut chain = Chain::new();
+        let timestamp = GENESIS_TIMESTAMP + 10;
+        let mut block = mine(chain.template(&genesis_address(), &[], timestamp).unwrap());
+        block.tx_root = ZERO;
+        assert!(chain.push(block, timestamp, false).is_err());
     }
 }

@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rand::RngCore;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -22,15 +22,27 @@ use crate::core::tx::{Transaction, check_transfer};
 use crate::net::arti::ArtiNetwork;
 use crate::net::endpoint::PeerEndpoint;
 use crate::net::identity::NodeIdentity;
-use crate::net::peers::{PeerStore, merge_gossip};
+use crate::net::peers::{MAX_ADDR_BATCH, PeerStore, merge_gossip};
 use crate::net::protocol::{
-    MAX_GOSSIP_HOPS, Message, PROTOCOL_VERSION, PeerRecord, decode_piece, encode_piece, now,
-    read_message, write_message,
+    MAX_GOSSIP_HOPS, MIN_PROTOCOL_VERSION, Message, PROTOCOL_VERSION, PeerRecord, decode_piece,
+    encode_piece, now, read_message, write_message,
 };
 use crate::net::seeds;
 use crate::node::rpc::{self, DEFAULT_RPC, RpcContext};
 
 const MAX_MEMPOOL: usize = 4096;
+/// Bounded outbound queue and incoming message budget per connection. Both
+/// stop a single peer from exhausting memory or CPU before scoring can evict it.
+const PEER_QUEUE: usize = 256;
+const MESSAGES_PER_WINDOW: u32 = 250;
+const MESSAGE_WINDOW_SECONDS: u64 = 10;
+type PeerSender = mpsc::Sender<Message>;
+
+fn queue(sender: &PeerSender, message: Message) -> Result<()> {
+    sender
+        .try_send(message)
+        .map_err(|error| anyhow!("peer queue full or closed: {error}"))
+}
 /// Default port for the automatic clearnet peer listener.
 pub const DEFAULT_CLEARNET_PORT: u16 = 9411;
 
@@ -176,7 +188,7 @@ pub struct NodeState {
     pub local_peer: Mutex<PeerRecord>,
     /// Additional signed records we advertise (currently the clearnet endpoint).
     pub local_extra_peers: Mutex<Vec<PeerRecord>>,
-    pub connections: Mutex<HashMap<String, mpsc::UnboundedSender<Message>>>,
+    pub connections: Mutex<HashMap<String, PeerSender>>,
     /// Manifest advertised by each connected peer (keyed like `connections`).
     manifests: Mutex<HashMap<String, Manifest>>,
     /// Divergent suffix downloads, one per connection.
@@ -525,7 +537,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (sender, mut outgoing) = mpsc::unbounded_channel::<Message>();
+    let (sender, mut outgoing) = mpsc::channel::<Message>(PEER_QUEUE);
 
     let id = state.next_connection.fetch_add(1, Ordering::Relaxed);
     let temporary_key = format!("pending-{id}");
@@ -553,7 +565,7 @@ where
         height,
         work,
     );
-    sender.send(version)?;
+    queue(&sender, version)?;
 
     let mut key = temporary_key.clone();
     let result = connection_loop(&state, &sender, &mut reader, &mut key).await;
@@ -573,11 +585,38 @@ where
 
 async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
     state: &Arc<NodeState>,
-    sender: &mpsc::UnboundedSender<Message>,
+    sender: &PeerSender,
     reader: &mut R,
     key: &mut String,
 ) -> Result<()> {
+    let mut handshaked = false;
+    let mut window_start = Instant::now();
+    let mut window_count = 0u32;
     while let Some(message) = read_message(reader).await? {
+        if window_start.elapsed() >= Duration::from_secs(MESSAGE_WINDOW_SECONDS) {
+            window_start = Instant::now();
+            window_count = 0;
+        }
+        window_count += 1;
+        if window_count > MESSAGES_PER_WINDOW {
+            state.peers.lock().unwrap().penalize(key, 25);
+            bail!("peer exceeded the message rate limit");
+        }
+        // Only handshake and liveness messages are accepted before `verack`.
+        // This prevents an unauthenticated peer from filling our manifest/fork
+        // state or forcing expensive block validation work.
+        if !handshaked
+            && !matches!(
+                message,
+                Message::Version { .. }
+                    | Message::Verack
+                    | Message::Ping { .. }
+                    | Message::Pong { .. }
+            )
+        {
+            state.peers.lock().unwrap().penalize(key, 10);
+            bail!("peer sent data before the handshake completed");
+        }
         match message {
             Message::Version {
                 version,
@@ -586,29 +625,47 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 height,
                 work,
             } => {
-                if version != PROTOCOL_VERSION {
-                    sender.send(Message::Error {
-                        message: "unsupported protocol version".into(),
-                    })?;
+                if handshaked {
+                    state.peers.lock().unwrap().penalize(key, 5);
+                    continue;
+                }
+                if version < MIN_PROTOCOL_VERSION || version > PROTOCOL_VERSION {
+                    queue(
+                        sender,
+                        Message::Error {
+                            message: format!(
+                                "unsupported protocol version {version}; need {PROTOCOL_VERSION}"
+                            ),
+                        },
+                    )?;
                     continue;
                 }
                 let our_genesis = state.chain.lock().unwrap().blocks[0].hash_hex();
                 if genesis != our_genesis {
-                    sender.send(Message::Error {
-                        message: "different genesis network".into(),
-                    })?;
+                    queue(
+                        sender,
+                        Message::Error {
+                            message: "different genesis network".into(),
+                        },
+                    )?;
                     continue;
                 }
                 if peer.verify_identity().is_err() {
-                    sender.send(Message::Error {
-                        message: "unsigned or invalid peer identity".into(),
-                    })?;
+                    queue(
+                        sender,
+                        Message::Error {
+                            message: "unsigned or invalid peer identity".into(),
+                        },
+                    )?;
                     continue;
                 }
                 if peer.public_key == state.identity.public_key_hex() {
-                    sender.send(Message::Error {
-                        message: "self connection".into(),
-                    })?;
+                    queue(
+                        sender,
+                        Message::Error {
+                            message: "self connection".into(),
+                        },
+                    )?;
                     continue;
                 }
                 state.note_height(height);
@@ -630,27 +687,37 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     }
                 }
                 *key = endpoint;
-                sender.send(Message::Verack)?;
-                sender.send(Message::GetAddr)?;
-                sender.send(Message::Manifest(state.chain.lock().unwrap().manifest()))?;
-                sender.send(Message::Addr {
-                    peers: state.peers.lock().unwrap().gossip(key, 1000),
-                    hops: 0,
-                })?;
+                queue(sender, Message::Verack)?;
+                queue(sender, Message::GetAddr)?;
+                queue(
+                    sender,
+                    Message::Manifest(state.chain.lock().unwrap().manifest()),
+                )?;
+                queue(
+                    sender,
+                    Message::Addr {
+                        peers: state.peers.lock().unwrap().gossip(key, 1000),
+                        hops: 0,
+                    },
+                )?;
                 let txs = state.mempool.lock().unwrap().clone();
                 if !txs.is_empty() {
-                    sender.send(Message::Mempool { txs })?;
+                    queue(sender, Message::Mempool { txs })?;
                 }
                 request_missing(state, sender)?;
             }
             Message::Verack => {
-                // Handshake ack; nothing to do.
+                handshaked = true;
             }
             Message::GetAddr => {
                 let peers = state.peers.lock().unwrap().gossip(key, 1000);
-                sender.send(Message::Addr { peers, hops: 0 })?;
+                queue(sender, Message::Addr { peers, hops: 0 })?;
             }
             Message::Addr { peers, hops } => {
+                if peers.len() > MAX_ADDR_BATCH {
+                    state.peers.lock().unwrap().penalize(key, 15);
+                    bail!("oversized addr batch");
+                }
                 let our_key = state.identity.public_key_hex().to_string();
                 let discovered = {
                     let mut store = state.peers.lock().unwrap();
@@ -675,7 +742,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 request_missing(state, sender)?;
             }
             Message::Ping { nonce } => {
-                sender.send(Message::Pong { nonce })?;
+                queue(sender, Message::Pong { nonce })?;
             }
             Message::Pong { nonce } => {
                 let _ = nonce;
@@ -686,15 +753,22 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
             }
             Message::Manifest(manifest) => {
                 if manifest.genesis != state.chain.lock().unwrap().blocks[0].hash() {
-                    sender.send(Message::Error {
-                        message: "manifest from another network".into(),
-                    })?;
+                    queue(
+                        sender,
+                        Message::Error {
+                            message: "manifest from another network".into(),
+                        },
+                    )?;
                     continue;
                 }
                 if !manifest.is_consistent() {
-                    sender.send(Message::Error {
-                        message: "inconsistent manifest".into(),
-                    })?;
+                    state.peers.lock().unwrap().penalize(key, 10);
+                    queue(
+                        sender,
+                        Message::Error {
+                            message: "inconsistent manifest".into(),
+                        },
+                    )?;
                     continue;
                 }
                 state
@@ -706,7 +780,10 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 sync_from_peer(state, key, &manifest, sender)?;
             }
             Message::GetManifest => {
-                sender.send(Message::Manifest(state.chain.lock().unwrap().manifest()))?;
+                queue(
+                    sender,
+                    Message::Manifest(state.chain.lock().unwrap().manifest()),
+                )?;
             }
             Message::Inv {
                 height,
@@ -726,23 +803,30 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                         (true, Some(manifest)) => {
                             sync_from_peer(state, key, &manifest, sender)?;
                         }
-                        _ => sender.send(Message::GetManifest)?,
+                        _ => queue(sender, Message::GetManifest)?,
                     }
                 }
             }
             Message::GetData { index } => match state.chain.lock().unwrap().piece(index) {
-                Some(data) => sender.send(Message::Block {
-                    index,
-                    data: encode_piece(&data)?,
-                })?,
-                None => sender.send(Message::Error {
-                    message: format!("block {index} unavailable"),
-                })?,
+                Some(data) => queue(
+                    sender,
+                    Message::Block {
+                        index,
+                        data: encode_piece(&data)?,
+                    },
+                )?,
+                None => queue(
+                    sender,
+                    Message::Error {
+                        message: format!("block {index} unavailable"),
+                    },
+                )?,
             },
             Message::Block { index, data } => {
                 let bytes = match decode_piece(&data) {
                     Ok(bytes) => bytes,
                     Err(error) => {
+                        state.peers.lock().unwrap().penalize(key, 5);
                         tracing::debug!("invalid block encoding: {error}");
                         continue;
                     }
@@ -750,6 +834,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 let block: Block = match serde_json::from_slice(&bytes) {
                     Ok(block) => block,
                     Err(error) => {
+                        state.peers.lock().unwrap().penalize(key, 5);
                         tracing::debug!("invalid block payload: {error}");
                         continue;
                     }
@@ -798,7 +883,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 };
                 match step {
                     Some(ForkStep::Request(next)) => {
-                        sender.send(Message::GetData { index: next })?;
+                        queue(sender, Message::GetData { index: next })?;
                         continue;
                     }
                     Some(ForkStep::Finish(pull)) => {
@@ -870,11 +955,11 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
     Ok(())
 }
 
-fn request_missing(state: &NodeState, sender: &mpsc::UnboundedSender<Message>) -> Result<()> {
+fn request_missing(state: &NodeState, sender: &PeerSender) -> Result<()> {
     let height = state.chain.lock().unwrap().height();
     let target = state.target_height.load(Ordering::Relaxed);
     if height < target {
-        sender.send(Message::GetData { index: height + 1 })?;
+        queue(sender, Message::GetData { index: height + 1 })?;
     }
     Ok(())
 }
@@ -915,7 +1000,7 @@ fn sync_from_peer(
     state: &Arc<NodeState>,
     key: &str,
     manifest: &Manifest,
-    sender: &mpsc::UnboundedSender<Message>,
+    sender: &PeerSender,
 ) -> Result<()> {
     let (start, local_height) = {
         let chain = state.chain.lock().unwrap();
@@ -928,7 +1013,7 @@ fn sync_from_peer(
     if start > local_height {
         state.forks.lock().unwrap().remove(key);
         if start == local_height + 1 {
-            sender.send(Message::GetData { index: start })?;
+            queue(sender, Message::GetData { index: start })?;
         }
         return Ok(());
     }
@@ -954,7 +1039,7 @@ fn sync_from_peer(
     let next = forks.get(key).map(ForkPull::next).unwrap_or(start);
     drop(forks);
     if next <= manifest.height {
-        sender.send(Message::GetData { index: next })?;
+        queue(sender, Message::GetData { index: next })?;
     }
     Ok(())
 }
@@ -1073,7 +1158,7 @@ pub fn broadcast(state: &NodeState, message: Message, exclude: Option<&str>) {
         if exclude.is_some_and(|excluded| excluded == key) {
             continue;
         }
-        if let Err(error) = sender.send(message.clone()) {
+        if let Err(error) = sender.try_send(message.clone()) {
             tracing::debug!("dropping peer {key}: send failed ({error})");
         }
     }
@@ -1279,7 +1364,7 @@ mod tests {
             .push(outcome.block.clone(), now(), false)
             .unwrap();
 
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (sender, mut receiver) = mpsc::channel(PEER_QUEUE);
         state
             .connections
             .lock()
@@ -1442,7 +1527,7 @@ mod tests {
                 let sender = a.connections.lock().unwrap().get(&endpoint).cloned();
                 if let Some(sender) = sender {
                     sender
-                        .send(Message::Mempool {
+                        .try_send(Message::Mempool {
                             txs: vec![tx.clone()],
                         })
                         .unwrap();
@@ -1471,5 +1556,107 @@ mod tests {
 
         task_a.abort();
         task_b.abort();
+    }
+
+    /// Build a valid signed peer record for a test client.
+    fn client_peer(label: &str, state: &Arc<NodeState>) -> PeerRecord {
+        let onion = format!("{}.onion", label.repeat(56));
+        let identity = NodeIdentity::generate().unwrap();
+        let chain = state.chain.lock().unwrap();
+        let mut peer = PeerRecord::new(
+            PeerEndpoint::onion(&onion, 80).unwrap(),
+            chain.height(),
+            chain.tip().hash_hex(),
+        );
+        peer.sign(&identity).unwrap();
+        peer
+    }
+
+    #[tokio::test]
+    async fn data_before_verack_is_rejected_and_scored() {
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let state = test_state("a");
+        let genesis = state.chain.lock().unwrap().blocks[0].hash_hex();
+        let peer = client_peer("b", &state);
+        let endpoint = peer.endpoint();
+        let task = tokio::spawn(handle_connection(state.clone(), server, None));
+
+        // Drain the server's initial Version.
+        let _ = read_message(&mut client).await.unwrap().unwrap();
+        write_message(&mut client, &Message::version(peer, genesis, 0, 0.0))
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_message(&mut client).await.unwrap(),
+            Some(Message::Verack)
+        ));
+        write_message(&mut client, &Message::GetAddr).await.unwrap();
+        // The server must terminate the connection instead of processing data.
+        let closed = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("connection was not dropped")
+            .unwrap();
+        assert!(closed.is_err());
+        assert_eq!(state.peers.lock().unwrap().score(&endpoint), -10);
+    }
+
+    #[tokio::test]
+    async fn old_protocol_version_is_rejected() {
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let state = test_state("a");
+        let genesis = state.chain.lock().unwrap().blocks[0].hash_hex();
+        let peer = client_peer("b", &state);
+        let task = tokio::spawn(handle_connection(state.clone(), server, None));
+
+        let _ = read_message(&mut client).await.unwrap().unwrap();
+        write_message(
+            &mut client,
+            &Message::Version {
+                version: MIN_PROTOCOL_VERSION - 1,
+                peer,
+                genesis,
+                height: 0,
+                work: 0.0,
+            },
+        )
+        .await
+        .unwrap();
+        let reply = read_message(&mut client).await.unwrap().unwrap();
+        assert!(matches!(reply, Message::Error { .. }));
+        assert!(state.peers.lock().unwrap().is_empty());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn flooding_a_connection_triggers_rate_limit() {
+        let (client, server) = tokio::io::duplex(1024 * 1024);
+        let state = test_state("a");
+        let genesis = state.chain.lock().unwrap().blocks[0].hash_hex();
+        let peer = client_peer("b", &state);
+        let endpoint = peer.endpoint();
+        let task = tokio::spawn(handle_connection(state.clone(), server, None));
+
+        let (mut reader, mut writer) = tokio::io::split(client);
+        // Drain replies so the bounded outbound channel cannot stall the server
+        // before it reads the flood.
+        let drain =
+            tokio::spawn(async move { while let Ok(Some(_)) = read_message(&mut reader).await {} });
+        write_message(&mut writer, &Message::version(peer, genesis, 0, 0.0))
+            .await
+            .unwrap();
+        for nonce in 0..MESSAGES_PER_WINDOW as u64 + 10 {
+            if write_message(&mut writer, &Message::Ping { nonce })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("rate limit did not disconnect peer");
+        drain.abort();
+        assert!(outcome.unwrap().is_err());
+        assert!(state.peers.lock().unwrap().score(&endpoint) <= -25);
     }
 }

@@ -2,6 +2,11 @@ plugins {
     id 'com.android.application'
 }
 
+def releaseKeystore = System.getenv("SVC_KEYSTORE_PATH")
+def releaseStorePassword = System.getenv("SVC_KEYSTORE_PASSWORD")
+def releaseKeyAlias = System.getenv("SVC_KEY_ALIAS")
+def releaseKeyPassword = System.getenv("SVC_KEY_PASSWORD")
+
 android {
     namespace 'eu.savecoin.wallet'
     compileSdk 35
@@ -10,14 +15,28 @@ android {
         applicationId "eu.savecoin.wallet"
         minSdk 26
         targetSdk 35
-        versionCode 3
-        versionName "0.4.0"
+        versionCode 4
+        versionName "0.5.0"
+    }
+
+    signingConfigs {
+        release {
+            if (releaseKeystore && releaseStorePassword && releaseKeyAlias && releaseKeyPassword) {
+                storeFile file(releaseKeystore)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (releaseKeystore && releaseStorePassword && releaseKeyAlias && releaseKeyPassword) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 

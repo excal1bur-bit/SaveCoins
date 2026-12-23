@@ -72,6 +72,12 @@ impl NodeIdentity {
         Ok(SigningKey::random(&mut rand::rngs::OsRng))
     }
 
+    /// Construct an identity from a fixed P-521 private scalar (used by
+    /// conformance vectors and reproducible tests). Never expose a real key.
+    pub fn from_secret_hex(secret_hex: &str) -> Result<Self> {
+        Self::from_secret(secret_hex)
+    }
+
     fn from_secret(secret_hex: &str) -> Result<Self> {
         let bytes = hex::decode(secret_hex.trim()).context("invalid identity key hex")?;
         let signing = SigningKey::from_slice(&bytes).context("invalid P-521 identity key")?;

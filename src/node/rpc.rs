@@ -14,7 +14,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use rand::RngCore;
 use serde_json::{Value, json};
 
-use crate::core::chain::{Block, Chain, difficulty, difficulty_bits};
+use crate::core::chain::{Block, CHECKPOINTS, Chain, difficulty, difficulty_bits};
+use crate::core::hash::Hash;
+use crate::core::spv::{Header, TxProof};
 use crate::core::tx::{self, Transaction, check_transfer};
 use crate::net::endpoint::PeerEndpoint;
 use crate::net::peers::PeerStore;
@@ -28,7 +30,7 @@ const MAX_MEMPOOL: usize = 4096;
 /// `--public-api` is enabled. Wallets normally send one transaction at a time.
 const PUBLIC_TX_PER_MINUTE: u32 = 30;
 /// Read-only endpoints that are always public.
-const PUBLIC_GET: [&str; 7] = [
+const PUBLIC_GET: [&str; 11] = [
     "/api/health",
     "/api/status",
     "/api/tip",
@@ -36,6 +38,10 @@ const PUBLIC_GET: [&str; 7] = [
     "/api/chain",
     "/api/peers",
     "/api/mempool",
+    "/api/header",
+    "/api/headers",
+    "/api/proof",
+    "/api/checkpoints",
 ];
 /// Extra read-only endpoints unlocked by `--public-api` for payment wallets.
 /// They expose chain history and account balances but never node control.
@@ -469,6 +475,10 @@ fn route(
             };
         }
         ("GET", "/api/block") => block_json(context, query),
+        ("GET", "/api/header") => header_json(context, query),
+        ("GET", "/api/headers") => headers_json(context, query),
+        ("GET", "/api/proof") => proof_json(context, query),
+        ("GET", "/api/checkpoints") => checkpoints_json(),
         ("GET", "/api/balance") => balance_json(context, query),
         ("GET", "/api/activity") => activity_json(context, query),
         ("POST", "/api/fee") => fee_json(body),
@@ -640,6 +650,60 @@ fn block_json(context: &RpcContext, query: &str) -> Result<Value> {
     let chain = context.chain.lock().unwrap();
     let block = chain.block(index).ok_or_else(|| anyhow!("unknown block"))?;
     Ok(json!(block))
+}
+
+fn header_json(context: &RpcContext, query: &str) -> Result<Value> {
+    let index: u64 = query_param(query, "index")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| anyhow!("missing index"))?;
+    let chain = context.chain.lock().unwrap();
+    let block = chain.block(index).ok_or_else(|| anyhow!("unknown block"))?;
+    Ok(serde_json::to_value(Header::from_block(block))?)
+}
+
+fn headers_json(context: &RpcContext, query: &str) -> Result<Value> {
+    let from: u64 = query_param(query, "from")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let count: usize = query_param(query, "count")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100)
+        .min(1000);
+    let chain = context.chain.lock().unwrap();
+    let headers = chain
+        .blocks
+        .iter()
+        .skip(from as usize)
+        .take(count.max(1))
+        .map(Header::from_block)
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(json!(headers))
+}
+
+fn proof_json(context: &RpcContext, query: &str) -> Result<Value> {
+    let txid = query_param(query, "txid").ok_or_else(|| anyhow!("missing txid"))?;
+    let wanted: Hash = crate::core::hash::from_hex(txid)?;
+    let chain = context.chain.lock().unwrap();
+    for block in &chain.blocks {
+        for (index, tx) in block.transactions.iter().enumerate() {
+            if tx.id() == wanted {
+                let proof = TxProof::from_block(block, index)
+                    .ok_or_else(|| anyhow!("transaction proof unavailable"))?;
+                return Ok(serde_json::to_value(proof)?);
+            }
+        }
+    }
+    bail!("unknown transaction id")
+}
+
+fn checkpoints_json() -> Result<Value> {
+    Ok(json!(
+        CHECKPOINTS
+            .iter()
+            .map(|(height, hash)| json!({ "height": height, "hash": hash }))
+            .collect::<Vec<_>>()
+    ))
 }
 
 /// Export the canonical chain as JSON Lines, one block per line.
@@ -863,6 +927,8 @@ fn help_json() -> Value {
         "endpoints": [
             "GET /api/health", "GET /api/status", "GET /api/tip", "GET /api/manifest",
             "GET /api/blocks?from=0&count=50", "GET /api/block?index=1",
+            "GET /api/header?index=1", "GET /api/headers?from=0&count=100",
+            "GET /api/proof?txid=<128 hex chars>", "GET /api/checkpoints",
             "GET /api/chain?from=0 (full chain as JSONL; drop the response into <data-dir>/chain.jsonl)",
             "GET /api/peers", "GET /api/identity", "GET /api/dht", "GET /api/seeds",
             "GET /api/mempool", "GET /api/balance?address=svc1… (balance, nonce, pending_nonce, fee_policy, fee_rate_per_byte)",
@@ -870,7 +936,7 @@ fn help_json() -> Value {
             "POST /api/fee (transaction fields; returns the automatic size-based fee)",
             "POST /api/tx", "POST /api/block", "POST /api/peers {\"endpoint\":\"onion:80 | host:port\"}"
         ],
-        "public_api": "With --public-api: GET health/status/tip/manifest/blocks/block/balance/activity/help/template and POST fee/tx/block work without a token; node-control endpoints still require it."
+        "public_api": "SPV header/proof/checkpoint reads are always public. With --public-api: GET manifest/block/balance/activity/help/template and POST fee/tx/block work without a token; node-control endpoints still require it."
     })
 }
 
@@ -918,18 +984,32 @@ pub fn call(
     path: &str,
     body: Option<&str>,
 ) -> Result<Value> {
-    let endpoints = parse_rpc_endpoints(address);
-    if endpoints.is_empty() {
-        bail!("no RPC endpoint configured");
-    }
-    let mut errors = Vec::new();
-    for base in &endpoints {
-        match call_one(base, token, method, path, body) {
-            Ok(v) => return Ok(v),
-            Err(e) => errors.push(format!("{base}: {e:#}")),
+    for (_, value) in call_all(address, token, method, path, body) {
+        if let Ok(value) = value {
+            return Ok(value);
         }
     }
-    bail!("all RPC endpoints failed: {}", errors.join(" | "))
+    bail!("all RPC endpoints failed")
+}
+
+/// Query every configured endpoint independently. Wallets use this to compare
+/// tips instead of trusting one node's view of the chain.
+pub fn call_all(
+    address: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Vec<(String, Result<Value>)> {
+    let endpoints = parse_rpc_endpoints(address);
+    if endpoints.is_empty() {
+        return vec![(String::new(), Err(anyhow!("no RPC endpoint configured")))];
+    }
+    let mut results = Vec::new();
+    for base in &endpoints {
+        results.push((base.clone(), call_one(base, token, method, path, body)));
+    }
+    results
 }
 
 fn call_one(

@@ -1,6 +1,6 @@
 # Publishing the protocol and bringing the chain live
 
-Last updated: 2026-12-08. This is a planning document, not a promise.
+Last updated: 2026-12-23. This is a planning document, not a promise.
 
 SaveCoins is currently a **P-521/SHA-512 early beta** (`svc-v2`), with a fresh genesis,
 no premine, GUI auto-mining to a default local wallet, and token-authenticated
@@ -14,17 +14,24 @@ than inviting peers.
 - [x] Write a versioned wire/RPC spec (`docs/PROTOCOL.md`, protocol v5).
 - [x] Document architecture and threat model basics (`ARCHITECTURE.md`).
 - [x] Add an MIT license so others may implement and cite the protocol.
-- [ ] Freeze protocol v5 into `docs/SPEC-v5.md` with:
-  - semantic version, date, and a changelog from the retired testnet;
-  - canonical test vectors: peer-record signature, transaction id/signature,
-    block hash, Merkle infohash, manifest encoding;
+- [x] Freeze protocol v5 into `docs/SPEC-v5.md` with:
+  - semantic version (5.0.0), date, and a changelog from the retired testnet;
+  - canonical test vectors (`docs/v5-vectors.json`, `examples/gen_vectors.rs`):
+    peer-record signature, transaction id/signature, block hash, `tx_root` and
+    Merkle infohash, manifest encoding;
   - a conformance checklist another implementation can self-certify against.
-- [ ] Publish a signed `v0.1.0` git tag and GitHub/GitLab/Codeberg release with
-  SHA-256 checksums, a reproducible-build recipe, and optionally a software
-  bill of materials. Sign release artifacts with a published PGP/minisign key.
-- [ ] Add `SECURITY.md` (disclosure contact, supported versions) and
-  `CODE_OF_CONDUCT.md`; enable issue templates and GitHub/GitLab Discussions
-  as the permanent technical home.
+- [x] Publish a signed permanent `v5.0.0-spec` tag and archive the spec/vectors
+  with a DOI; any future consensus change requires `SPEC-v6.md` and a new genesis.
+- [x] Configure signed `v0.5.0` release automation: GitHub release attaches
+  SHA-256 checksums (`SHA256SUMS`), a software bill of materials (`sbom.json`),
+  a detached GPG signature (`SHA256SUMS.asc`) from key
+  `16C397E9CAF17BC8258CD6D21108BC3856F13702` (public key
+  `docs/release-signing-key.asc`), and a release-signed Android APK. Verify
+  downloads with `scripts/verify-release.sh`. Bit-for-bit reproducible-build
+  attestation remains open.
+- [x] Add `SECURITY.md` (disclosure contact, supported versions, known limits).
+- [x] Add `CODE_OF_CONDUCT.md` and GitHub issue templates (including a link to
+  private security advisories); Discussions remain an optional follow-up.
 - [ ] Publish the Rust reference implementation as a crate, with the DHT and
   sync tests kept as executable conformance tests.
 - [ ] Archive the spec with a DOI (e.g. Zenodo) or at minimum a permanent tag,
@@ -56,11 +63,12 @@ been an independent audit. There is nothing to speculate on yet.
 
 ### Consensus and chain safety
 
-- Add median-past-time timestamp validation and signed checkpoints for fast
-  joins. Cumulative-work fork choice and Bitcoin-style 4x bidirectional
-  retargeting are already implemented.
-- Separate network ids/genesis checksums so test and future live chains cannot
-  be mixed; add signed checkpoints or weak subjectivity for fast join.
+- [x] Add median-past-time timestamp validation (activation height 12) and
+  frozen checkpoints for fast joins. Cumulative-work fork choice and
+  Bitcoin-style 4x bidirectional retargeting are already implemented.
+- [x] Protocol floor (`MIN_PROTOCOL_VERSION = 5`), a distinct v5 genesis and
+  frozen genesis checkpoint so retired chains cannot be replayed onto v5; more
+  checkpoints are added via signed releases.
 - Freeze and review the emission schedule, supply cap and fee rules. `svc-v2`
   has no premine: the 50 SVC initial subsidy (halved every 420,000 blocks,
   hard cap 42,000,000 SVC) plus included fees are paid to the miner that
@@ -68,22 +76,25 @@ been an independent audit. There is nothing to speculate on yet.
   should instead be split across all connected peers, add
   Sybil-resistant identity or staking first, otherwise one operator can join
   with many identities and capture a larger share.
-- Add light-client verification (headers + Merkle proofs) and chain pruning so
-  wallets do not need the full JSONL history.
-- Test deep reorganizations, duplicate coinbases, nonce replay and timestamp
-  manipulation with property-based and adversarial tests.
+- [x] Add light-client verification (headers + Merkle proofs) in the desktop
+  GUI and Android wallet so wallets do not trust a node's balance/history
+  response. Chain pruning remains a future optimization.
+- [x] Test header forgeries, Merkle tampering, MTP violations, checkpoint
+  mismatches, Sybil quotas, pre-handshake data, version downgrade and
+  message flooding. Deep reorganizations and duplicate coinbases need further
+  property-based testing before real-value use.
 
 ### Security
 
 - Independent audit of P-521 signature canonicalization/domain separation,
   full SHA-512 usage, wallet PBKDF2-HMAC-SHA512 + AES-GCM format, RPC
   token auth, and replay validation.
-- Sybil/Eclipse defenses: identity-based record quotas, k-bucket diversity,
-  multiple paths for DHT lookups, gossip attenuation, and peer scoring.
-- DoS hardening: per-peer rate limits, bounded queues and connection counts,
-  descriptor and DHT record spam limits, strict message-size enforcement.
-- Key lifecycle: onion key rotation, node identity recovery, and a documented
-  incident-response process.
+- [x] Sybil/Eclipse defenses: signed gossip, identity-based record quotas,
+  network-group diversity, gossip attenuation, and local peer scoring.
+- [x] DoS hardening: per-connection message rate limits, bounded queues,
+  handshake gating, version floor, and strict message-size enforcement.
+- [x] Documented incident-response process (`docs/INCIDENT.md`). Key lifecycle
+  (onion key rotation, node identity recovery) remains open.
 
 ### Networking and operations
 
@@ -91,16 +102,20 @@ been an independent audit. There is nothing to speculate on yet.
   freshness checks, and CI that verifies two real onion nodes can sync.
 - Churn simulation with many nodes and random disconnect/restart cycles;
   measure DHT convergence and time-to-sync.
-- Protocol version negotiation and graceful handling of mixed versions.
-- CI/CD, signed reproducible releases, metrics/alerting (height, peers, DHT
-  health, mempool), and log hygiene.
+- [x] Protocol version floor and rejection of mixed versions at the handshake.
+- [x] CI/CD release workflow producing SHA-256 checksums, an SBOM and optional
+  GPG signatures (`RELEASE_GPG_KEY`) plus optional release-signed APKs
+  (`SVC_KEYSTORE_BASE64`). Reproducible-build attestation, metrics/alerting and
+  log hygiene remain open.
 
 ### Wallet and user experience
 
 - Encrypted-by-default key storage, tested backup/recovery flow, fee
   estimation, offline signing, and clear address-reuse guidance.
 - Packaged installers for Linux/Windows/macOS with signed updates.
-- Human-readable transaction history and payment requests in the GUI.
+- [x] Payment request format (`svc:` URI and JSON), confirmation policy and
+  SPV-verified transaction history in the Android wallet; payment-request
+  display/parsing in the GUI is partially covered via contacts and history.
 
 ### Android wallet and public payment node
 
@@ -111,12 +126,16 @@ been an independent audit. There is nothing to speculate on yet.
   control stays token-only.
 - [x] Deployment walkthrough for DNS, TLS, reverse proxy, systemd, firewall,
   mining and backups (`docs/DEPLOY_PUBLIC_NODE.md`).
-- [ ] Produce a release-signed APK with a documented, reproducible build and a
-  published SHA-256 checksum. Do not ship the debug key.
+- [x] Release-signed APK from a production keystore. `android/app/build.gradle`
+  and `.github/workflows/release.yml` use `SVC_KEYSTORE_BASE64`,
+  `SVC_KEYSTORE_PASSWORD`, `SVC_KEY_ALIAS` and `SVC_KEY_PASSWORD`; the debug APK
+  is included as a fallback for testing. Release certificate SHA-256:
+  `2471493c7dc4be0bc421b087b5b20a59982420de665b77dad995070c0a3598aa`.
+  The checksum is published in `SHA256SUMS`; reproducible builds remain open.
 - [x] QR receive/scan and on-device mining.
 - [ ] Add an address book, multi-account support and optional offline signing.
-- [ ] Replace node-trusted reads with header/Merkle-proof verification (SPV), or
-  query several independent nodes and compare.
+- [x] Replace node-trusted reads with header/Merkle-proof verification (SPV);
+  the GUI also compares independent configured node tips via `call_all`.
 - [ ] Add an edge rate limit and abuse monitoring for the public payment API;
   the node's 30 tx/min/IP is only a backstop.
 - [ ] Decide whether a public payment node should accept only fee-above-floor
@@ -132,3 +151,22 @@ been an independent audit. There is nothing to speculate on yet.
   parameters, and a legal review of operating a coin-like network.
 - Explicit communication that early-beta coins have no value and that no launch
   should claim otherwise before audit.
+
+## Release artifact verification
+
+Every GitHub release attaches `SHA256SUMS` (hashes of all archives and APKs)
+and `sbom.json` (Cargo dependency metadata). When a release signing key is
+configured (`RELEASE_GPG_KEY`, optional `RELEASE_GPG_FINGERPRINT`), the release
+also attaches `SHA256SUMS.asc`. Verify before running any binary:
+
+```bash
+# After downloading the release files into one directory:
+./scripts/verify-release.sh [path/to/maintainer-pubkey.asc]
+```
+
+To enable signing in the repository, add the GPG private key as the
+`RELEASE_GPG_KEY` secret and its fingerprint as `RELEASE_GPG_FINGERPRINT`, and
+publish the public key fingerprint in the release notes and `SECURITY.md`.
+To enable release-signed APKs, add the base64-encoded JKS keystore and its
+passwords/alias as `SVC_KEYSTORE_BASE64`, `SVC_KEYSTORE_PASSWORD`,
+`SVC_KEY_ALIAS` and `SVC_KEY_PASSWORD`.

@@ -1,7 +1,7 @@
 # SaveCoins: A Tor-Native and Clearnet Experimental Cash System
 
-**Version 0.4 — 18 December 2026**<br>
-**Network:** `svc-v2` · **Protocol:** 5 · **Status:** experimental public early-beta network
+**Version 0.5 — 23 December 2026**<br>
+**Network:** `svc-v2` · **Protocol:** 5.0.0 (frozen, [`SPEC-v5.md`](SPEC-v5.md)) · **Status:** experimental public early-beta network
 
 ## Abstract
 
@@ -139,11 +139,14 @@ Example transaction:
 ### 3.2 Blocks
 
 A block contains an index, parent hash, timestamp, a 512-bit proof-of-work
-target, nonce, miner address, and an ordered transaction list. The first
-transaction must be the coinbase; additional coinbase transactions are
-rejected. The target is stored as a big-endian hex integer and compared
-directly with the block hash; the leading-zero-bit count shown in the UI is
-derived from it for readability.
+target, nonce, miner address, a transaction-id Merkle root (`tx_root`), and an
+ordered transaction list. The first transaction must be the coinbase;
+additional coinbase transactions are rejected. The target is stored as a
+big-endian hex integer and compared directly with the block hash; the
+leading-zero-bit count shown in the UI is derived from it for readability.
+Because `tx_root` is committed in the block hash, light clients can verify a
+transaction's inclusion with a Merkle authentication path against a validated
+header.
 
 ```text
 Block
@@ -153,6 +156,7 @@ Block
  ├─ target (64-byte big-endian)
  ├─ nonce
  ├─ miner
+ ├─ tx_root (Merkle root of ordered txids)
  └─ transactions[0..n]
       ├─ coinbase (index 0)
       └─ signed transfers (index 1..n)
@@ -508,6 +512,9 @@ The local JSON RPC is the boundary between the node and user-facing tools:
 | POST | `/api/tx` | broadcast a signed transfer |
 | POST | `/api/block` | submit a mined block |
 | GET | `/api/chain?from=0` | full chain as JSON Lines, matching `chain.jsonl` |
+| GET | `/api/headers?from=0&count=100` | SPV headers with ordered txids and `tx_root` |
+| GET | `/api/proof?txid=…` | Merkle inclusion proof for one transaction |
+| GET | `/api/checkpoints` | frozen weak-subjectivity checkpoints |
 
 `GET /api/chain` serves the same one-block-per-line format as the on-disk
 ledger, so an operator can keep an off-site copy and restore it like a file from
@@ -588,11 +595,14 @@ therefore discouraged.
 
 ### Consensus attacks
 
-The prototype has no Sybil resistance or median-past-time rule, and peer
-identities are cheap to generate. The heaviest-chain rule and Bitcoin-style
-retargeting are implemented, but an attacker with a majority of hash power can
-still reorganize the chain. These are acceptable early-beta limitations but
-blocking issues for a production network.
+Protocol v5 adds median-past-time validation from height 12, frozen
+weak-subjectivity checkpoints, signed gossip with identity and network diversity
+quotas, bounded queues and per-connection message rate limits. These mitigate
+timestamp manipulation, record flooding and casual Sybil/Eclipse attempts, but
+peer identities are still cheap to generate: an attacker with a majority of hash
+power can reorganize recent blocks, and a well-resourced network attacker can
+still partition a small early-beta swarm. Independent adversarial review remains
+a blocking requirement before real-value use.
 
 ### Economic centralization
 
@@ -613,8 +623,11 @@ in the earliest miners.
    shows hashes, hash rate and submits each block as it is found.
 3. **Seed resilience.** Recruit multiple independent seed operators and add
    GUI management of the default roster.
-4. **Light clients.** Add header sync and Merkle proofs so wallets need not
-   store the full `chain.jsonl`.
+4. **Light clients.** Protocol v5 commits a transaction-id Merkle root
+   (`tx_root`) in each block header; the desktop and Android wallets locally
+   verify contiguous headers and transaction inclusion proofs without trusting
+   a node's balance or history response. Further work: compare multiple
+   independent nodes for chain agreement and add checkpoints as the chain matures.
 5. **Formal review.** Fuzz the wire decoder, audit cryptographic code paths,
    and publish reproducible signed binaries.
 6. **Emission review.** The subsidy is fixed at 50 SVC with a halving every

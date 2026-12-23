@@ -20,8 +20,8 @@ TEMPLATE = """<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SaveCoins Whitepaper — Protocol 5</title>
-  <meta name="description" content="SaveCoins svc-v2 protocol 5 whitepaper: P-521/SHA-512 proof-of-work cash with onion and clearnet peers.">
+  <title>SaveCoins Whitepaper — Protocol 5.0.0</title>
+  <meta name="description" content="SaveCoins svc-v2 protocol 5.0.0 whitepaper: P-521/SHA-512 proof-of-work cash with SPV, onion and clearnet peers.">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
 </head>

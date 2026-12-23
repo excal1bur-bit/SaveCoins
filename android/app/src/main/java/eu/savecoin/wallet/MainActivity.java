@@ -60,6 +60,7 @@ public final class MainActivity extends Activity {
 
     private WalletStore store;
     private SvcWallet wallet;
+    private SvcSpv spv;
     private String nodeUrl = "https://node.savecoin.eu";
     private String nodeToken = "";
     private long balanceUnits = 0;
@@ -173,7 +174,14 @@ public final class MainActivity extends Activity {
             url = "https://node.savecoin.eu";
             nodeUrlView.setText(url);
         }
+        boolean nodeChanged = !url.equals(nodeUrl);
         nodeUrl = url;
+        if (nodeChanged) {
+            // SPV header history belongs to the previously selected node's chain.
+            synchronized (this) {
+                spv = null;
+            }
+        }
         nodeToken = nodeTokenView.getText().toString().trim();
         store.setNodeUrl(nodeUrl);
         store.setNodeToken(nodeToken);
@@ -226,18 +234,54 @@ public final class MainActivity extends Activity {
                 JSONArray activity = current == null ? null : client.activity(current.getAddress());
                 JSONArray blocks = client.blocks(Math.max(0, height - 4), 5);
 
+                // Verify the header chain locally and check each confirmed payment's
+                // Merkle proof against a validated proof-of-work header.
+                SvcSpv light;
+                synchronized (this) {
+                    if (spv == null) {
+                        spv = new SvcSpv(client.header(0));
+                    }
+                    light = spv;
+                }
+                light.sync(client, Math.min(height, light.height() + 4000), 5);
+                if (activity != null) {
+                    for (int i = 0; i < activity.length() && i < 40; i++) {
+                        JSONObject tx = activity.optJSONObject(i);
+                        if (tx == null) {
+                            continue;
+                        }
+                        if (tx.optBoolean("pending")) {
+                            tx.put("spv", "unconfirmed");
+                            continue;
+                        }
+                        try {
+                            JSONObject header = light.verifyPayment(
+                                    client.proof(tx.optString("id")));
+                            tx.put("spv", "verified");
+                            tx.put("confirmations", SvcSpv.confirmations(
+                                    light.height(), header.optLong("index")));
+                        } catch (Exception error) {
+                            tx.put("spv", "failed");
+                            log("spv proof: " + error.getMessage());
+                        }
+                    }
+                }
+                final String spvSummary = "SPV " + (light.height() >= height ? "verified" : "syncing")
+                        + " · header " + light.height() + " · " + light.tipHash().substring(0, 16)
+                        + "…";
+
                 main.post(() -> {
                     if (wallet != current) {
                         finishBusy();
                         return;
                     }
-                    applyStatus(status, blocks);
+                    applyStatus(status, blocks, spvSummary);
                     if (balance != null) {
                         applyBalance(balance);
                     }
                     renderActivity(activity, current);
                     statusText.setText("Connected to " + status.optString("network", "node")
-                            + " at height " + status.optLong("height") + ".");
+                            + " at height " + status.optLong("height") + " · " + spvSummary);
                     finishBusy();
                 });
             } catch (Exception error) {
@@ -256,7 +300,7 @@ public final class MainActivity extends Activity {
         refreshButton.setEnabled(true);
     }
 
-    private void applyStatus(JSONObject status, JSONArray blocks) {
+    private void applyStatus(JSONObject status, JSONArray blocks, String spvSummary) {
         StringBuilder text = new StringBuilder();
         long height = status.optLong("height");
         text.append("network ").append(status.optString("network", "?"))
@@ -268,6 +312,7 @@ public final class MainActivity extends Activity {
                 .append(" · peers ").append(status.optLong("peers"))
                 .append("\ntip ").append(status.optString("tip", "—"));
         text.append("\nminer ").append(status.optString("miner", "—"));
+        text.append("\n").append(spvSummary);
 
         if (blocks != null && blocks.length() > 0) {
             text.append("\n\nrecent blocks");
@@ -312,8 +357,12 @@ public final class MainActivity extends Activity {
             String sign = incoming ? "+" : "−";
             String other = incoming ? tx.optString("from") : tx.optString("to");
             String where = tx.optBoolean("pending") ? "pending" : "block " + tx.optLong("block");
+            String proof = "verified".equals(tx.optString("spv"))
+                    ? "SPV ✓ (" + tx.optLong("confirmations") + " conf)"
+                    : tx.has("spv") ? "SPV ! " + tx.optString("spv") : "SPV …";
             text.append(sign).append(SvcWallet.formatUnits(tx.optLong("amount"))).append(" SVC  ")
-                    .append(where).append("  ").append(formatTime(tx.optLong("timestamp")))
+                    .append(where).append("  ").append(proof).append("  ")
+                    .append(formatTime(tx.optLong("timestamp")))
                     .append("\n  ").append(shortAddress(other)).append("\n");
             shown++;
         }
@@ -515,34 +564,22 @@ public final class MainActivity extends Activity {
                 }
                 return;
             }
-            String address = normalizeScannedAddress(contents);
-            if (address == null) {
-                toast("That QR code does not contain a SaveCoins address");
-                return;
+            SvcPayment request = SvcPayment.parse(contents);
+            ((EditText) findViewById(R.id.toAddress)).setText(request.address);
+            if (request.amount != null) {
+                ((EditText) findViewById(R.id.amount))
+                        .setText(SvcWallet.formatUnits(request.amount));
             }
-            ((EditText) findViewById(R.id.toAddress)).setText(address);
-            toast("Recipient scanned");
+            String details = request.note != null ? request.note
+                    : request.label != null ? request.label : "";
+            toast(request.amount == null
+                    ? "Recipient scanned" + (details.isEmpty() ? "" : ": " + details)
+                    : "Payment request scanned: " + SvcWallet.formatUnits(request.amount)
+                            + " SVC" + (details.isEmpty() ? "" : " · " + details));
         } catch (Throwable error) {
             log("scan result: " + error);
             toast("Could not read the QR code: " + String.valueOf(error.getMessage()));
         }
-    }
-
-    private static String normalizeScannedAddress(String contents) {
-        String value = contents.trim();
-        int colon = value.indexOf(':');
-        if (colon > 0 && colon < 16) {
-            value = value.substring(colon + 1);
-        }
-        if (value.startsWith("//")) {
-            value = value.substring(2);
-        }
-        int query = value.indexOf('?');
-        if (query >= 0) {
-            value = value.substring(0, query);
-        }
-        value = value.trim().toLowerCase(Locale.ROOT);
-        return SvcWallet.isValidAddress(value) ? value : null;
     }
 
     private void startMining() {
@@ -730,6 +767,7 @@ public final class MainActivity extends Activity {
                 + "|" + block.optLong("timestamp")
                 + "|" + block.optString("target")
                 + "|" + block.optString("miner")
+                + "|" + block.optString("tx_root")
                 + "|" + txids + "|";
     }
 

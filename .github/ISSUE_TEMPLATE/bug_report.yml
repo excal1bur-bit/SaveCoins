@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a reproducible defect in SaveCoins 0.5.x / protocol 5.0.0
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not report security vulnerabilities here.** Use the private
+        advisory process in `SECURITY.md` instead. Early-beta coins have no value.
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      placeholder: "0.5.0 (abc1234)"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Consensus / chain
+        - P2P / peer gossip
+        - Node RPC
+        - Desktop GUI
+        - Android wallet
+        - Release / website
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Include node URL, command line, and relevant logs (no private keys or RPC tokens).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true

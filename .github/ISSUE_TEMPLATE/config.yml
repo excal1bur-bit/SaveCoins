@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability (private)
+    url: https://github.com/excal1bur-bit/SaveCoins/security/advisories/new
+    about: Report consensus, cryptography, wallet or P2P vulnerabilities privately.
+  - name: Protocol specification v5.0.0
+    url: https://github.com/excal1bur-bit/SaveCoins/blob/master/docs/SPEC-v5.md
+    about: Frozen protocol rules and canonical conformance vectors.
