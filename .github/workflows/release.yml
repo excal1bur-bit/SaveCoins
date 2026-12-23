@@ -9,6 +9,12 @@ on:
 permissions:
   contents: write
 
+# Pushing a branch and tag in one operation can enqueue several runs for the
+# same release; keep only the latest so artifact uploads do not race.
+concurrency:
+  group: savecoins-release
+  cancel-in-progress: true
+
 # macOS hosted runners are frequently unavailable and can leave a job
 # "cancelled", which marks the whole run failed even with continue-on-error.
 # The default release workflow therefore builds only reliable platforms.
