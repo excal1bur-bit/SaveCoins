@@ -155,8 +155,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.apk' \) -print0 \
-            | sort -z | xargs -0 sha256sum > artifacts/SHA256SUMS
+          mkdir -p artifacts/dist
+          find artifacts -path artifacts/dist -prune -o -type f \
+            \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.apk' \) -print0 \
+            | xargs -0 -r cp -t artifacts/dist
+          (cd artifacts/dist && find . -maxdepth 1 -type f -printf '%f\0' \
+            | sort -z | xargs -0 sha256sum > ../SHA256SUMS)
           cat artifacts/SHA256SUMS
           cargo metadata --format-version 1 > artifacts/sbom.json
       - name: Import release signing key
@@ -184,9 +188,7 @@ jobs:
           overwrite_files: true
           fail_on_unmatched_files: false
           files: |
-            artifacts/**/savecoins-*.tar.gz
-            artifacts/**/savecoins-*.zip
-            artifacts/**/*.apk
+            artifacts/dist/*
             artifacts/SHA256SUMS
             artifacts/SHA256SUMS.asc
             artifacts/sbom.json
