@@ -1109,6 +1109,28 @@ pub fn http_agent() -> ureq::Agent {
         .build()
 }
 
+/// Query every configured endpoint with a shared agent.
+pub fn call_agent_all(
+    agent: &ureq::Agent,
+    address: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Vec<(String, Result<Value>)> {
+    let endpoints = parse_rpc_endpoints(address);
+    if endpoints.is_empty() {
+        return vec![(String::new(), Err(anyhow!("no RPC endpoint configured")))];
+    }
+    endpoints
+        .into_iter()
+        .map(|base| {
+            let result = call_agent(agent, &base, token, method, path, body);
+            (base, result)
+        })
+        .collect()
+}
+
 /// Perform one RPC call using a shared agent.
 pub fn call_agent(
     agent: &ureq::Agent,

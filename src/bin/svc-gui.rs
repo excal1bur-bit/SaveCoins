@@ -909,6 +909,23 @@ impl App {
         });
     }
 
+    /// UI-triggered RPC call with endpoint failover and a shared HTTP agent.
+    fn ui_call(&self, method: &str, path: &str, body: Option<&str>) -> Result<Value> {
+        for (_, result) in savecoins::node::rpc::call_agent_all(
+            &self.agent,
+            &self.rpc,
+            &self.rpc_token,
+            method,
+            path,
+            body,
+        ) {
+            if let Ok(value) = result {
+                return Ok(value);
+            }
+        }
+        bail!("all RPC endpoints failed")
+    }
+
     fn add_peer(&mut self) {
         let endpoint = self.peer_input.trim();
         if endpoint.is_empty() {
@@ -928,14 +945,7 @@ impl App {
             return;
         }
         let body = json!({ "endpoint": endpoint }).to_string();
-        match call_agent(
-            &self.agent,
-            &self.rpc,
-            &self.rpc_token,
-            "POST",
-            "/api/peers",
-            Some(&body),
-        ) {
+        match self.ui_call("POST", "/api/peers", Some(&body)) {
             Ok(_) => {
                 self.notify(format!("Added {endpoint} as a first-contact seed"));
                 self.peer_input.clear();
@@ -947,14 +957,7 @@ impl App {
 
     /// Token-protected node admin call: drop every peer/seed and disable P2P sync.
     fn clear_peers(&mut self) {
-        match call_agent(
-            &self.agent,
-            &self.rpc,
-            &self.rpc_token,
-            "POST",
-            "/api/peers/clear",
-            None,
-        ) {
+        match self.ui_call("POST", "/api/peers/clear", None) {
             Ok(result) => self.notify(format!(
                 "Removed {} peers; P2P sync paused (RPC-only mode)",
                 result.get("removed").and_then(Value::as_u64).unwrap_or(0)
@@ -967,14 +970,7 @@ impl App {
     }
 
     fn resume_peers(&mut self) {
-        match call_agent(
-            &self.agent,
-            &self.rpc,
-            &self.rpc_token,
-            "POST",
-            "/api/peers/resume",
-            None,
-        ) {
+        match self.ui_call("POST", "/api/peers/resume", None) {
             Ok(_) => self.notify("P2P sync resumed"),
             Err(error) => self.notify(format!("Could not resume P2P sync: {error}")),
         }
@@ -1330,14 +1326,7 @@ impl App {
                 return;
             }
         };
-        let fee = match call_agent(
-            &self.agent,
-            &self.rpc,
-            &self.rpc_token,
-            "POST",
-            "/api/fee",
-            Some(&quote_body),
-        ) {
+        let fee = match self.ui_call("POST", "/api/fee", Some(&quote_body)) {
             Ok(value) => value
                 .get("fee")
                 .and_then(Value::as_u64)
@@ -1457,14 +1446,7 @@ impl App {
                 return;
             }
         };
-        match call_agent(
-            &self.agent,
-            &self.rpc,
-            &self.rpc_token,
-            "POST",
-            "/api/tx",
-            Some(&body),
-        ) {
+        match self.ui_call("POST", "/api/tx", Some(&body)) {
             Ok(_) => self.notify(format!(
                 "Broadcast offline-signed {} SVC to {} ({})",
                 format_amount(tx.amount),
