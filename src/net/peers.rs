@@ -155,6 +155,15 @@ impl PeerStore {
         }
     }
 
+    /// Remove every known peer and score, persisting the empty roster.
+    pub fn clear(&mut self) -> usize {
+        let removed = self.peers.len();
+        self.peers.clear();
+        self.scores.clear();
+        let _ = self.save();
+        removed
+    }
+
     pub fn get(&self, endpoint: &str) -> Option<&PeerRecord> {
         self.peers.get(endpoint)
     }

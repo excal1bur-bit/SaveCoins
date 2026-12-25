@@ -32,7 +32,10 @@ a fix and upgrade path exist; target at least 30 days for coordinated disclosure
    timestamped off-site directory. Never delete the chain before backing it up.
 2. **Stop mining and block submission first** if a consensus violation is
    suspected: `sudo systemctl stop savecoins-miner`.
-3. **Isolate the node** if a P2P/RPC attack is in progress: stop
+3. **Isolate the node** if a P2P/RPC attack is in progress. To stop P2P sync
+   while keeping the payment API online, call the token-protected
+   `POST /api/peers/clear` (drops every peer and seed and pauses inbound and
+   outbound P2P; `POST /api/peers/resume` restores it). For a full halt, stop
    `savecoins-node`, or temporarily disable `--public-api` / firewall port 9411
    while investigating.
 4. **Revoke and rotate** the RPC bearer token (`/var/lib/savecoins/rpc-token`)

@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,9 +27,12 @@ use crate::net::seeds;
 pub const DEFAULT_RPC: &str = "127.0.0.1:9400";
 pub const RPC_TOKEN_FILE: &str = "rpc-token";
 const MAX_MEMPOOL: usize = 4096;
-/// Public transaction submissions allowed per source IP per minute when
-/// `--public-api` is enabled. Wallets normally send one transaction at a time.
+/// Public transaction and block submissions allowed per source IP per minute
+/// when `--public-api` is enabled. Wallets normally send one transaction at a time.
 const PUBLIC_TX_PER_MINUTE: u32 = 30;
+/// Backstop for unauthenticated public reads if the reverse proxy is bypassed.
+/// Higher than the nginx budget so normal wallet polling is unaffected.
+const PUBLIC_READ_PER_MINUTE: u32 = 1800;
 /// Read-only endpoints that are always public.
 const PUBLIC_GET: [&str; 11] = [
     "/api/health",
@@ -122,7 +126,12 @@ pub struct RpcContext {
     /// When true, chain reads and signed transaction submission work without
     /// the bearer token. Node-control endpoints stay authenticated.
     public_api: bool,
+    /// When true, this node is isolated from P2P sync (no outbound peers and
+    /// no gossip accepted) and serves its local chain over RPC only.
+    peers_paused: Arc<AtomicBool>,
+    peers_paused_path: Option<PathBuf>,
     public_tx_rate: Arc<Mutex<HashMap<IpAddr, RateWindow>>>,
+    public_read_rate: Arc<Mutex<HashMap<IpAddr, RateWindow>>>,
     on_tx: NotifyTx,
     on_block: NotifyBlock,
     on_peer: NotifyPeer,
@@ -150,7 +159,10 @@ impl RpcContext {
             default_seeds_path: None,
             token: String::new(),
             public_api: false,
+            peers_paused: Arc::new(AtomicBool::new(false)),
+            peers_paused_path: None,
             public_tx_rate: Arc::new(Mutex::new(HashMap::new())),
+            public_read_rate: Arc::new(Mutex::new(HashMap::new())),
             on_tx: Arc::new(|_| {}),
             on_block: Arc::new(|_| {}),
             on_peer: Arc::new(|_| {}),
@@ -190,17 +202,26 @@ impl RpcContext {
         self
     }
 
+    /// Share the P2P pause switch with the node's connection loop and persist
+    /// it in the node data directory so an admin isolation survives a restart.
+    pub fn with_peers_paused(mut self, paused: Arc<AtomicBool>, path: impl Into<PathBuf>) -> Self {
+        self.peers_paused = paused;
+        self.peers_paused_path = Some(path.into());
+        self
+    }
+
     /// Fixed one-minute window per source IP. Returns false when the caller
-    /// has exceeded the public transaction or block-submission budget.
-    fn allow_public_tx(&self, peer: Option<IpAddr>) -> bool {
-        if !self.public_api {
-            return true;
-        }
+    /// has exceeded `limit` public requests in the current window.
+    fn allow_public_request(
+        windows: &Mutex<HashMap<IpAddr, RateWindow>>,
+        peer: Option<IpAddr>,
+        limit: u32,
+    ) -> bool {
         let Some(peer) = peer else {
             return false;
         };
         let now = Instant::now();
-        let mut windows = self.public_tx_rate.lock().unwrap();
+        let mut windows = windows.lock().unwrap();
         if windows.len() > 4096 {
             windows.retain(|_, window| {
                 window
@@ -211,7 +232,7 @@ impl RpcContext {
         let window = windows.entry(peer).or_default();
         match window.started {
             Some(start) if now.duration_since(start) < Duration::from_secs(60) => {
-                if window.count >= PUBLIC_TX_PER_MINUTE {
+                if window.count >= limit {
                     return false;
                 }
                 window.count += 1;
@@ -222,6 +243,20 @@ impl RpcContext {
             }
         }
         true
+    }
+
+    fn allow_public_tx(&self, peer: Option<IpAddr>) -> bool {
+        if !self.public_api {
+            return true;
+        }
+        Self::allow_public_request(&self.public_tx_rate, peer, PUBLIC_TX_PER_MINUTE)
+    }
+
+    fn allow_public_read(&self, peer: Option<IpAddr>) -> bool {
+        if !self.public_api {
+            return true;
+        }
+        Self::allow_public_request(&self.public_read_rate, peer, PUBLIC_READ_PER_MINUTE)
     }
 
     pub fn with_callbacks(
@@ -330,6 +365,20 @@ fn handle_stream(stream: TcpStream, context: RpcContext) -> Result<()> {
             429,
             "application/json",
             &json!({ "error": "too many public submissions; retry in a minute" }).to_string(),
+            cors,
+        )?;
+        return Ok(());
+    }
+    if context.public_api
+        && !authenticated
+        && method == "GET"
+        && !context.allow_public_read(rate_peer)
+    {
+        write_response(
+            reader.get_mut(),
+            429,
+            "application/json",
+            &json!({ "error": "too many public requests; retry in a minute" }).to_string(),
             cors,
         )?;
         return Ok(());
@@ -458,6 +507,12 @@ fn route(
         ("GET", "/api/tip") => tip_json(context),
         ("GET", "/api/manifest") => Ok(json!(context.chain.lock().unwrap().manifest())),
         ("GET", "/api/peers") => peer_list_json(context.peers.lock().unwrap().records()),
+        ("GET", "/api/peers/status") => Ok(json!({
+            "peers": context.peers.lock().unwrap().len(),
+            "paused": context.peers_paused.load(Ordering::Relaxed),
+        })),
+        ("POST", "/api/peers/clear") => clear_peers(context),
+        ("POST", "/api/peers/resume") => resume_peers(context),
         ("GET", "/api/identity") => identity_json(context),
 
         ("GET", "/api/seeds") => seeds_json(context),
@@ -918,6 +973,38 @@ fn add_peer(context: &RpcContext, body: &[u8]) -> Result<Value> {
     Ok(json!({ "ok": true, "message": if is_new { "peer added" } else { "peer already known" } }))
 }
 
+/// Remove every peer and seed and stop P2P sync on this node. Token-only even
+/// when `--public-api` is enabled. The local chain and RPC stay available.
+fn clear_peers(context: &RpcContext) -> Result<Value> {
+    let removed = context.peers.lock().unwrap().clear();
+    for path in [&context.seeds_path, &context.default_seeds_path]
+        .into_iter()
+        .flatten()
+    {
+        fs::write(path, "# Peer list cleared; P2P sync paused by admin.\n")?;
+    }
+    context.peers_paused.store(true, Ordering::Relaxed);
+    if let Some(path) = &context.peers_paused_path {
+        fs::write(path, "paused\n")?;
+    }
+    Ok(json!({
+        "ok": true,
+        "removed": removed,
+        "paused": true,
+        "message": "all peers removed; P2P sync paused (use POST /api/peers/resume to re-enable)"
+    }))
+}
+
+fn resume_peers(context: &RpcContext) -> Result<Value> {
+    context.peers_paused.store(false, Ordering::Relaxed);
+    if let Some(path) = &context.peers_paused_path
+        && path.exists()
+    {
+        fs::remove_file(path)?;
+    }
+    Ok(json!({ "ok": true, "paused": false }))
+}
+
 pub fn parse_endpoint(endpoint: &str) -> Result<PeerEndpoint> {
     seeds::parse_endpoint(endpoint)
 }
@@ -1012,7 +1099,19 @@ pub fn call_all(
     results
 }
 
-fn call_one(
+/// Reusable HTTP agent with keep-alive connection pooling. Wallets make many
+/// small RPC calls per poll, so sharing an agent avoids a fresh TLS handshake
+/// for every header, balance and proof request.
+pub fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(8))
+        .timeout(Duration::from_secs(30))
+        .build()
+}
+
+/// Perform one RPC call using a shared agent.
+pub fn call_agent(
+    agent: &ureq::Agent,
     base: &str,
     token: &str,
     method: &str,
@@ -1020,10 +1119,6 @@ fn call_one(
     body: Option<&str>,
 ) -> Result<Value> {
     let url = format!("{base}{path}");
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(8))
-        .timeout(Duration::from_secs(30))
-        .build();
     let mut request = agent.request(method, &url);
     if !token.is_empty() {
         request = request.set("Authorization", &format!("Bearer {token}"));
@@ -1046,6 +1141,16 @@ fn call_one(
     };
     let text = response.into_string()?;
     Ok(serde_json::from_str(&text)?)
+}
+
+fn call_one(
+    base: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<Value> {
+    call_agent(&http_agent(), base, token, method, path, body)
 }
 
 /// Fetch the full chain export (JSON Lines) from a running node (with failover).
@@ -1204,6 +1309,59 @@ mod tests {
         assert!(!requires_token(true, "GET", "/api/template"));
         // Node control remains authenticated even in public mode.
         assert!(requires_token(true, "POST", "/api/peers"));
+        assert!(requires_token(true, "POST", "/api/peers/clear"));
+        assert!(requires_token(true, "POST", "/api/peers/resume"));
+        assert!(requires_token(true, "GET", "/api/peers/status"));
+    }
+
+    #[test]
+    fn clearing_peers_empties_roster_seeds_and_pauses_p2p() {
+        let dir = tempfile::tempdir().unwrap();
+        let seeds_path = dir.path().join("seeds.txt");
+        let default_seeds_path = dir.path().join("seeds.default.txt");
+        fs::write(&seeds_path, "127.0.0.1:9411\n").unwrap();
+        fs::write(&default_seeds_path, "127.0.0.1:9412\n").unwrap();
+        let peers = Arc::new(Mutex::new(PeerStore::new(Some(
+            dir.path().join("peers.json"),
+        ))));
+        let paused = Arc::new(AtomicBool::new(false));
+        let context = RpcContext::new(
+            Arc::new(Mutex::new(Chain::new())),
+            peers.clone(),
+            Arc::new(Mutex::new(Vec::new())),
+            format!("{}.onion", "a".repeat(56)),
+            80,
+            "key".into(),
+        )
+        .with_seeds(&seeds_path)
+        .with_default_seeds(&default_seeds_path)
+        .with_peers_paused(paused.clone(), dir.path().join("p2p-paused"));
+        let peer = PeerRecord::new(
+            PeerEndpoint::clearnet("127.0.0.1", 9411).unwrap(),
+            0,
+            Chain::genesis().hash_hex(),
+        );
+        peers.lock().unwrap().upsert(peer);
+        assert_eq!(peers.lock().unwrap().len(), 1);
+
+        let result = clear_peers(&context).unwrap();
+        assert_eq!(result["removed"], 1);
+        assert_eq!(result["paused"], true);
+        assert!(paused.load(Ordering::Relaxed));
+        assert_eq!(peers.lock().unwrap().len(), 0);
+        assert!(seeds::load(&seeds_path).unwrap().is_empty());
+        assert!(seeds::load(&default_seeds_path).unwrap().is_empty());
+        assert!(dir.path().join("p2p-paused").exists());
+
+        let (status, _, body) = route(&context, "GET", "/api/peers/status", "", &[]);
+        assert_eq!(status, 200);
+        let status: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status["paused"], true);
+        assert_eq!(status["peers"], 0);
+
+        resume_peers(&context).unwrap();
+        assert!(!paused.load(Ordering::Relaxed));
+        assert!(!dir.path().join("p2p-paused").exists());
     }
 
     #[test]
@@ -1239,6 +1397,22 @@ mod tests {
         let real = HashMap::from([("x-real-ip".into(), "198.51.100.4".into())]);
         assert_eq!(forwarded_ip(&real), Some("198.51.100.4".parse().unwrap()));
         assert_eq!(forwarded_ip(&HashMap::new()), None);
+    }
+
+    #[test]
+    fn public_rate_window_enforces_limit_per_peer() {
+        let windows = Mutex::new(HashMap::new());
+        let ip = Some("203.0.113.9".parse().unwrap());
+        for _ in 0..3 {
+            assert!(RpcContext::allow_public_request(&windows, ip, 3));
+        }
+        assert!(!RpcContext::allow_public_request(&windows, ip, 3));
+        assert!(RpcContext::allow_public_request(
+            &windows,
+            Some("203.0.113.10".parse().unwrap()),
+            3
+        ));
+        assert!(!RpcContext::allow_public_request(&windows, None, 3));
     }
 
     #[test]

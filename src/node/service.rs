@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -194,6 +194,8 @@ pub struct NodeState {
     /// Divergent suffix downloads, one per connection.
     forks: Mutex<HashMap<String, ForkPull>>,
     connecting: Mutex<HashSet<String>>,
+    /// Set by `POST /api/peers/clear`; stops outbound and inbound P2P sync.
+    pub peers_paused: Arc<AtomicBool>,
     target_height: AtomicU64,
     max_peers: usize,
     next_connection: AtomicU64,
@@ -373,6 +375,7 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         manifests: Mutex::new(HashMap::new()),
         forks: Mutex::new(HashMap::new()),
         connecting: Mutex::new(HashSet::new()),
+        peers_paused: Arc::new(AtomicBool::new(config.data_dir.join("p2p-paused").exists())),
         target_height: AtomicU64::new(chain.lock().unwrap().height()),
         max_peers: config.max_peers,
         next_connection: AtomicU64::new(0),
@@ -440,7 +443,11 @@ pub async fn run(config: NodeConfig) -> Result<()> {
     .with_seeds(&seeds_path)
     .with_endpoint(state.local_endpoint())
     .with_token(rpc_token)
-    .with_public_api(config.public_api);
+    .with_public_api(config.public_api)
+    .with_peers_paused(
+        state.peers_paused.clone(),
+        config.data_dir.join("p2p-paused"),
+    );
     if let Some(endpoint) = &state.clearnet {
         context = context.with_clearnet(endpoint.endpoint());
     }
@@ -593,6 +600,15 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
     let mut window_start = Instant::now();
     let mut window_count = 0u32;
     while let Some(message) = read_message(reader).await? {
+        if state.peers_paused.load(Ordering::Relaxed) {
+            queue(
+                sender,
+                Message::Error {
+                    message: "P2P sync paused on this node".into(),
+                },
+            )?;
+            bail!("P2P sync is paused");
+        }
         if window_start.elapsed() >= Duration::from_secs(MESSAGE_WINDOW_SECONDS) {
             window_start = Instant::now();
             window_count = 0;
@@ -1165,6 +1181,9 @@ pub fn broadcast(state: &NodeState, message: Message, exclude: Option<&str>) {
 }
 
 async fn connect_outbound(state: &Arc<NodeState>, endpoint: &str) -> Result<()> {
+    if state.peers_paused.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let parsed = PeerEndpoint::parse(endpoint)?;
     let key = parsed.endpoint();
     if state.is_local_endpoint(&key) {
@@ -1207,6 +1226,9 @@ async fn maintenance(state: Arc<NodeState>) {
         tokio::time::sleep(Duration::from_secs(5)).await;
         tick += 1;
         state.update_local_peer();
+        if state.peers_paused.load(Ordering::Relaxed) {
+            continue;
+        }
         // Anti-entropy: once a minute, re-announce our tip. Reliable tip
         // delivery is what heals nodes that missed a block broadcast or were
         // partitioned; a lagging neighbour then asks for the manifest.
@@ -1298,6 +1320,7 @@ mod tests {
             manifests: Mutex::new(HashMap::new()),
             forks: Mutex::new(HashMap::new()),
             connecting: Mutex::new(HashSet::new()),
+            peers_paused: Arc::new(AtomicBool::new(false)),
             target_height: AtomicU64::new(0),
             max_peers: 24,
             next_connection: AtomicU64::new(0),

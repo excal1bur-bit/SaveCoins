@@ -165,8 +165,11 @@ endpoints (`/api/health`, `/api/status`, `/api/tip`, `/api/blocks`, `/api/chain`
 `--public-api` also unlocks payment/mining read/write routes: `/api/manifest`,
 `/api/block`, `/api/balance`, `/api/activity`, `/api/help`, `/api/template`,
 `POST /api/fee`, `POST /api/tx`, `POST /api/block`. It never unlocks
-`/api/identity`, `/api/seeds` or `POST /api/peers`. Public `POST /api/tx` is
-rate-limited per source IP.
+`/api/identity`, `/api/seeds`, `/api/peers/status`, `POST /api/peers`,
+`POST /api/peers/clear` or `POST /api/peers/resume`. Public reads and submissions
+are rate-limited per source IP (reverse proxy plus a node backstop): 30
+unauthenticated `POST /api/tx` or `POST /api/block` per IP/minute, and 1800
+public GETs per IP/minute before 429.
 
 | Method | Path | Default | With `--public-api` |
 | --- | --- | --- | --- |
@@ -192,6 +195,9 @@ rate-limited per source IP.
 | POST | `/api/tx` | token | public (rate-limited) |
 | POST | `/api/block` | token | public |
 | POST | `/api/peers` | token | token |
+| GET | `/api/peers/status` | token | token |
+| POST | `/api/peers/clear` | token | token (pauses P2P) |
+| POST | `/api/peers/resume` | token | token |
 | GET | `/api/help` | token | public |
 
 Errors are HTTP 400/401/429/500. Body limit: 16 MiB.

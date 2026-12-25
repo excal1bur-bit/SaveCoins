@@ -6,8 +6,15 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -31,6 +38,21 @@ public final class WalletStore {
     private static final String KEY_CREATED = "created";
     private static final String KEY_NODE_URL = "node_url";
     private static final String KEY_NODE_TOKEN = "node_token";
+    private static final String KEY_CONTACTS = "contacts";
+    private static final String KEY_WATCH_ADDRESS = "watch_address";
+    private static final String KEY_WATCH_PUBLIC = "watch_public_key";
+    private static final int MAX_CONTACTS = 200;
+
+    /** A saved recipient. Only the address is needed to pay; no private keys here. */
+    public static final class Contact {
+        public final String name;
+        public final String address;
+
+        public Contact(String name, String address) {
+            this.name = name;
+            this.address = address;
+        }
+    }
 
     private final Context context;
     private final SharedPreferences prefs;
@@ -66,7 +88,31 @@ public final class WalletStore {
                 .putString(KEY_ADDRESS, wallet.getAddress())
                 .putString(KEY_PUBLIC, wallet.getPublicKey())
                 .putLong(KEY_CREATED, wallet.getCreated())
+                .remove(KEY_WATCH_ADDRESS)
+                .remove(KEY_WATCH_PUBLIC)
                 .apply();
+    }
+
+    /**
+     * Remove the sealed spending key but keep the address and public key as a
+     * watch-only sender, so this device can monitor balance and prepare
+     * unsigned transfers for an air-gapped signer.
+     */
+    public void forgetKey() {
+        String address = prefs.getString(KEY_ADDRESS, "");
+        String publicKey = prefs.getString(KEY_PUBLIC, "");
+        SharedPreferences.Editor editor = prefs.edit()
+                .remove(KEY_SECRET)
+                .remove(KEY_IV)
+                .remove(KEY_NAME)
+                .remove(KEY_CREATED);
+        if (SvcWallet.isValidAddress(address) && publicKey.length() == 134) {
+            editor.putString(KEY_WATCH_ADDRESS, address);
+            editor.putString(KEY_WATCH_PUBLIC, publicKey);
+            editor.remove(KEY_ADDRESS);
+            editor.remove(KEY_PUBLIC);
+        }
+        editor.apply();
     }
 
     public void clear() {
@@ -77,6 +123,8 @@ public final class WalletStore {
                 .remove(KEY_ADDRESS)
                 .remove(KEY_PUBLIC)
                 .remove(KEY_CREATED)
+                .remove(KEY_WATCH_ADDRESS)
+                .remove(KEY_WATCH_PUBLIC)
                 .apply();
     }
 
@@ -94,6 +142,86 @@ public final class WalletStore {
 
     public void setNodeToken(String token) {
         prefs.edit().putString(KEY_NODE_TOKEN, token.trim()).apply();
+    }
+
+    public String getWatchAddress() {
+        return prefs.getString(KEY_WATCH_ADDRESS, "");
+    }
+
+    public String getWatchPublicKey() {
+        return prefs.getString(KEY_WATCH_PUBLIC, "");
+    }
+
+    public List<Contact> getContacts() {
+        String raw = prefs.getString(KEY_CONTACTS, "[]");
+        List<Contact> result = new ArrayList<>();
+        try {
+            JSONArray array = new JSONArray(raw);
+            for (int i = 0; i < array.length() && result.size() < MAX_CONTACTS; i++) {
+                JSONObject item = array.optJSONObject(i);
+                if (item == null) {
+                    continue;
+                }
+                String address = item.optString("address", "").toLowerCase(Locale.ROOT);
+                String name = item.optString("name", "");
+                if (SvcWallet.isValidAddress(address)) {
+                    result.add(new Contact(safeName(name), address));
+                }
+            }
+        } catch (JSONException ignored) {
+            // Corrupted contact cache: start empty rather than failing launch.
+        }
+        result.sort(java.util.Comparator.comparing((Contact c) -> c.name)
+                .thenComparing(c -> c.address));
+        return result;
+    }
+
+    /** Replace the address book, deduplicating by address and capping its size. */
+    public void setContacts(List<Contact> contacts) {
+        JSONArray array = new JSONArray();
+        java.util.LinkedHashMap<String, String> entries = new java.util.LinkedHashMap<>();
+        for (Contact contact : contacts) {
+            if (contact == null || !SvcWallet.isValidAddress(contact.address)) {
+                continue;
+            }
+            String name = safeName(contact.name);
+            String previous = entries.get(contact.address);
+            if (previous == null || previous.isEmpty()) {
+                entries.put(contact.address, name);
+            }
+            if (entries.size() >= MAX_CONTACTS) {
+                break;
+            }
+        }
+        for (java.util.Map.Entry<String, String> entry : entries.entrySet()) {
+            JSONObject item = new JSONObject();
+            try {
+                item.put("name", entry.getValue());
+                item.put("address", entry.getKey());
+            } catch (JSONException ignored) {
+                // Cannot fail for string values.
+            }
+            array.put(item);
+        }
+        prefs.edit().putString(KEY_CONTACTS, array.toString()).apply();
+    }
+
+    private static String safeName(String name) {
+        if (name == null) {
+            return "";
+        }
+        String clean = name.trim();
+        if (clean.length() > 64) {
+            clean = clean.substring(0, 64);
+        }
+        StringBuilder out = new StringBuilder(clean.length());
+        for (int i = 0; i < clean.length(); i++) {
+            char ch = clean.charAt(i);
+            if (!Character.isISOControl(ch)) {
+                out.append(ch);
+            }
+        }
+        return out.toString().trim();
     }
 
     private SecretKey key() throws Exception {

@@ -138,7 +138,12 @@ The app uses only:
 | `GET` | `/api/blocks` | recent block summaries |
 | `GET` | `/api/balance?address=…` | confirmed balance and next nonce |
 | `GET` | `/api/activity?address=…` | confirmed and pending history |
+| `GET` | `/api/header?index=N` | SPV header |
+| `GET` | `/api/headers?from=0&count=100` | contiguous header batch |
+| `GET` | `/api/proof?txid=…` | Merkle inclusion proof |
+| `GET` | `/api/checkpoints` | frozen checkpoint list |
 | `GET` | `/api/template?miner=…` | unsigned mining template |
+| `POST` | `/api/fee` | size-based fee quote |
 | `POST` | `/api/tx` | raw signed transaction |
 | `POST` | `/api/block` | mined block with a valid nonce |
 
@@ -152,23 +157,27 @@ TLS, DNS, firewall and reverse-proxy setup.
 ## Security model and limits
 
 - **Keys never leave the device.** The node receives only signed transactions.
-- **The node is trusted for chain data.** This is not an SPV client: it asks the
-  configured node for balances, history, height and tips. A malicious node can
-  lie, hide transactions or censor, but it cannot forge a signature or move
-  funds without the key.
-- **Use your own node or a node you trust.** For stronger guarantees, query
-  several independent nodes and compare, or add header/Merkle-proof
-  verification in a future version.
+- **SPV verification of confirmed history.** The app independently validates the
+  header chain (genesis, linkage, proof of work, retarget, median-past-time and
+  frozen checkpoints) and verifies each confirmed transaction's Merkle proof
+  against a validated header. A node can still censor or withhold data, but it
+  cannot invent a confirmed payment or alter a settled amount.
+- **Address book, watch-only and offline signing.** Save named contacts in the
+  Address book card and pick them when sending. Watch-only mode shows balances,
+  history and payment QR codes without a private key on the online device; the
+  **Offline signing** card produces and consumes `svc-unsigned-tx-v1` envelopes
+  via QR or clipboard so an air-gapped device can sign with the real key. The
+  offline signer verifies the fee, sender and public key locally and never
+  contacts a node.
 - **The keystore is device-bound.** Export before uninstalling, resetting, or
   moving to a new phone.
-- **The wallet is a hot wallet.** Keep only spending money on the phone; keep
-  the treasury key offline.
+- **The wallet is a hot wallet unless you use watch-only + offline signing.**
+  Keep treasury keys on an air-gapped device.
 - **Mining trusts the node's template.** The app verifies the proof-of-work
   target before searching and the node revalidates the submitted block, but the
   app does not independently verify every transaction in the template.
-- **No address book, multi-account support, background sync, or push
-  notifications yet.** The app is a first usable client, not a finished
-  consumer product.
+- **Multi-account switching, background sync and push notifications are not
+  implemented yet.**
 - **Unaudited beta.** Do not store real value.
 
 ## Troubleshooting
@@ -177,7 +186,7 @@ TLS, DNS, firewall and reverse-proxy setup.
 | --- | --- |
 | `Connection failed` | `curl https://node.savecoin.eu/api/health`; certificate validity |
 | `node returned HTTP 401` | the node is not started with `--public-api`, or a wrong token is saved |
-| `node returned HTTP 429` | more than 30 public transactions per minute from one IP |
+| `node returned HTTP 429` | exceeded the per-IP edge read/submission rate limit or 30 public transactions per minute |
 | `nonce does not match` | press Refresh; another transaction was already submitted |
 | `insufficient balance` | the fee plus amount exceeds the confirmed balance |
 | `Wallet key unavailable` | Android Keystore key was lost; import the exported JSON |

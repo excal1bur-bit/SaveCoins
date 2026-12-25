@@ -22,7 +22,7 @@ than inviting peers.
   - a conformance checklist another implementation can self-certify against.
 - [x] Publish a signed permanent `v5.0.0-spec` tag and archive the spec/vectors
   with a DOI; any future consensus change requires `SPEC-v6.md` and a new genesis.
-- [x] Configure signed `v0.5.0` release automation: GitHub release attaches
+- [x] Configure signed `v0.6.0` release automation: GitHub release attaches
   SHA-256 checksums (`SHA256SUMS`), a software bill of materials (`sbom.json`),
   a detached GPG signature (`SHA256SUMS.asc`) from key
   `16C397E9CAF17BC8258CD6D21108BC3856F13702` (public key
@@ -133,11 +133,17 @@ been an independent audit. There is nothing to speculate on yet.
   `2471493c7dc4be0bc421b087b5b20a59982420de665b77dad995070c0a3598aa`.
   The checksum is published in `SHA256SUMS`; reproducible builds remain open.
 - [x] QR receive/scan and on-device mining.
-- [ ] Add an address book, multi-account support and optional offline signing.
-- [x] Replace node-trusted reads with header/Merkle-proof verification (SPV);
-  the GUI also compares independent configured node tips via `call_all`.
-- [ ] Add an edge rate limit and abuse monitoring for the public payment API;
-  the node's 30 tx/min/IP is only a backstop.
+- [x] Address book, watch-only contacts and file-based offline signing in both
+  the Android wallet and the desktop GUI; multi-account support is partial
+  (multiple wallets in the GUI, one active key per Android profile).
+- [x] Replace node-trusted reads with header/Merkle-proof verification (SPV).
+  The GUI uses one consistent RPC endpoint per poll with a shared HTTP agent,
+  compares configured node tips, and keeps last known balances on transient
+  errors; a token-protected `POST /api/peers/clear` isolates a misbehaving node
+  from P2P sync without stopping its payment API.
+- [x] Edge rate limits and abuse monitoring for the public payment API: nginx
+  per-IP request/connection limits, a fail2ban jail for repeated 429s, and a
+  node backstop (30 submissions and 1800 reads per IP/minute).
 - [ ] Decide whether a public payment node should accept only fee-above-floor
   transactions during spam, and document the policy.
 - [ ] Test the app on a physical device against a real HTTPS deployment,

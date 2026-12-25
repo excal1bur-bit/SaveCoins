@@ -240,8 +240,11 @@ read it.
 ### Option B — nginx with rate limiting
 
 ```nginx
+limit_conn_zone $binary_remote_addr zone=svc_conn:10m;
+limit_req_zone $binary_remote_addr zone=svc_admin:10m rate=10r/m;
 limit_req_zone $binary_remote_addr zone=svc_tx:10m rate=30r/m;
-limit_req_zone $binary_remote_addr zone=svc_read:10m rate=120r/m;
+limit_req_zone $binary_remote_addr zone=svc_read:10m rate=600r/m;
+limit_req_zone $binary_remote_addr zone=svc_block:10m rate=60r/m;
 
 server {
     listen 80;
@@ -260,15 +263,36 @@ server {
     add_header X-Content-Type-Options nosniff always;
     add_header Referrer-Policy no-referrer always;
     server_tokens off;
+    client_max_body_size 16m;
+
+    limit_req_status 429;
+    limit_conn_status 429;
+    limit_conn svc_conn 16;
+
+    # Never pass $proxy_add_x_forwarded_for here: a client-supplied header
+    # would let it bypass the node's own per-IP rate limit. Set $remote_addr.
+    # Token-protected admin endpoints are throttled at the edge too.
+    location ~ ^/api/(peers/(clear|resume|status)|identity|seeds)$ {
+        limit_req zone=svc_admin burst=10 nodelay;
+        limit_except GET POST OPTIONS {
+            deny all;
+        }
+        proxy_pass http://127.0.0.1:9500;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
 
     location = /api/fee {
-        limit_req zone=svc_read burst=40 nodelay;
+        limit_req zone=svc_read burst=100 nodelay;
         limit_except POST OPTIONS {
             deny all;
         }
         proxy_pass http://127.0.0.1:9500;
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
@@ -279,7 +303,8 @@ server {
         }
         proxy_pass http://127.0.0.1:9500;
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
@@ -289,15 +314,20 @@ server {
         limit_req zone=svc_block burst=10 nodelay;
         proxy_pass http://127.0.0.1:9500;
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
     location ~ ^/api/(health|status|tip|manifest|blocks|chain|balance|activity|help|mempool|peers|template|header|headers|proof|checkpoints)$ {
-        limit_req zone=svc_read burst=40 nodelay;
+        limit_req zone=svc_read burst=100 nodelay;
+        limit_except GET HEAD OPTIONS {
+            deny all;
+        }
         proxy_pass http://127.0.0.1:9500;
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
@@ -311,8 +341,31 @@ Obtain certificates with `certbot --nginx -d savecoin.eu`, then
 `sudo nginx -t && sudo systemctl reload nginx`.
 
 The node also rate-limits unauthenticated `POST /api/tx` and `POST /api/block`
-to 30 submissions per source IP per minute. Keep the reverse-proxy limits as a
-second layer.
+to 30 submissions per source IP per minute and public GETs to 1800 per IP per
+minute. Keep the reverse-proxy limits as the first layer. For abuse monitoring,
+add a fail2ban jail that bans IPs producing repeated HTTP 429 responses:
+
+```ini
+# /etc/fail2ban/filter.d/nginx-svc-abuse.conf
+[Definition]
+failregex = ^<HOST> - - \[[^\]]+\] "[^"]+" 429 .*$
+ignoreregex =
+
+# /etc/fail2ban/jail.d/savecoins-api.conf
+[nginx-svc-abuse]
+enabled = true
+backend = polling
+logpath = /var/log/nginx/access.log
+maxretry = 30
+findtime = 60
+bantime = 600
+port = 80,443
+```
+
+To stop P2P sync without interrupting payment RPC clients, call the
+token-protected `POST /api/peers/clear` (or use **Remove all peers** in the GUI
+Network tab). This clears the peer roster and seed files and pauses inbound and
+outbound P2P; `POST /api/peers/resume` restores it.
 
 ## 8. Verify from outside
 
@@ -526,7 +579,9 @@ share the new genesis.
 - [ ] TLS is valid and auto-renewing; HSTS is enabled.
 - [ ] The node runs as an unprivileged user with a read-only system.
 - [ ] Wallet keys are backed up offline; the server holds only a spending float.
-- [ ] `--public-api` transaction rate limits and proxy rate limits are active.
+- [ ] `--public-api` transaction/read rate limits, proxy rate limits, connection
+      limit and fail2ban 429 jail are active.
+- [ ] `X-Forwarded-For` is set to `$remote_addr` (never `$proxy_add_x_forwarded_for`).
 - [ ] Logs are rotated and do not contain private keys or the RPC token.
 - [ ] You have read the beta warning and the open audit items in
       [`PUBLISH.md`](PUBLISH.md).

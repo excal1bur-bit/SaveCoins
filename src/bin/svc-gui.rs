@@ -14,15 +14,19 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use eframe::egui;
 use savecoins::core::chain::Chain;
 use savecoins::core::spv::{Header, LightClient, TxProof};
-use savecoins::core::tx::{Transaction, auto_fee, is_valid_address};
+use savecoins::core::tx::{
+    Transaction, address_from_public_key, auto_fee, check_transfer, is_valid_address, minimum_fee,
+};
 use savecoins::miner;
 use savecoins::net::protocol::now;
-use savecoins::node::rpc::{call, call_all, fetch_chain, resolve_rpc_token};
+use savecoins::node::rpc::{
+    call, call_agent, fetch_chain, http_agent, parse_rpc_endpoints, resolve_rpc_token,
+};
 use savecoins::node::service::DEFAULT_CLEARNET_PORT;
 use savecoins::wallet::{Wallet, format_amount, import_file, parse_amount};
 use serde_json::{Value, json};
@@ -82,6 +86,7 @@ struct Snapshot {
     status: Option<Value>,
     identity: Option<Value>,
     peers: Option<Value>,
+    peer_status: Option<Value>,
     seeds: Option<Value>,
     blocks: Option<Value>,
     mempool: Option<Value>,
@@ -117,6 +122,8 @@ struct App {
     snapshot: Arc<Mutex<Snapshot>>,
     /// Independently validated header chain (genesis, PoW, retarget, MTP, checkpoints).
     light: Arc<Mutex<LightClient>>,
+    /// Shared keep-alive agent so frequent wallet polls do not re-handshake TLS.
+    agent: ureq::Agent,
     fetching: Arc<AtomicBool>,
     /// A bounded manual batch is running.
     manual_mining: Arc<AtomicBool>,
@@ -150,6 +157,55 @@ struct App {
     backup_path: String,
     import_path: String,
     chain_path: String,
+    unsigned_path: String,
+    signed_path: String,
+}
+
+const UNSIGNED_TX_TYPE: &str = "svc-unsigned-tx-v1";
+
+/// Air-gapped transfer request shared with the Android wallet (`SvcOfflineTx`).
+/// An online watch-only device creates this file; the offline key signs it into
+/// an ordinary `Transaction` JSON with no `type` field.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct UnsignedTx {
+    #[serde(rename = "type")]
+    kind: String,
+    from: String,
+    to: String,
+    amount: u64,
+    fee: u64,
+    nonce: u64,
+    timestamp: u64,
+    public_key: String,
+}
+
+fn check_unsigned(tx: &UnsignedTx) -> Result<()> {
+    if tx.kind != UNSIGNED_TX_TYPE {
+        bail!("expected {UNSIGNED_TX_TYPE}");
+    }
+    if !is_valid_address(&tx.from) || !is_valid_address(&tx.to) {
+        bail!("invalid sender or recipient address");
+    }
+    if address_from_public_key(&tx.public_key)? != tx.from {
+        bail!("public key does not match sender address");
+    }
+    if tx.amount == 0 || tx.timestamp == 0 {
+        bail!("amount and timestamp must be positive");
+    }
+    let probe = Transaction {
+        from: tx.from.clone(),
+        to: tx.to.clone(),
+        amount: tx.amount,
+        fee: tx.fee,
+        nonce: tx.nonce,
+        timestamp: tx.timestamp,
+        public_key: tx.public_key.clone(),
+        signature: String::new(),
+    };
+    if tx.fee < minimum_fee(&probe) {
+        bail!("fee is below the consensus minimum");
+    }
+    Ok(())
 }
 
 fn default_wallet_dir() -> PathBuf {
@@ -514,6 +570,7 @@ impl App {
             next_start: Instant::now() + Duration::from_secs(10),
             snapshot: Arc::new(Mutex::new(Snapshot::default())),
             light: Arc::new(Mutex::new(LightClient::new())),
+            agent: http_agent(),
             fetching: Arc::new(AtomicBool::new(false)),
             manual_mining: Arc::new(AtomicBool::new(false)),
             auto_mine,
@@ -541,6 +598,8 @@ impl App {
             backup_path: String::new(),
             import_path: String::new(),
             chain_path: String::new(),
+            unsigned_path: String::new(),
+            signed_path: String::new(),
         }
     }
 
@@ -726,6 +785,7 @@ impl App {
         let token = self.rpc_token.clone();
         let snapshot = self.snapshot.clone();
         let light = self.light.clone();
+        let agent = self.agent.clone();
         let fetching = self.fetching.clone();
         let log_path = self
             .node_child
@@ -733,19 +793,38 @@ impl App {
             .then(|| self.data_dir.join("gui-node.log"));
         let wallets = wallet_addresses(&self.wallet_dir);
         thread::spawn(move || {
-            let mut next = Snapshot::default();
-            fetch_field(&rpc, &token, "/api/status", &mut next, |s, v| {
+            let previous = snapshot.lock().unwrap().clone();
+            // Keep the last known wallet balances on transient RPC errors so a
+            // single failed poll never blanks the GUI or leaves it "syncing…".
+            let mut next = Snapshot {
+                accounts: previous.accounts.clone(),
+                activity: previous.activity.clone(),
+                ..Snapshot::default()
+            };
+            let verified_height = light.lock().unwrap().height();
+            let choice = choose_endpoint(&agent, &rpc, &token, verified_height);
+            let base = choice.base.as_str();
+
+            fetch_agent(&agent, base, &token, "/api/status", &mut next, |s, v| {
                 s.status = Some(v)
             });
-            fetch_field(&rpc, &token, "/api/peers", &mut next, |s, v| {
+            fetch_agent(&agent, base, &token, "/api/peers", &mut next, |s, v| {
                 s.peers = Some(v)
             });
             // Identity and seed administration stay token-only on a public node.
             if !token.is_empty() {
-                fetch_field(&rpc, &token, "/api/identity", &mut next, |s, v| {
+                fetch_agent(
+                    &agent,
+                    base,
+                    &token,
+                    "/api/peers/status",
+                    &mut next,
+                    |s, v| s.peer_status = Some(v),
+                );
+                fetch_agent(&agent, base, &token, "/api/identity", &mut next, |s, v| {
                     s.identity = Some(v)
                 });
-                fetch_field(&rpc, &token, "/api/seeds", &mut next, |s, v| {
+                fetch_agent(&agent, base, &token, "/api/seeds", &mut next, |s, v| {
                     s.seeds = Some(v)
                 });
             }
@@ -754,16 +833,17 @@ impl App {
                 .as_ref()
                 .and_then(|status| status.get("height"))
                 .and_then(Value::as_u64)
-                .unwrap_or(0);
+                .unwrap_or(choice.target);
             let from = height.saturating_sub(BLOCK_WINDOW - 1);
-            fetch_field(
-                &rpc,
+            fetch_agent(
+                &agent,
+                base,
                 &token,
                 &format!("/api/blocks?from={from}&count={BLOCK_WINDOW}"),
                 &mut next,
                 |s, v| s.blocks = Some(v),
             );
-            fetch_field(&rpc, &token, "/api/mempool", &mut next, |s, v| {
+            fetch_agent(&agent, base, &token, "/api/mempool", &mut next, |s, v| {
                 s.mempool = Some(v)
             });
             if let Some(path) = log_path {
@@ -773,40 +853,56 @@ impl App {
                 });
             }
 
-            // Wallet state comes from the node's replayed chain, so balances,
-            // nonces and history stay in sync with what every peer sees.
+            // Wallet state and SPV proofs come from the same endpoint in this
+            // poll, so balances, nonces and headers cannot mix different tips.
             let mut accounts = Vec::new();
             let mut addresses = Vec::new();
+            let previous_accounts = previous.accounts.as_ref().and_then(Value::as_array);
             for (name, address, plain) in wallets {
-                let mut account = json!({ "name": name, "address": address, "plain": plain });
-                match call(
-                    &rpc,
-                    &token,
-                    "GET",
-                    &format!("/api/balance?address={address}"),
-                    None,
-                ) {
+                let path = format!("/api/balance?address={address}");
+                let mut account = match get_retry(&agent, base, &token, &path) {
                     Ok(value) => {
+                        let mut account =
+                            json!({ "name": name, "address": address, "plain": plain });
                         account["balance"] = value.get("balance").cloned().unwrap_or(json!(0));
                         account["nonce"] = value.get("nonce").cloned().unwrap_or(json!(0));
+                        account["pending_nonce"] = value
+                            .get("pending_nonce")
+                            .cloned()
+                            .unwrap_or(account["nonce"].clone());
+                        account
                     }
-                    Err(error) => {
-                        account["error"] = json!(error.to_string());
-                        next.error = Some(format!("balance sync failed: {error}"));
-                    }
-                }
+                    Err(error) => previous_accounts
+                        .and_then(|items| {
+                            items.iter().find(|item| {
+                                item.get("name").and_then(Value::as_str) == Some(name.as_str())
+                                    && item.get("address").and_then(Value::as_str)
+                                        == Some(address.as_str())
+                                    && item.get("balance").is_some()
+                            })
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            next.error = Some(format!("balance sync failed: {error}"));
+                            json!({ "name": name, "address": address, "plain": plain,
+                                    "error": error.to_string() })
+                        }),
+                };
+                account["plain"] = json!(plain);
                 accounts.push(account);
                 addresses.push(address);
             }
             next.accounts = Some(json!(accounts));
             if !addresses.is_empty() {
                 let path = format!("/api/activity?address={}", addresses.join(","));
-                match call(&rpc, &token, "GET", &path, None) {
+                match get_retry(&agent, base, &token, &path) {
                     Ok(value) => next.activity = Some(value),
-                    Err(error) => next.error = Some(format!("activity sync failed: {error}")),
+                    Err(error) => {
+                        next.error = Some(format!("activity sync failed: {error}"));
+                    }
                 }
             }
-            next.spv = Some(sync_spv(&rpc, &token, &light, &mut next));
+            next.spv = Some(sync_spv(&agent, base, &token, &light, &choice, &mut next));
 
             *snapshot.lock().unwrap() = next;
             fetching.store(false, Ordering::Relaxed);
@@ -818,8 +914,22 @@ impl App {
         if endpoint.is_empty() {
             return;
         }
+        if self
+            .snapshot
+            .lock()
+            .unwrap()
+            .peer_status
+            .as_ref()
+            .and_then(|status| status.get("paused"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            self.notify("P2P sync is paused; click Resume P2P first");
+            return;
+        }
         let body = json!({ "endpoint": endpoint }).to_string();
-        match call(
+        match call_agent(
+            &self.agent,
             &self.rpc,
             &self.rpc_token,
             "POST",
@@ -831,6 +941,42 @@ impl App {
                 self.peer_input.clear();
             }
             Err(error) => self.notify(format!("Could not add peer: {error}")),
+        }
+        self.next_poll = Instant::now();
+    }
+
+    /// Token-protected node admin call: drop every peer/seed and disable P2P sync.
+    fn clear_peers(&mut self) {
+        match call_agent(
+            &self.agent,
+            &self.rpc,
+            &self.rpc_token,
+            "POST",
+            "/api/peers/clear",
+            None,
+        ) {
+            Ok(result) => self.notify(format!(
+                "Removed {} peers; P2P sync paused (RPC-only mode)",
+                result.get("removed").and_then(Value::as_u64).unwrap_or(0)
+            )),
+            Err(error) => self.notify(format!(
+                "Could not remove peers (admin token required): {error}"
+            )),
+        }
+        self.next_poll = Instant::now();
+    }
+
+    fn resume_peers(&mut self) {
+        match call_agent(
+            &self.agent,
+            &self.rpc,
+            &self.rpc_token,
+            "POST",
+            "/api/peers/resume",
+            None,
+        ) {
+            Ok(_) => self.notify("P2P sync resumed"),
+            Err(error) => self.notify(format!("Could not resume P2P sync: {error}")),
         }
         self.next_poll = Instant::now();
     }
@@ -1115,6 +1261,221 @@ impl App {
         self.next_poll = Instant::now();
     }
 
+    fn offline_paths(&self) -> (PathBuf, PathBuf) {
+        let unsigned = if self.unsigned_path.trim().is_empty() {
+            self.wallet_dir.join("unsigned-tx.json")
+        } else {
+            PathBuf::from(self.unsigned_path.trim())
+        };
+        let signed = if self.signed_path.trim().is_empty() {
+            unsigned.with_file_name("signed-tx.json")
+        } else {
+            PathBuf::from(self.signed_path.trim())
+        };
+        (unsigned, signed)
+    }
+
+    /// Step 1: on an online device, create an unsigned transfer using the
+    /// selected wallet's public identity (its private key is not needed).
+    fn prepare_unsigned(&mut self) {
+        let Some(name) = self.selected.clone() else {
+            self.notify("Create or select a wallet first");
+            return;
+        };
+        let file: savecoins::wallet::WalletFile =
+            match fs::read_to_string(self.wallet_dir.join(format!("{name}.json")))
+                .and_then(|raw| serde_json::from_str(&raw).map_err(std::io::Error::other))
+            {
+                Ok(file) => file,
+                Err(error) => {
+                    self.notify(format!("Could not read wallet {name}: {error}"));
+                    return;
+                }
+            };
+        let (address, public_key) = (file.address, file.public_key);
+        let amount = match parse_amount(&self.amount) {
+            Ok(amount) if amount > 0 => amount,
+            _ => {
+                self.notify("Enter a positive amount first");
+                return;
+            }
+        };
+        let to = self.to.trim().to_string();
+        if !is_valid_address(&to) {
+            self.notify("Enter a valid recipient address first");
+            return;
+        }
+        let (balance, _, pending_nonce) = match self.balance(&address) {
+            Ok(value) => value,
+            Err(error) => {
+                self.notify(format!("Could not read account state: {error}"));
+                return;
+            }
+        };
+        let timestamp = now();
+        let template = Transaction {
+            from: address.clone(),
+            to: to.clone(),
+            amount,
+            fee: 0,
+            nonce: pending_nonce,
+            timestamp,
+            public_key: public_key.clone(),
+            signature: String::new(),
+        };
+        let quote_body = match serde_json::to_string(&template) {
+            Ok(body) => body,
+            Err(error) => {
+                self.notify(format!("Could not prepare fee quote: {error}"));
+                return;
+            }
+        };
+        let fee = match call_agent(
+            &self.agent,
+            &self.rpc,
+            &self.rpc_token,
+            "POST",
+            "/api/fee",
+            Some(&quote_body),
+        ) {
+            Ok(value) => value
+                .get("fee")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| auto_fee(&template)),
+            Err(_) => auto_fee(&template),
+        };
+        if amount.saturating_add(fee) > balance {
+            self.notify(format!(
+                "Insufficient balance for {name}: need {} SVC including the fee",
+                format_amount(amount.saturating_add(fee))
+            ));
+            return;
+        }
+        let unsigned = UnsignedTx {
+            kind: UNSIGNED_TX_TYPE.into(),
+            from: address,
+            to: to.clone(),
+            amount,
+            fee,
+            nonce: pending_nonce,
+            timestamp,
+            public_key,
+        };
+        let (path, _) = self.offline_paths();
+        let result = (|| -> Result<()> {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, serde_json::to_string_pretty(&unsigned)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.notify(format!(
+                "Unsigned {} SVC to {} saved to {} — move it to the offline signer",
+                format_amount(amount),
+                short(&to, 10),
+                path.display()
+            )),
+            Err(error) => self.notify(format!("Could not save unsigned transfer: {error:#}")),
+        }
+    }
+
+    /// Step 2: on an air-gapped device, sign the unsigned envelope locally.
+    /// No RPC endpoint is contacted.
+    fn sign_unsigned(&mut self) {
+        let Some(wallet) = self.wallet_for_signing() else {
+            return;
+        };
+        let (path, signed_path) = self.offline_paths();
+        let result = (|| -> Result<(u64, String)> {
+            let raw =
+                fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+            let unsigned: UnsignedTx = serde_json::from_str(&raw)
+                .context("expected an svc-unsigned-tx-v1 JSON envelope")?;
+            check_unsigned(&unsigned)?;
+            if unsigned.from != wallet.address() || unsigned.public_key != wallet.file.public_key {
+                bail!("this wallet's key does not match the sender in the unsigned transfer");
+            }
+            let signed = wallet.transfer_at(
+                &unsigned.to,
+                unsigned.amount,
+                unsigned.nonce,
+                unsigned.timestamp,
+                Some(unsigned.fee),
+            )?;
+            check_transfer(&signed)?;
+            if let Some(parent) = signed_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&signed_path, serde_json::to_string_pretty(&signed)?)
+                .with_context(|| format!("writing {}", signed_path.display()))?;
+            Ok((unsigned.amount, signed.id_hex()))
+        })();
+        match result {
+            Ok((amount, id)) => self.notify(format!(
+                "Signed {} SVC locally ({}) → {}; no network was used",
+                format_amount(amount),
+                short(&id, 10),
+                signed_path.display()
+            )),
+            Err(error) => self.notify(format!("Could not sign offline transfer: {error:#}")),
+        }
+    }
+
+    /// Step 3: on an online device, locally verify and broadcast a signed tx.
+    fn broadcast_signed(&mut self) {
+        let (_, signed_path) = self.offline_paths();
+        let raw = match fs::read_to_string(&signed_path)
+            .with_context(|| format!("reading {}", signed_path.display()))
+        {
+            Ok(raw) => raw,
+            Err(error) => {
+                self.notify(format!("Could not read signed transfer: {error:#}"));
+                return;
+            }
+        };
+        let tx: Transaction = match serde_json::from_str(&raw) {
+            Ok(tx) => tx,
+            Err(error) => {
+                self.notify(format!("Malformed signed transaction JSON: {error}"));
+                return;
+            }
+        };
+        if let Err(error) = check_transfer(&tx) {
+            self.notify(format!("Local signature verification failed: {error:#}"));
+            return;
+        }
+        let body = match serde_json::to_string(&tx) {
+            Ok(body) => body,
+            Err(error) => {
+                self.notify(format!("Could not serialize transfer: {error}"));
+                return;
+            }
+        };
+        match call_agent(
+            &self.agent,
+            &self.rpc,
+            &self.rpc_token,
+            "POST",
+            "/api/tx",
+            Some(&body),
+        ) {
+            Ok(_) => self.notify(format!(
+                "Broadcast offline-signed {} SVC to {} ({})",
+                format_amount(tx.amount),
+                short(&tx.to, 10),
+                short(&tx.id_hex(), 10)
+            )),
+            Err(error) => self.notify(format!("Node rejected signed transfer: {error}")),
+        }
+        self.next_poll = Instant::now();
+    }
+
     /// Mine a bounded batch only when the user asks for it. There is no
     /// background miner: blocks and rewards are an explicit action.
     fn mine_blocks(&mut self, count: u64) {
@@ -1263,11 +1624,90 @@ impl App {
     }
 }
 
-fn fetch_field<F>(rpc: &str, token: &str, path: &str, next: &mut Snapshot, field: F)
-where
+/// One endpoint chosen for the whole poll, plus the tip comparison across all
+/// configured endpoints. Mixing endpoints between balance, headers and proofs
+/// was the main cause of the GUI reporting a partial SPV state.
+struct EndpointChoice {
+    base: String,
+    endpoints_checked: usize,
+    agreement: bool,
+    target: u64,
+}
+
+fn choose_endpoint(
+    agent: &ureq::Agent,
+    rpc: &str,
+    token: &str,
+    verified_height: u64,
+) -> EndpointChoice {
+    let endpoints = parse_rpc_endpoints(rpc);
+    let mut tips = Vec::new();
+    let mut unique = std::collections::BTreeSet::new();
+    let mut best: Option<(String, u64)> = None;
+    for base in &endpoints {
+        match get_retry(agent, base, token, "/api/tip") {
+            Ok(tip) => {
+                let height = tip.get("height").and_then(Value::as_u64).unwrap_or(0);
+                unique.insert((height, field(&tip, "hash").to_string()));
+                let near_verified = verified_height <= height;
+                let better = best.as_ref().is_none_or(|(_, current)| {
+                    (height, near_verified) > (*current, verified_height <= *current)
+                });
+                if better {
+                    best = Some((base.clone(), height));
+                }
+                tips.push(base.clone());
+            }
+            Err(error) => {
+                // Record the failure for diagnostics; endpoint stays in the count.
+                tracing::debug!("tip from {base}: {error:#}");
+                tips.push(base.clone());
+            }
+        }
+    }
+    let (base, target) = best.unwrap_or_else(|| {
+        (
+            endpoints.first().cloned().unwrap_or_default(),
+            verified_height,
+        )
+    });
+    EndpointChoice {
+        base,
+        endpoints_checked: tips.len().max(1),
+        agreement: !unique.is_empty() && unique.len() == 1,
+        target,
+    }
+}
+
+/// Retry a transient GET once. Individual network hiccups should not blank a
+/// wallet balance or mark the SPV chain as failed.
+fn get_retry(agent: &ureq::Agent, base: &str, token: &str, path: &str) -> Result<Value> {
+    let mut last = None;
+    for attempt in 0..2 {
+        match call_agent(agent, base, token, "GET", path, None) {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                last = Some(error);
+                if attempt == 0 {
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow!("no response from {base}")))
+}
+
+fn fetch_agent<F>(
+    agent: &ureq::Agent,
+    base: &str,
+    token: &str,
+    path: &str,
+    next: &mut Snapshot,
+    field: F,
+) where
     F: FnOnce(&mut Snapshot, Value),
 {
-    match call(rpc, token, "GET", path, None) {
+    match get_retry(agent, base, token, path) {
         Ok(value) => field(next, value),
         Err(error) => next.error = Some(error.to_string()),
     }
@@ -1277,90 +1717,84 @@ where
 /// node. A node's balance/history answer is never treated as proof of payment:
 /// every confirmed wallet transaction must have a valid Merkle proof against a
 /// locally validated proof-of-work header.
-fn sync_spv(rpc: &str, token: &str, light: &Arc<Mutex<LightClient>>, next: &mut Snapshot) -> Value {
+fn sync_spv(
+    agent: &ureq::Agent,
+    base: &str,
+    token: &str,
+    light: &Arc<Mutex<LightClient>>,
+    choice: &EndpointChoice,
+    next: &mut Snapshot,
+) -> Value {
     let mut spv = json!({ "status": "syncing" });
-    let tips = call_all(rpc, token, "GET", "/api/tip", None);
-    let ok_tips: Vec<&Value> = tips.iter().filter_map(|(_, r)| r.as_ref().ok()).collect();
-    let mut unique_tips = std::collections::BTreeSet::new();
-    for tip in &ok_tips {
-        unique_tips.insert((
-            tip.get("height").and_then(Value::as_u64).unwrap_or(0),
-            field(tip, "hash").to_string(),
-        ));
-    }
-    let agreement = !ok_tips.is_empty() && unique_tips.len() == 1;
-    spv["endpoints_checked"] = json!(tips.len());
+    let target = choice.target;
+    let agreement = choice.agreement;
+    spv["endpoints_checked"] = json!(choice.endpoints_checked);
     spv["tip_agreement"] = json!(agreement);
+    spv["target_height"] = json!(target);
     if !agreement {
         spv["warning"] = json!("configured nodes disagree about the chain tip");
     }
 
-    let target = ok_tips
-        .iter()
-        .filter_map(|tip| tip.get("height").and_then(Value::as_u64))
-        .max()
-        .unwrap_or(0);
     let mut client = light.lock().unwrap();
     let now_ts = now();
-    let mut error = None;
-    for _ in 0..8 {
+    let mut fetch_error = None;
+    let mut validation_error = None;
+    for _ in 0..64 {
         if client.height() >= target {
             break;
         }
         let from = client.height() + 1;
         let path = format!("/api/headers?from={from}&count=1000");
-        let Ok(value) = call(rpc, token, "GET", &path, None) else {
-            error = Some(format!("could not fetch headers from {from}"));
+        let Ok(value) = get_retry(agent, base, token, &path) else {
+            fetch_error = Some(format!("could not fetch headers from {from}"));
             break;
         };
         let Ok(batch) = serde_json::from_value::<Vec<Header>>(value) else {
-            error = Some("node returned malformed headers".into());
+            validation_error = Some("node returned malformed headers".into());
             break;
         };
         if batch.is_empty() {
             break;
         }
-        match client.add_headers(&batch, now_ts) {
-            Ok(_) => {}
-            Err(first_error) => {
-                // Try a bounded reorganization from a recent common ancestor.
-                let reorg_start = client.height().saturating_sub(100) + 1;
-                let Ok(value) = call(
-                    rpc,
-                    token,
-                    "GET",
-                    &format!("/api/headers?from={reorg_start}&count=1000"),
-                    None,
-                ) else {
-                    error = Some(first_error.to_string());
-                    break;
+        if let Err(first_error) = client.add_headers(&batch, now_ts) {
+            // Try a bounded reorganization from a recent common ancestor.
+            let reorg_start = client.height().saturating_sub(99).max(1);
+            let path = format!("/api/headers?from={reorg_start}&count=1000");
+            let Ok(value) = get_retry(agent, base, token, &path) else {
+                validation_error = Some(first_error.to_string());
+                break;
+            };
+            let Ok(candidate) = serde_json::from_value::<Vec<Header>>(value) else {
+                validation_error = Some(first_error.to_string());
+                break;
+            };
+            let mut recovered = None;
+            for cut in (reorg_start..=client.height()).rev() {
+                let Ok(offset) = usize::try_from(cut - reorg_start) else {
+                    continue;
                 };
-                let Ok(candidate) = serde_json::from_value::<Vec<Header>>(value) else {
-                    error = Some(first_error.to_string());
-                    break;
+                let Some(suffix) = candidate.get(offset..).filter(|s| !s.is_empty()) else {
+                    continue;
                 };
-                let mut recovered = None;
-                for cut in (reorg_start..=client.height()).rev() {
-                    let offset = (cut - reorg_start) as usize;
-                    let mut trial = client.clone();
-                    trial.reorg_from(cut);
-                    if trial.add_headers(&candidate[offset..], now_ts).is_ok() {
-                        recovered = Some(trial);
-                        break;
-                    }
-                }
-                if let Some(trial) = recovered {
-                    *client = trial;
-                } else {
-                    error = Some(first_error.to_string());
+                let mut trial = client.clone();
+                trial.reorg_from(cut);
+                if trial.add_headers(suffix, now_ts).is_ok() {
+                    recovered = Some(trial);
                     break;
                 }
+            }
+            if let Some(trial) = recovered {
+                *client = trial;
+            } else {
+                validation_error = Some(first_error.to_string());
+                break;
             }
         }
     }
 
     let mut verified_payments = 0usize;
     let mut failed_payments = Vec::new();
+    let mut proof_unavailable = false;
     if let Some(activity) = next.activity.as_mut().and_then(Value::as_array_mut) {
         for entry in activity.iter_mut().take(60) {
             if entry.get("pending").and_then(Value::as_bool) == Some(true) {
@@ -1370,9 +1804,9 @@ fn sync_spv(rpc: &str, token: &str, light: &Arc<Mutex<LightClient>>, next: &mut 
             let Some(txid) = entry.get("id").and_then(Value::as_str) else {
                 continue;
             };
-            let Ok(value) = call(rpc, token, "GET", &format!("/api/proof?txid={txid}"), None)
+            let Ok(value) = get_retry(agent, base, token, &format!("/api/proof?txid={txid}"))
             else {
-                failed_payments.push(format!("missing proof for {txid}"));
+                proof_unavailable = true;
                 entry["spv"] = json!("proof unavailable");
                 continue;
             };
@@ -1403,13 +1837,19 @@ fn sync_spv(rpc: &str, token: &str, light: &Arc<Mutex<LightClient>>, next: &mut 
     if !failed_payments.is_empty() {
         spv["payment_errors"] = json!(failed_payments);
     }
-    if let Some(error) = error {
+    let invalid = validation_error.is_some();
+    if let Some(error) = validation_error.or(fetch_error) {
         spv["error"] = json!(error);
+        // Validation failures are real; transient fetch errors retry next poll.
+        spv["status"] = json!(if invalid { "partial" } else { "syncing" });
+    } else if !agreement || !failed_payments.is_empty() {
         spv["status"] = json!("partial");
-    } else if agreement && client.height() >= target {
+    } else if proof_unavailable {
+        spv["status"] = json!("syncing");
+    } else if client.height() >= target {
         spv["status"] = json!("verified");
     } else {
-        spv["status"] = json!("partial");
+        spv["status"] = json!("syncing");
     }
     spv
 }
@@ -1666,6 +2106,29 @@ impl App {
         });
         ui.label(
             "Enter an onion:80 or clearnet host:port endpoint. One invitation is enough; Bitcoin-style addr gossip discovers peers afterwards.",
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Remove all peers (isolate node)").clicked() {
+                self.clear_peers();
+            }
+            if ui.button("Resume P2P").clicked() {
+                self.resume_peers();
+            }
+            if snapshot
+                .peer_status
+                .as_ref()
+                .and_then(|status| status.get("paused"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 200, 100),
+                    "P2P paused · RPC only",
+                );
+            }
+        });
+        ui.small(
+            "Removing all peers clears the node's peer roster and seeds and stops P2P block sync; the GUI then reads only from the configured RPC endpoint. Requires the node's admin token.",
         );
         let seeds = array(&snapshot.seeds);
         if !seeds.is_empty() {
@@ -2136,6 +2599,40 @@ impl App {
             }
         });
         ui.separator();
+        ui.heading("Offline signing (air-gapped)");
+        ui.small(concat!(
+            "1) Online watch-only device: prepare an unsigned transfer from the recipient/amount above. ",
+            "2) Offline device holding the key: sign the file locally. ",
+            "3) Online device: verify the signature locally and broadcast. The private key never leaves its device."
+        ));
+        ui.horizontal(|ui| {
+            ui.label("unsigned file");
+            ui.add_sized(
+                [380.0, 20.0],
+                egui::TextEdit::singleline(&mut self.unsigned_path)
+                    .hint_text("blank = <wallet dir>/unsigned-tx.json"),
+            );
+            if ui.button("1. Prepare unsigned tx").clicked() {
+                self.prepare_unsigned();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("signed file");
+            ui.add_sized(
+                [380.0, 20.0],
+                egui::TextEdit::singleline(&mut self.signed_path)
+                    .hint_text("blank = unsigned file's folder/signed-tx.json"),
+            );
+        });
+        ui.horizontal(|ui| {
+            if ui.button("2. Sign unsigned tx offline").clicked() {
+                self.sign_unsigned();
+            }
+            if ui.button("3. Broadcast signed tx").clicked() {
+                self.broadcast_signed();
+            }
+        });
+        ui.separator();
         ui.small("Mining controls, reward address and batch mining are in the Miner tab.");
     }
 
@@ -2322,6 +2819,8 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{TcpListener, TcpStream};
+
     use super::*;
 
     #[test]
@@ -2387,5 +2886,132 @@ mod tests {
         ];
         save_contacts(wallet_dir, &contacts).unwrap();
         assert_eq!(load_contacts(wallet_dir), contacts);
+    }
+
+    #[test]
+    fn spv_sync_verifies_genesis_and_marks_transient_fetch_as_syncing() {
+        let genesis = Chain::genesis();
+        let tip_json = json!({ "height": 0, "hash": genesis.hash_hex() });
+        let broken_tip = json!({ "height": 1, "hash": genesis.hash_hex() });
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let broken = Arc::new(AtomicBool::new(false));
+        let server = {
+            let (stop, broken) = (stop.clone(), broken.clone());
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut stream = stream.unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(&stream);
+                    let _ = reader.read_line(&mut line);
+                    loop {
+                        let mut header_line = String::new();
+                        if reader.read_line(&mut header_line).unwrap_or(0) == 0
+                            || header_line == "\r\n"
+                        {
+                            break;
+                        }
+                    }
+                    let path = line.split_whitespace().nth(1).unwrap_or("");
+                    let body = if broken.load(Ordering::Relaxed) {
+                        serde_json::to_string(&broken_tip).unwrap()
+                    } else {
+                        serde_json::to_string(&tip_json).unwrap()
+                    };
+                    let (status, reason) =
+                        if broken.load(Ordering::Relaxed) && path.starts_with("/api/headers") {
+                            (503, "Service Unavailable")
+                        } else {
+                            (200, "OK")
+                        };
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+            })
+        };
+
+        let agent = http_agent();
+        let choice = choose_endpoint(&agent, &base, "", 0);
+        assert!(choice.agreement);
+        assert_eq!(choice.target, 0);
+        let light = Arc::new(Mutex::new(LightClient::new()));
+        let mut snapshot = Snapshot::default();
+        let spv = sync_spv(&agent, &choice.base, "", &light, &choice, &mut snapshot);
+        assert_eq!(spv["status"], "verified");
+        assert_eq!(spv["verified_height"], 0);
+
+        // A transient header failure while catching up is "syncing", not "partial",
+        // and the last verified height stays intact.
+        broken.store(true, Ordering::Relaxed);
+        let choice = choose_endpoint(&agent, &base, "", 0);
+        assert_eq!(choice.target, 1);
+        let spv = sync_spv(&agent, &choice.base, "", &light, &choice, &mut snapshot);
+        assert_eq!(spv["status"], "syncing");
+        assert_eq!(spv["verified_height"], 0);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn offline_unsigned_envelope_signs_and_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = Wallet::create(dir.path(), "offline", None).unwrap();
+        let timestamp = now();
+        let probe = Transaction {
+            from: wallet.address().into(),
+            to: wallet.address().into(),
+            amount: 100,
+            fee: 0,
+            nonce: 0,
+            timestamp,
+            public_key: wallet.file.public_key.clone(),
+            signature: String::new(),
+        };
+        let unsigned = UnsignedTx {
+            kind: UNSIGNED_TX_TYPE.into(),
+            from: wallet.address().into(),
+            to: wallet.address().into(),
+            amount: 100,
+            fee: auto_fee(&probe),
+            nonce: 0,
+            timestamp,
+            public_key: wallet.file.public_key.clone(),
+        };
+        check_unsigned(&unsigned).unwrap();
+        let signed = wallet
+            .transfer_at(
+                &unsigned.to,
+                unsigned.amount,
+                unsigned.nonce,
+                unsigned.timestamp,
+                Some(unsigned.fee),
+            )
+            .unwrap();
+        check_transfer(&signed).unwrap();
+        assert_eq!(signed.fee, unsigned.fee);
+
+        let envelope: Value =
+            serde_json::from_str(&serde_json::to_string(&unsigned).unwrap()).unwrap();
+        assert_eq!(envelope["type"], UNSIGNED_TX_TYPE);
+        assert!(envelope.get("signature").is_none());
+        let transaction: Value =
+            serde_json::from_str(&serde_json::to_string(&signed).unwrap()).unwrap();
+        assert!(transaction.get("type").is_none());
+        assert!(transaction.get("signature").is_some());
     }
 }

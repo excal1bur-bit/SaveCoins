@@ -3,7 +3,7 @@
 **Specification version:** 5.0.0
 **Freeze date:** 2026-12-22
 **Network identifier:** `svc-v2` (SHA-512 / P-521, no premine)
-**Reference implementation:** Rust `savecoins` 0.5.0 (`cargo test --all-targets`, `cargo run --example gen_vectors`)
+**Reference implementation:** Rust `savecoins` 0.6.0 (`cargo test --all-targets`, `cargo run --example gen_vectors`)
 **Canonical vectors:** [`docs/v5-vectors.json`](v5-vectors.json)
 **Status:** Frozen for review and early-beta operation. Consensus-affecting changes require a new major protocol version and a new genesis; this document is immutable for v5.
 

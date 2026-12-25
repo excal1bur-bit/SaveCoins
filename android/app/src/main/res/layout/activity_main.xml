@@ -183,6 +183,12 @@
                     android:layout_weight="1"
                     android:text="Import key" />
             </LinearLayout>
+
+            <Button
+                android:id="@+id/forgetKey"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Remove key (keep watch-only address)" />
         </LinearLayout>
 
         <TextView
@@ -218,11 +224,102 @@
                 android:inputType="numberDecimal"
                 android:maxLines="1" />
 
-            <Button
-                android:id="@+id/send"
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="Sign and broadcast" />
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/send"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Sign and broadcast" />
+
+                <Button
+                    android:id="@+id/requestQr"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Request QR" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <TextView
+            style="@style/SectionTitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Address book" />
+
+        <LinearLayout style="@style/Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <EditText
+                android:id="@+id/contactName"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="Contact name (optional)"
+                android:inputType="textNoSuggestions"
+                android:maxLines="1" />
+
+            <Button
+                android:id="@+id/saveContact"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Save recipient to address book" />
+
+            <TextView
+                android:id="@+id/contactEmpty"
+                style="@style/Value"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="No saved contacts yet." />
+
+            <LinearLayout
+                android:id="@+id/contactListContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
+        </LinearLayout>
+
+        <TextView
+            style="@style/SectionTitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Offline signing" />
+
+        <LinearLayout style="@style/Card"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <TextView
+                style="@style/Value"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="Air-gapped flow: 1) On an online device create an unsigned transfer QR. 2) On an offline device with the key, sign it. 3) On an online device broadcast the signed transfer. The private key never leaves its device." />
+
+            <Button
+                android:id="@+id/createUnsigned"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="1. Create unsigned transfer QR" />
+
+            <Button
+                android:id="@+id/signOffline"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="2. Sign unsigned transfer offline" />
+
+            <Button
+                android:id="@+id/broadcastSigned"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="3. Broadcast signed transfer" />
         </LinearLayout>
 
         <TextView

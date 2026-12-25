@@ -14,9 +14,11 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -39,13 +41,16 @@ import org.json.JSONObject;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 /**
  * Single-screen mobile wallet: node/chain information, local P-521 key,
@@ -66,6 +71,10 @@ public final class MainActivity extends Activity {
     private long balanceUnits = 0;
     private long nextNonce = 0;
     private boolean balanceLoaded = false;
+    private String watchAddress = "";
+    private String watchPublicKey = "";
+    private List<WalletStore.Contact> contacts = new ArrayList<>();
+    private Consumer<String> scanHandler;
 
     private TextView statusText;
     private EditText nodeUrlView;
@@ -85,6 +94,10 @@ public final class MainActivity extends Activity {
     private Button exportButton;
     private Button startMiningButton;
     private Button stopMiningButton;
+    private Button forgetKeyButton;
+    private Button createUnsignedButton;
+    private TextView contactEmpty;
+    private LinearLayout contactListContainer;
 
     private static final long AUTO_REFRESH_MS = 10000L;
     private final Runnable autoRefresh = new Runnable() {
@@ -109,6 +122,9 @@ public final class MainActivity extends Activity {
         nodeUrlView.setText(nodeUrl);
         nodeTokenView.setText(nodeToken);
 
+        watchAddress = store.getWatchAddress();
+        watchPublicKey = store.getWatchPublicKey();
+        contacts = store.getContacts();
         try {
             wallet = store.load();
         } catch (Exception error) {
@@ -117,6 +133,7 @@ public final class MainActivity extends Activity {
         }
 
         updateWalletUi();
+        renderContacts();
         refreshAll();
         main.postDelayed(autoRefresh, AUTO_REFRESH_MS);
     }
@@ -148,6 +165,10 @@ public final class MainActivity extends Activity {
         exportButton = findViewById(R.id.exportWallet);
         startMiningButton = findViewById(R.id.startMining);
         stopMiningButton = findViewById(R.id.stopMining);
+        forgetKeyButton = findViewById(R.id.forgetKey);
+        createUnsignedButton = findViewById(R.id.createUnsigned);
+        contactEmpty = findViewById(R.id.contactEmpty);
+        contactListContainer = findViewById(R.id.contactListContainer);
 
         findViewById(R.id.saveSettings).setOnClickListener(view -> {
             applySettings(true);
@@ -161,9 +182,17 @@ public final class MainActivity extends Activity {
         findViewById(R.id.importWallet).setOnClickListener(view -> showImportDialog());
         copyButton.setOnClickListener(view -> copyAddress());
         exportButton.setOnClickListener(view -> showExportDialog());
+        forgetKeyButton.setOnClickListener(view -> confirmForgetKey());
         sendButton.setOnClickListener(view -> confirmSend());
+        findViewById(R.id.requestQr).setOnClickListener(view -> showPaymentRequestQr());
         findViewById(R.id.showQr).setOnClickListener(view -> showAddressQr());
         findViewById(R.id.scanAddress).setOnClickListener(view -> scanAddress());
+        findViewById(R.id.saveContact).setOnClickListener(view -> saveContact());
+        createUnsignedButton.setOnClickListener(view -> createUnsigned());
+        findViewById(R.id.signOffline).setOnClickListener(view ->
+                chooseScanOrPaste("Sign unsigned transfer", this::handleUnsignedInput));
+        findViewById(R.id.broadcastSigned).setOnClickListener(view ->
+                chooseScanOrPaste("Broadcast signed transfer", this::handleSignedInput));
         startMiningButton.setOnClickListener(view -> startMining());
         stopMiningButton.setOnClickListener(view -> stopMining());
     }
@@ -190,22 +219,39 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private String activeAddress() {
+        String address = wallet != null ? wallet.getAddress() : watchAddress;
+        return address == null || address.isEmpty() ? null : address;
+    }
+
+    private String activePublicKey() {
+        return wallet != null ? wallet.getPublicKey() : watchPublicKey;
+    }
+
     private void updateWalletUi() {
+        String address = activeAddress();
+        forgetKeyButton.setEnabled(wallet != null);
+        createUnsignedButton.setEnabled(address != null && !activePublicKey().isEmpty());
+        walletNonce.setText(balanceLoaded ? "nonce: " + nextNonce : "nonce: —");
+        walletBalance.setText(balanceLoaded ? SvcWallet.formatUnits(balanceUnits) + " SVC" : "—");
         if (wallet == null) {
-            walletName.setText("No wallet yet");
-            walletAddress.setText("Create or import a wallet to receive SVC.");
-            walletBalance.setText("—");
-            walletNonce.setText("nonce: —");
-            copyButton.setEnabled(false);
+            if (address == null) {
+                walletName.setText("No wallet yet");
+                walletAddress.setText("Create or import a wallet to receive SVC.");
+                copyButton.setEnabled(false);
+                startMiningButton.setEnabled(false);
+            } else {
+                walletName.setText("Watch-only (no signing key)");
+                walletAddress.setText(address);
+                copyButton.setEnabled(true);
+                startMiningButton.setEnabled(!mining.get());
+            }
             exportButton.setEnabled(false);
             sendButton.setEnabled(false);
-            startMiningButton.setEnabled(false);
             return;
         }
         walletName.setText(wallet.getName() + " · P-521");
         walletAddress.setText(wallet.getAddress());
-        walletNonce.setText(balanceLoaded ? "nonce: " + nextNonce : "nonce: —");
-        walletBalance.setText(balanceLoaded ? SvcWallet.formatUnits(balanceUnits) + " SVC" : "—");
         copyButton.setEnabled(true);
         exportButton.setEnabled(true);
         sendButton.setEnabled(true);
@@ -220,6 +266,8 @@ public final class MainActivity extends Activity {
         final String url = nodeUrl;
         final String token = nodeToken;
         final SvcWallet current = wallet;
+        final String currentWatch = watchAddress;
+        final String account = activeAddress();
 
         statusText.setText("Connecting to " + url + " …");
         refreshButton.setEnabled(false);
@@ -230,8 +278,8 @@ public final class MainActivity extends Activity {
                 JSONObject health = client.health();
                 JSONObject status = client.status();
                 long height = status.optLong("height", health.optLong("height", 0));
-                JSONObject balance = current == null ? null : client.balance(current.getAddress());
-                JSONArray activity = current == null ? null : client.activity(current.getAddress());
+                JSONObject balance = account == null ? null : client.balance(account);
+                JSONArray activity = account == null ? null : client.activity(account);
                 JSONArray blocks = client.blocks(Math.max(0, height - 4), 5);
 
                 // Verify the header chain locally and check each confirmed payment's
@@ -271,15 +319,19 @@ public final class MainActivity extends Activity {
                         + "…";
 
                 main.post(() -> {
-                    if (wallet != current) {
+                    if (wallet != current || !currentWatch.equals(watchAddress)) {
                         finishBusy();
                         return;
                     }
                     applyStatus(status, blocks, spvSummary);
                     if (balance != null) {
                         applyBalance(balance);
+                    } else {
+                        balanceLoaded = false;
+                        walletBalance.setText("—");
+                        walletNonce.setText("nonce: —");
                     }
-                    renderActivity(activity, current);
+                    renderActivity(activity, account);
                     statusText.setText("Connected to " + status.optString("network", "node")
                             + " at height " + status.optLong("height") + " · " + spvSummary);
                     finishBusy();
@@ -337,8 +389,8 @@ public final class MainActivity extends Activity {
         walletNonce.setText("nonce: " + nextNonce);
     }
 
-    private void renderActivity(JSONArray activity, SvcWallet current) {
-        if (current == null) {
+    private void renderActivity(JSONArray activity, String address) {
+        if (address == null) {
             activityText.setText("No wallet loaded.");
             return;
         }
@@ -353,7 +405,7 @@ public final class MainActivity extends Activity {
             if (tx == null) {
                 continue;
             }
-            boolean incoming = current.getAddress().equals(tx.optString("to"));
+            boolean incoming = address.equals(tx.optString("to"));
             String sign = incoming ? "+" : "−";
             String other = incoming ? tx.optString("from") : tx.optString("to");
             String where = tx.optBoolean("pending") ? "pending" : "block " + tx.optLong("block");
@@ -391,6 +443,8 @@ public final class MainActivity extends Activity {
                 store.save(generated);
                 main.post(() -> {
                     wallet = generated;
+                    watchAddress = "";
+                    watchPublicKey = "";
                     balanceLoaded = false;
                     balanceUnits = 0;
                     nextNonce = 0;
@@ -442,6 +496,8 @@ public final class MainActivity extends Activity {
                 store.save(imported);
                 main.post(() -> {
                     wallet = imported;
+                    watchAddress = "";
+                    watchPublicKey = "";
                     balanceLoaded = false;
                     balanceUnits = 0;
                     nextNonce = 0;
@@ -456,12 +512,41 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void copyAddress() {
+    private void confirmForgetKey() {
         if (wallet == null) {
+            toast("No signing key loaded");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Remove the spending key from this device?")
+                .setMessage("Export your wallet JSON first if this key holds funds. "
+                        + "After removal this device keeps only the address and public key "
+                        + "in watch-only mode: it can monitor balance and create unsigned "
+                        + "transfers, but cannot sign them.")
+                .setPositiveButton("Remove key", (dialog, which) -> {
+                    store.forgetKey();
+                    wallet = null;
+                    watchAddress = store.getWatchAddress();
+                    watchPublicKey = store.getWatchPublicKey();
+                    balanceLoaded = false;
+                    balanceUnits = 0;
+                    nextNonce = 0;
+                    updateWalletUi();
+                    statusText.setText("Watch-only mode; import a key to sign.");
+                    log("switched to watch-only " + shortAddress(watchAddress));
+                    refreshAll();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void copyAddress() {
+        String address = activeAddress();
+        if (address == null) {
             toast("No wallet yet");
             return;
         }
-        copyText("SaveCoins address", wallet.getAddress());
+        copyText("SaveCoins address", address);
         toast("Address copied");
     }
 
@@ -471,17 +556,52 @@ public final class MainActivity extends Activity {
     }
 
     private void showAddressQr() {
-        if (wallet == null) {
+        String address = activeAddress();
+        if (address == null) {
             toast("No wallet yet");
             return;
         }
-        final String address = wallet.getAddress();
+        showQrDialog("Receive SVC", address, address, "Copy address");
+    }
+
+    private void showPaymentRequestQr() {
+        String address = activeAddress();
+        if (address == null) {
+            toast("No wallet yet");
+            return;
+        }
+        String uri = "svc:" + address;
+        String amountText = ((EditText) findViewById(R.id.amount)).getText().toString().trim();
+        if (!amountText.isEmpty()) {
+            try {
+                long units = SvcWallet.parseUnits(amountText);
+                if (units <= 0) {
+                    toast("Amount must be greater than zero");
+                    return;
+                }
+                uri += "?amount=" + units;
+            } catch (IllegalArgumentException error) {
+                toast(error.getMessage());
+                return;
+            }
+        }
+        try {
+            SvcPayment request = SvcPayment.parse(uri);
+            showQrDialog("Payment request", request.toUri(), request.toUri(), "Copy request");
+        } catch (IllegalArgumentException error) {
+            toast(error.getMessage());
+        }
+    }
+
+    /** Show a payload as a QR code with a text-copy fallback for long envelopes. */
+    private void showQrDialog(String title, String description, String payload, String copyLabel) {
         try {
             Map<EncodeHintType, Object> hints = new EnumMap<>(EncodeHintType.class);
-            hints.put(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M);
+            hints.put(EncodeHintType.ERROR_CORRECTION,
+                    payload.length() <= 300 ? ErrorCorrectionLevel.M : ErrorCorrectionLevel.L);
             hints.put(EncodeHintType.MARGIN, 1);
             BitMatrix matrix = new QRCodeWriter().encode(
-                    address, BarcodeFormat.QR_CODE, 720, 720, hints);
+                    payload, BarcodeFormat.QR_CODE, 900, 900, hints);
             Bitmap bitmap = Bitmap.createBitmap(matrix.getWidth(), matrix.getHeight(),
                     Bitmap.Config.ARGB_8888);
             for (int y = 0; y < matrix.getHeight(); y++) {
@@ -492,40 +612,181 @@ public final class MainActivity extends Activity {
             ImageView image = new ImageView(this);
             image.setImageBitmap(bitmap);
             image.setAdjustViewBounds(true);
-            image.setPadding(24, 24, 24, 24);
+            image.setPadding(16, 16, 16, 16);
             new AlertDialog.Builder(this)
-                    .setTitle("Receive SVC")
-                    .setMessage(address)
+                    .setTitle(title)
+                    .setMessage(description)
                     .setView(image)
-                    .setPositiveButton("Copy address", (dialog, which) -> {
-                        copyText("SaveCoins address", address);
-                        toast("Address copied");
+                    .setPositiveButton(copyLabel, (dialog, which) -> {
+                        copyText(title, payload);
+                        toast("Copied");
                     })
                     .setNegativeButton("Close", null)
                     .show();
         } catch (WriterException error) {
             log("qr: " + error.getMessage());
-            toast("Could not draw the QR code");
+            TextView body = new TextView(this);
+            body.setText(payload);
+            body.setTextIsSelectable(true);
+            body.setTypeface(Typeface.MONOSPACE);
+            body.setTextSize(11);
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(body);
+            new AlertDialog.Builder(this)
+                    .setTitle(title + " (copy text)")
+                    .setMessage("This payload is too large for a single QR code.")
+                    .setView(scroll)
+                    .setPositiveButton(copyLabel, (dialog, which) -> {
+                        copyText(title, payload);
+                        toast("Copied");
+                    })
+                    .setNegativeButton("Close", null)
+                    .show();
         }
+    }
+
+    private void renderContacts() {
+        contactListContainer.removeAllViews();
+        contactEmpty.setVisibility(contacts.isEmpty() ? View.VISIBLE : View.GONE);
+        for (WalletStore.Contact contact : contacts) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            Button pick = new Button(this);
+            String label = contact.name.isEmpty()
+                    ? shortAddress(contact.address)
+                    : contact.name + " · " + shortAddress(contact.address);
+            pick.setText(label);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            row.addView(pick, params);
+            final String address = contact.address;
+            pick.setOnClickListener(view -> {
+                ((EditText) findViewById(R.id.toAddress)).setText(address);
+                toast("Recipient set to "
+                        + (contact.name.isEmpty() ? shortAddress(address) : contact.name));
+            });
+
+            Button remove = new Button(this);
+            remove.setText("×");
+            remove.setOnClickListener(view -> removeContact(address));
+            row.addView(remove, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            contactListContainer.addView(row);
+        }
+    }
+
+    private void saveContact() {
+        String address = ((EditText) findViewById(R.id.toAddress)).getText()
+                .toString().trim().toLowerCase(Locale.ROOT);
+        if (!SvcWallet.isValidAddress(address)) {
+            toast("Enter a valid recipient address first");
+            return;
+        }
+        EditText nameView = findViewById(R.id.contactName);
+        String name = nameView.getText().toString().trim();
+        boolean updated = false;
+        for (int i = 0; i < contacts.size(); i++) {
+            if (contacts.get(i).address.equals(address)) {
+                contacts.set(i, new WalletStore.Contact(
+                        name.isEmpty() ? contacts.get(i).name : name, address));
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            contacts.add(new WalletStore.Contact(name, address));
+        }
+        store.setContacts(contacts);
+        contacts = store.getContacts();
+        renderContacts();
+        nameView.setText("");
+        toast(updated ? "Contact updated" : "Contact saved");
+    }
+
+    private void removeContact(String address) {
+        contacts.removeIf(contact -> contact.address.equals(address));
+        store.setContacts(contacts);
+        renderContacts();
+        toast("Contact removed");
     }
 
     private static final int REQ_CAMERA = 7101;
     private static final int REQ_SCAN = 7102;
 
     private void scanAddress() {
+        scanHandler = this::handleAddressScan;
+        requestCameraAndScan("Scan a SaveCoins address");
+    }
+
+    private void chooseScanOrPaste(String title, Consumer<String> handler) {
+        String[] choices = {"Scan QR", "Paste JSON"};
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(choices, (dialog, which) -> {
+                    if (which == 0) {
+                        scanHandler = handler;
+                        requestCameraAndScan(title);
+                    } else {
+                        showPasteDialog(title, handler);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showPasteDialog(String title, Consumer<String> handler) {
+        EditText input = new EditText(this);
+        input.setHint("Paste transaction JSON");
+        input.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        input.setMinLines(5);
+        input.setMaxLines(14);
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage("Scan or paste the payload from the other device.")
+                .setView(input)
+                .setPositiveButton("Continue", (dialog, which) -> {
+                    try {
+                        handler.accept(input.getText().toString());
+                    } catch (Exception error) {
+                        log(title + ": " + error.getMessage());
+                        toast(error.getMessage());
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void handleAddressScan(String contents) {
+        SvcPayment request = SvcPayment.parse(contents);
+        ((EditText) findViewById(R.id.toAddress)).setText(request.address);
+        if (request.amount != null) {
+            ((EditText) findViewById(R.id.amount))
+                    .setText(SvcWallet.formatUnits(request.amount));
+        }
+        String details = request.note != null ? request.note
+                : request.label != null ? request.label : "";
+        toast(request.amount == null
+                ? "Recipient scanned" + (details.isEmpty() ? "" : ": " + details)
+                : "Payment request scanned: " + SvcWallet.formatUnits(request.amount)
+                        + " SVC" + (details.isEmpty() ? "" : " · " + details));
+    }
+
+    private void requestCameraAndScan(String prompt) {
         if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
                 && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
             return;
         }
-        launchScanner();
+        launchScanner(prompt);
     }
 
-    private void launchScanner() {
+    private void launchScanner(String prompt) {
         try {
             ScanOptions options = new ScanOptions()
                     .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                    .setPrompt("Scan a SaveCoins address")
+                    .setPrompt(prompt)
                     .setBeepEnabled(false)
                     .setOrientationLocked(true);
             startActivityForResult(options.createScanIntent(this), REQ_SCAN);
@@ -540,7 +801,7 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_CAMERA) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                launchScanner();
+                launchScanner("Scan a SaveCoins QR code");
             } else {
                 toast("Camera permission is needed to scan a QR code");
             }
@@ -553,6 +814,8 @@ public final class MainActivity extends Activity {
             super.onActivityResult(requestCode, resultCode, data);
             return;
         }
+        Consumer<String> handler = scanHandler == null ? this::handleAddressScan : scanHandler;
+        scanHandler = null;
         try {
             ScanIntentResult result = data == null
                     ? null
@@ -564,18 +827,7 @@ public final class MainActivity extends Activity {
                 }
                 return;
             }
-            SvcPayment request = SvcPayment.parse(contents);
-            ((EditText) findViewById(R.id.toAddress)).setText(request.address);
-            if (request.amount != null) {
-                ((EditText) findViewById(R.id.amount))
-                        .setText(SvcWallet.formatUnits(request.amount));
-            }
-            String details = request.note != null ? request.note
-                    : request.label != null ? request.label : "";
-            toast(request.amount == null
-                    ? "Recipient scanned" + (details.isEmpty() ? "" : ": " + details)
-                    : "Payment request scanned: " + SvcWallet.formatUnits(request.amount)
-                            + " SVC" + (details.isEmpty() ? "" : " · " + details));
+            handler.accept(contents);
         } catch (Throwable error) {
             log("scan result: " + error);
             toast("Could not read the QR code: " + String.valueOf(error.getMessage()));
@@ -987,6 +1239,156 @@ public final class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    /** Step 1 of the air-gapped flow: prepare an unsigned transfer on an online device. */
+    private void createUnsigned() {
+        String sender = activeAddress();
+        String publicKey = activePublicKey();
+        if (sender == null || !SvcWallet.isValidAddress(sender) || publicKey.isEmpty()) {
+            toast("Create or import a wallet, or use watch-only mode, first");
+            return;
+        }
+        if (!balanceLoaded) {
+            toast("Balance is not loaded yet");
+            refreshAll();
+            return;
+        }
+        String to = ((EditText) findViewById(R.id.toAddress)).getText()
+                .toString().trim().toLowerCase(Locale.ROOT);
+        if (!SvcWallet.isValidAddress(to)) {
+            toast("Enter a valid recipient address in the Send card");
+            return;
+        }
+        final long amount;
+        try {
+            amount = SvcWallet.parseUnits(((EditText) findViewById(R.id.amount))
+                    .getText().toString());
+        } catch (IllegalArgumentException error) {
+            toast(error.getMessage());
+            return;
+        }
+        if (amount <= 0) {
+            toast("Amount must be greater than zero");
+            return;
+        }
+
+        applySettings(false);
+        final String url = nodeUrl;
+        final String token = nodeToken;
+        final long nonce = nextNonce;
+        final long timestamp = System.currentTimeMillis() / 1000L;
+        JSONObject template = new JSONObject();
+        try {
+            template.put("from", sender);
+            template.put("to", to);
+            template.put("amount", amount);
+            template.put("fee", 0);
+            template.put("nonce", nonce);
+            template.put("timestamp", timestamp);
+            template.put("public_key", publicKey);
+            template.put("signature", "");
+        } catch (Exception error) {
+            toast("Could not prepare transfer: " + error.getMessage());
+            return;
+        }
+
+        statusText.setText("Calculating the automatic fee …");
+        executor.execute(() -> {
+            try {
+                JSONObject quote = new NodeClient(url, token).fee(template);
+                JSONObject unsigned = SvcOfflineTx.unsigned(sender, publicKey, to,
+                        amount, quote.getLong("fee"), nonce, timestamp);
+                main.post(() -> {
+                    statusText.setText("Unsigned transfer ready to move to an offline device.");
+                    showQrDialog("Unsigned transfer",
+                            "Send " + SvcWallet.formatUnits(amount) + " SVC to "
+                                    + shortAddress(to) + "\nNonce " + nonce
+                                    + "\nScan this on an offline device holding the signing key.",
+                            unsigned.toString(), "Copy unsigned JSON");
+                    log("prepared unsigned transfer to " + shortAddress(to));
+                });
+            } catch (Exception error) {
+                main.post(() -> {
+                    statusText.setText("Could not prepare unsigned transfer: " + error.getMessage());
+                    log("unsigned: " + error.getMessage());
+                    toast(error.getMessage());
+                });
+            }
+        });
+    }
+
+    /** Step 2: sign an unsigned envelope with the local key, without contacting a node. */
+    private void handleUnsignedInput(String text) {
+        try {
+            JSONObject unsigned = SvcOfflineTx.parse(text);
+            if (!SvcOfflineTx.isUnsigned(unsigned)) {
+                throw new IllegalArgumentException("expected an unsigned transfer request");
+            }
+            if (wallet == null) {
+                toast("Import the signing key to sign offline");
+                return;
+            }
+            JSONObject signed = SvcOfflineTx.sign(wallet, unsigned);
+            SvcOfflineTx.verifySigned(signed);
+            long amount = signed.optLong("amount");
+            long fee = signed.optLong("fee");
+            showQrDialog("Signed transaction",
+                    "Signed locally (no network used).\n"
+                            + "Send " + SvcWallet.formatUnits(amount) + " SVC to "
+                            + shortAddress(signed.optString("to")) + "\n"
+                            + "Automatic fee " + SvcWallet.formatUnits(fee) + " SVC\n"
+                            + "Scan this on an online device to broadcast.",
+                    signed.toString(), "Copy signed JSON");
+            log("signed offline transfer to " + shortAddress(signed.optString("to")));
+        } catch (Exception error) {
+            log("offline sign: " + error.getMessage());
+            toast(error.getMessage());
+        }
+    }
+
+    /** Step 3: verify a signed transaction locally, then broadcast it. */
+    private void handleSignedInput(String text) {
+        final JSONObject signed = SvcOfflineTx.parse(text);
+        SvcOfflineTx.verifySigned(signed);
+        final String to = signed.optString("to");
+        final long amount = signed.optLong("amount");
+        final long fee = signed.optLong("fee");
+        new AlertDialog.Builder(this)
+                .setTitle("Broadcast signed transaction?")
+                .setMessage("Verified locally against the sender's public key.\n"
+                        + "From " + shortAddress(signed.optString("from")) + "\n"
+                        + "To " + shortAddress(to) + "\n"
+                        + "Amount " + SvcWallet.formatUnits(amount) + " SVC\n"
+                        + "Fee " + SvcWallet.formatUnits(fee) + " SVC\n"
+                        + "Nonce " + signed.optLong("nonce"))
+                .setPositiveButton("Broadcast", (dialog, which) -> {
+                    applySettings(false);
+                    final String url = nodeUrl;
+                    final String token = nodeToken;
+                    statusText.setText("Broadcasting signed transaction …");
+                    executor.execute(() -> {
+                        try {
+                            JSONObject result = new NodeClient(url, token).submit(signed);
+                            main.post(() -> {
+                                statusText.setText("Transaction submitted.");
+                                log("broadcast offline " + result.optString("id", "accepted")
+                                        + " · " + SvcWallet.formatUnits(amount) + " SVC");
+                                toast("Transaction submitted");
+                                refreshAll();
+                            });
+                        } catch (Exception error) {
+                            main.post(() -> {
+                                statusText.setText("Broadcast failed: " + error.getMessage());
+                                log("offline broadcast: " + error.getMessage());
+                                toast(error.getMessage());
+                                refreshAll();
+                            });
+                        }
+                    });
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private String shortAddress(String address) {
