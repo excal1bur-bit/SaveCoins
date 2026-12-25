@@ -184,7 +184,9 @@ jobs:
           draft: false
           prerelease: true
           generate_release_notes: true
-          make_latest: true
+          # GitHub rejects make_latest: true on prereleases; keep the last stable
+          # release as "Latest" until the real-value launch gates are cleared.
+          make_latest: false
           overwrite_files: true
           fail_on_unmatched_files: false
           files: |
