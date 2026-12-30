@@ -114,3 +114,47 @@ th { color: var(--dim); font-weight: 500; width: 32%; }
   .markdown a { color: #000; }
   pre { background: #f4f4f4; border-color: #ccc; }
 }
+
+/* Active synced node directory */
+.section-intro { color: var(--dim); max-width: 760px; margin: 0 0 18px; }
+.active-count {
+  display: inline-block; vertical-align: middle;
+  font-size: 13px; font-weight: 600; color: var(--accent);
+  background: rgba(85, 209, 139, .1); border: 1px solid var(--accent-dark);
+  border-radius: 999px; padding: 2px 12px; margin-left: 8px;
+}
+.node-endpoint code { white-space: nowrap; }
+.node-badge {
+  font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+  color: #06140c; background: var(--accent); border-radius: 999px; padding: 2px 9px;
+}
+#active-nodes td, #active-nodes th { white-space: nowrap; }
+#active-nodes td:first-child { white-space: normal; }
+
+/* Donate section */
+.button.donate { border-color: var(--accent-dark); color: var(--accent); }
+.button.donate:hover { background: rgba(85, 209, 139, .12); }
+.donate-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 22px; }
+.donate-card {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+  padding: 24px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 14px;
+}
+.donate-card h3 { margin: 0; font-size: 20px; display: flex; align-items: center; gap: 10px; }
+.donate-ticker {
+  font-size: 11px; font-weight: 700; letter-spacing: .08em; color: var(--accent);
+  border: 1px solid var(--accent-dark); border-radius: 999px; padding: 2px 9px;
+}
+.donate-qr { width: 190px; height: 190px; border-radius: 12px; background: #fff; padding: 8px; }
+.donate-address {
+  display: block; width: 100%; word-break: break-all; white-space: normal;
+  font-size: 12.5px; line-height: 1.5; text-align: left; padding: 10px 12px;
+}
+.copy-button {
+  cursor: pointer; font: inherit; font-weight: 700; font-size: 14px;
+  color: #06140c; background: var(--accent); border: 0; border-radius: 10px; padding: 10px 18px;
+  transition: transform .05s ease, filter .15s ease;
+}
+.copy-button:hover { filter: brightness(1.06); }
+.copy-button:active { transform: translateY(1px); }
+.copy-button.copied { background: #7be3ab; }
+.donate-note { margin: 0; color: var(--dim); font-size: 12.5px; }

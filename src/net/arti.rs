@@ -42,6 +42,11 @@ pub struct ArtiNetwork {
 impl ArtiNetwork {
     /// Start an embedded Tor client and publish a v3 onion service.
     pub async fn launch(data_dir: &Path, nickname: &str, port: u16) -> Result<Self> {
+        // Arti constructs its rustls runtime with the process-wide provider and
+        // panics if none is installed. ring is already in the tree and cross
+        // compiles to Android; an existing provider (e.g. from ureq) wins.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
         let state_dir = data_dir.join("arti-state");
         let cache_dir = data_dir.join("arti-cache");
         fs::create_dir_all(&state_dir)?;

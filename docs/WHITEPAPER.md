@@ -466,11 +466,12 @@ broadcast(
 );
 ```
 
-The bundled roster starts empty, so operators should add an independent onion
-or clearnet peer for first contact. The public `svc-v2` deployment advertises
-`node.savecoin.eu:9411` for this purpose. Onion addresses are unguessable and
-clearnet hosts require a reachable address; a node with zero contacts cannot be
-discovered.
+The bundled roster (`seeds.default.txt`) ships with the public first-contact
+peer `node.savecoin.eu:9411`, so desktop GUI and Android nodes bootstrap
+automatically, publish their signed onion endpoint there, and discover the rest
+of the swarm by gossip. Private test networks can disable it with
+`--no-default-seeds`. Onion addresses are unguessable and clearnet hosts require
+a reachable address; a node with zero contacts cannot be discovered.
 
 ---
 
@@ -580,10 +581,9 @@ verifies over the domain-separated canonical payload.
 ### Censorship and single points of failure
 
 First-contact seeds are hints, not authorities. After one successful
-connection, discovery is peer-to-peer. The bundled roster starts empty and the
-public deployment currently advertises one clearnet invitation,
-`node.savecoin.eu:9411`; resilience requires additional independent onion or
-clearnet peers.
+connection, discovery is peer-to-peer. The bundled roster points at the public
+clearnet invitation `node.savecoin.eu:9411`; resilience requires additional
+independent onion or clearnet peers.
 
 ### Privacy
 

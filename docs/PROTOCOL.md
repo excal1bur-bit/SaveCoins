@@ -115,14 +115,16 @@ hashed with full SHA-512. Unsigned or invalid-endpoint records are rejected.
 
 ### Gossip and peer discovery
 
-- `addr` batches are merged into the local peer store and re-broadcast with `hops + 1` (limit 6).
+- `addr` batches hold at most 200 signed records; they are merged into the local peer store and re-broadcast with `hops + 1` (limit 6). Every node advertises its own signed onion (and optional clearnet) records so peers register and retain it.
 - `getaddr` returns a bounded set of known peers.
-- `seeds.default.txt` is a bundled, editable first-contact roster (empty by default for fresh networks). `--bootstrap` and `seeds.txt` add trusted first contacts. `--no-default-seeds` disables the bundled roster. Seeds have no consensus authority.
-- Every node periodically shares its known-peer roster (`addr`) and re-announces its tip (`inv`) for anti-entropy.
+- `seeds.default.txt` is a bundled, editable first-contact roster pointing at `node.savecoin.eu:9411` for bootstrapping the live `svc-v2` chain. `--bootstrap` and `seeds.txt` add first contacts; `--no-default-seeds` disables the bundled roster for private networks. Seeds have no consensus authority.
+- Every 5 seconds each node re-announces its tip (`inv`), sends a bounded signed `addr` roster only to handshaked peers, and refreshes node lists via `getaddr`, so nodes automatically check each other for blockchain and peer-list updates.
 
 ### Block and transaction sync
 
+- Linear initial-block-download and live-tip requests are steered to the **active peer with the greatest advertised height whose manifest matches our chain** (same genesis and the peer's block at our height equals our tip hash). An in-flight guard de-duplicates the `version`/`verack`/`manifest`/`inv`/maintenance triggers, and the 5-second maintenance tick retries a stalled request after 20 s. Divergent chains use the separate fork-pull path.
 - `getdata(index)` is answered with `block(index, data)` if the block exists.
+- A retransmitted block for an index already accepted (identical hash) is ignored without penalty; conflicting stale blocks are scored.
 - The receiver verifies the block hash against the sender's manifest when available and validates linkage, target, proof of work, subsidy and every transaction before appending.
 - When the first divergent index is below the local tip, the peer suffix is buffered in order and replayed through `Chain::replace`. The local chain switches only if the candidate has strictly more cumulative work, or wins the deterministic same-work/same-height tip-hash tie-break.
 - On a reorganisation, transactions from the abandoned branch return to the mempool if they are still valid against the new account state.
@@ -159,14 +161,14 @@ The node creates a random 256-bit token in `<data-dir>/rpc-token` (0600 on
 Unix). State-changing or sensitive `/api/*` requests require
 `Authorization: Bearer <token>` or `X-SVC-Token: <token>`. Read-only dashboard
 endpoints (`/api/health`, `/api/status`, `/api/tip`, `/api/blocks`, `/api/chain`,
-`/api/peers`, `/api/mempool`, `/api/header`, `/api/headers`, `/api/proof`,
-`/api/checkpoints`) and static files are public by default.
+`/api/peers`, `/api/nodes/active`, `/api/mempool`, `/api/header`, `/api/headers`,
+`/api/proof`, `/api/checkpoints`) and static files are public by default.
 
 `--public-api` also unlocks payment/mining read/write routes: `/api/manifest`,
 `/api/block`, `/api/balance`, `/api/activity`, `/api/help`, `/api/template`,
 `POST /api/fee`, `POST /api/tx`, `POST /api/block`. It never unlocks
 `/api/identity`, `/api/seeds`, `/api/peers/status`, `POST /api/peers`,
-`POST /api/peers/clear` or `POST /api/peers/resume`. Public reads and submissions
+`POST /api/peers/clear`, `POST /api/peers/wipe` or `POST /api/peers/resume`. Public reads and submissions
 are rate-limited per source IP (reverse proxy plus a node backstop): 30
 unauthenticated `POST /api/tx` or `POST /api/block` per IP/minute, and 1800
 public GETs per IP/minute before 429.
@@ -187,6 +189,7 @@ public GETs per IP/minute before 429.
 | GET | `/api/checkpoints` | public | public |
 | GET | `/api/template?miner=svc1…` | token | public |
 | GET | `/api/peers` | public | public |
+| GET | `/api/nodes/active` | public | public (synced nodes seen < 5 min; also written to `active-nodes.json`) |
 | GET | `/api/seeds` | token | token |
 | GET | `/api/mempool` | public | public |
 | GET | `/api/balance?address=svc1…` | token | public |
@@ -196,8 +199,9 @@ public GETs per IP/minute before 429.
 | POST | `/api/block` | token | public |
 | POST | `/api/peers` | token | token |
 | GET | `/api/peers/status` | token | token |
-| POST | `/api/peers/clear` | token | token (pauses P2P) |
-| POST | `/api/peers/resume` | token | token |
+| POST | `/api/peers/clear` | token | token (non-destructive P2P pause) |
+| POST | `/api/peers/wipe` | token | token (destructive peer/seed removal) |
+| POST | `/api/peers/resume` | token | token (re-enables P2P and redials seeds) |
 | GET | `/api/help` | token | public |
 
 Errors are HTTP 400/401/429/500. Body limit: 16 MiB.

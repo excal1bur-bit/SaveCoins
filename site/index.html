@@ -16,6 +16,7 @@
         <a class="active" href="/">Overview</a>
         <a href="/whitepaper/">Whitepaper</a>
         <a href="#network">Network</a>
+        <a href="#donate">Donate</a>
         <a href="https://github.com/excal1bur-bit/SaveCoins">GitHub</a>
       </nav>
     </div>
@@ -34,7 +35,8 @@
         </p>
         <div class="actions">
           <a class="button primary" href="/whitepaper/">Read the whitepaper</a>
-          <a class="button" href="https://github.com/excal1bur-bit/SaveCoins/releases/latest">Download v0.6.0</a>
+          <a class="button" href="https://github.com/excal1bur-bit/SaveCoins/releases/tag/v0.7.0">Download v0.7.0</a>
+          <a class="button donate" href="#donate">♥ Donate</a>
         </div>
       </div>
       <div class="hero-card">
@@ -113,27 +115,73 @@
       </div>
     </section>
 
+    <section class="wrap section" id="active-nodes">
+      <h2>Active synced nodes <span id="active-count" class="active-count">…</span></h2>
+      <p class="section-intro">
+        Nodes seen within the last 5 minutes and fully synced to the network tip.
+        Desktop GUI and Android nodes bootstrap from <code>node.savecoin.eu:9411</code>
+        and register their signed onion endpoint here; the list refreshes automatically.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Endpoint</th><th>Network</th><th>Height</th><th>Last seen</th><th>Role</th></tr>
+          </thead>
+          <tbody id="active-nodes-body">
+            <tr><td colspan="5">Contacting node.savecoin.eu…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="wrap section endpoints">
       <h2>Connect</h2>
       <div class="endpoint-grid">
         <div>
           <h3>HTTPS API / wallets</h3>
           <code>https://node.savecoin.eu</code>
-          <p>Used by the desktop GUI and Android wallet for balances, history,
-          fee quotes, signed transaction broadcast, headers (<code>/api/headers</code>),
+          <p>Optional public payment node for balances, history, fee quotes,
+          signed transaction broadcast, headers (<code>/api/headers</code>),
           Merkle proofs (<code>/api/proof</code>) and checkpoints.</p>
         </div>
         <div>
           <h3>P2P bootstrap</h3>
           <code>node.savecoin.eu:9411</code>
-          <p>Bitcoin-style peer handshake and block sync. Open TCP 9411 and keep
-          the JSON RPC bound to loopback.</p>
+          <p>Desktop GUI and Android automatically start a local <code>svc-node</code>,
+          bootstrap from this first-contact peer, publish their signed onion
+          endpoint, and continuously sync peer lists and blocks over Tor.</p>
         </div>
       </div>
       <pre><code>./target/release/svc-node --data-dir data/node2 --rpc 127.0.0.1:9402 \
   --no-tor --clearnet YOUR_PUBLIC_IP_OR_DNS:9411 \
   --clearnet-bind 0.0.0.0:9411 \
   --bootstrap node.savecoin.eu:9411 --no-default-seeds</code></pre>
+    </section>
+
+    <section class="wrap section" id="donate">
+      <h2>Support SaveCoins</h2>
+      <p class="section-intro">
+        SaveCoins is experimental and self-funded. Contributions help cover the
+        public bootstrap node, onion infrastructure, signing keys and release
+        builds. Send Bitcoin to the project's standard Electrum wallet, or SVC
+        to the default savings wallet.
+      </p>
+      <div class="donate-grid">
+        <article class="donate-card">
+          <h3>Bitcoin <span class="donate-ticker">BTC</span></h3>
+          <img class="donate-qr" src="/donate-btc.png" width="190" height="190" alt="Bitcoin donation QR code" loading="lazy">
+          <code class="donate-address" id="btc-address">bc1qa4zjrvdr0uwc55kypjdzda7q5pnfplp0a2lf6n</code>
+          <button class="copy-button" type="button" data-copy="btc-address">Copy BTC address</button>
+          <p class="donate-note">Standard Electrum receive wallet · send only BTC to this address.</p>
+        </article>
+        <article class="donate-card">
+          <h3>Savecoin <span class="donate-ticker">SVC</span></h3>
+          <img class="donate-qr" src="/donate-svc.png" width="190" height="190" alt="Savecoin donation QR code" loading="lazy">
+          <code class="donate-address" id="svc-address">svc1880e00de365209e6eb61add6772cb550f7d0819f984f74de3e97ece73f60a9901fb579f8418c22b584abaa111855f85f0b578b353f93d5f302c852f0132f22d6</code>
+          <button class="copy-button" type="button" data-copy="svc-address">Copy SVC address</button>
+          <p class="donate-note">Default savings wallet · experimental SVC has no market value.</p>
+        </article>
+      </div>
     </section>
 
     <section class="wrap section cta">

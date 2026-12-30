@@ -36,6 +36,23 @@ const MAX_MEMPOOL: usize = 4096;
 const PEER_QUEUE: usize = 256;
 const MESSAGES_PER_WINDOW: u32 = 250;
 const MESSAGE_WINDOW_SECONDS: u64 = 10;
+/// Bound a divergent-suffix download so a hostile manifest cannot exhaust RAM.
+const MAX_FORK_BLOCKS: usize = 10_000;
+/// A peer may advertise at most this far ahead of our current height; larger
+/// claims are ignored so a single bogus `Version` cannot poison sync targets.
+const MAX_PEER_HEIGHT_AHEAD: u64 = 100_000;
+/// How often every node checks its peers for chain updates and shares peers.
+const ANTI_ENTROPY_SECONDS: u64 = 5;
+/// Retry a lost linear block request after this long (Tor streams can be slow).
+const SYNC_REQUEST_TIMEOUT_SECONDS: u64 = 20;
+/// Active-node directory window: a peer counts as current only if it sent a
+/// protocol message within the last five minutes.
+pub const ACTIVE_SEEN_WINDOW_SECONDS: u64 = 300;
+/// A node within this many blocks of the best advertised height counts as
+/// fully synced (five-minute block spacing plus propagation delay).
+const SYNCED_HEIGHT_TOLERANCE: u64 = 1;
+/// Persist the active-node directory every ~30 s (6 anti-entropy ticks).
+const ACTIVE_NODES_SNAPSHOT_TICKS: u64 = 6;
 type PeerSender = mpsc::Sender<Message>;
 
 fn queue(sender: &PeerSender, message: Message) -> Result<()> {
@@ -181,19 +198,34 @@ pub struct NodeState {
     pub peers: Arc<Mutex<PeerStore>>,
     pub identity: Arc<NodeIdentity>,
     pub mempool: Arc<Mutex<Vec<Transaction>>>,
-    pub network: Option<Arc<tokio::sync::Mutex<ArtiNetwork>>>,
+    pub network: Option<Arc<ArtiNetwork>>,
     pub onion: String,
     pub onion_port: u16,
     pub clearnet: Option<PeerEndpoint>,
+    /// First-contact seed files, always retried so a scored gossip roster cannot
+    /// crowd out the public bootstrap peer.
+    seeds_path: PathBuf,
+    default_seeds_path: PathBuf,
     pub local_peer: Mutex<PeerRecord>,
     /// Additional signed records we advertise (currently the clearnet endpoint).
     pub local_extra_peers: Mutex<Vec<PeerRecord>>,
     pub connections: Mutex<HashMap<String, PeerSender>>,
+    /// Connections that completed `Version`/`Verack`; gossip waits for this.
+    handshaked: Arc<Mutex<HashSet<String>>>,
+    /// Highest chain height advertised by each connected peer.
+    peer_heights: Mutex<HashMap<String, u64>>,
     /// Manifest advertised by each connected peer (keyed like `connections`).
     manifests: Mutex<HashMap<String, Manifest>>,
     /// Divergent suffix downloads, one per connection.
     forks: Mutex<HashMap<String, ForkPull>>,
     connecting: Mutex<HashSet<String>>,
+    /// Outstanding linear (non-fork) block request: `(index, sent_at)`.
+    /// De-duplicates the Version/Verack/Manifest/maintenance triggers.
+    sync_request: Mutex<Option<(u64, Instant)>>,
+    /// Last valid protocol activity per handshaked endpoint (active directory).
+    peer_last_seen: Mutex<HashMap<String, Instant>>,
+    /// Atomic JSON snapshot of the active synced-node directory, if configured.
+    active_nodes_file: PathBuf,
     /// Set by `POST /api/peers/clear`; stops outbound and inbound P2P sync.
     pub peers_paused: Arc<AtomicBool>,
     target_height: AtomicU64,
@@ -248,7 +280,56 @@ impl NodeState {
     }
 
     fn note_height(&self, height: u64) {
-        self.target_height.fetch_max(height, Ordering::Relaxed);
+        let ceiling = self
+            .chain
+            .lock()
+            .unwrap()
+            .height()
+            .saturating_add(MAX_PEER_HEIGHT_AHEAD);
+        self.target_height
+            .fetch_max(height.min(ceiling), Ordering::Relaxed);
+    }
+
+    /// Track a connected peer's advertised height so forward sync only asks
+    /// peers that actually claim to be ahead of us.
+    fn note_peer_height(&self, key: &str, height: u64) {
+        let ceiling = self
+            .chain
+            .lock()
+            .unwrap()
+            .height()
+            .saturating_add(MAX_PEER_HEIGHT_AHEAD);
+        let bounded = height.min(ceiling);
+        let mut heights = self.peer_heights.lock().unwrap();
+        heights
+            .entry(key.to_string())
+            .and_modify(|existing| *existing = (*existing).max(bounded))
+            .or_insert(bounded);
+        self.target_height.fetch_max(bounded, Ordering::Relaxed);
+    }
+
+    /// Signed records we publish about ourselves plus healthy signed gossip,
+    /// capped to `MAX_ADDR_BATCH` and excluding the receiver and our own keys.
+    fn gossip_records(&self, exclude: Option<&str>) -> Vec<PeerRecord> {
+        let mut records = self.local_records();
+        let mut seen: HashSet<String> = records.iter().map(PeerRecord::endpoint).collect();
+        let batch = {
+            let store = self.peers.lock().unwrap();
+            let limit = MAX_ADDR_BATCH.saturating_sub(records.len());
+            store.gossip(exclude.unwrap_or(""), limit)
+        };
+        for record in batch {
+            let endpoint = record.endpoint();
+            if exclude == Some(endpoint.as_str()) || !seen.insert(endpoint) {
+                continue;
+            }
+            records.push(record);
+            if records.len() >= MAX_ADDR_BATCH {
+                break;
+            }
+        }
+        records.retain(|record| exclude != Some(record.endpoint().as_str()));
+        records
     }
 
     fn update_local_peer(&self) {
@@ -274,6 +355,18 @@ impl NodeState {
 }
 
 pub async fn run(config: NodeConfig) -> Result<()> {
+    run_with_shutdown(config, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+/// Run the node until `shutdown` resolves (SIGINT for the CLI and GUI child, a
+/// JNI stop signal for the embedded Android service).
+pub async fn run_with_shutdown<F: Future<Output = ()> + Send>(
+    config: NodeConfig,
+    shutdown: F,
+) -> Result<()> {
     fs::create_dir_all(&config.data_dir)?;
     let rpc_token = rpc::resolve_rpc_token(&config.data_dir, config.rpc_token.as_deref())?;
     tracing::info!(
@@ -313,8 +406,9 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         }
     };
 
-    let (network, onion) = if config.no_tor {
-        (None, "offline.invalid".to_string())
+    // The onion address is known only after the service has generated its key.
+    let mut arti = if config.no_tor {
+        None
     } else {
         let network =
             ArtiNetwork::launch(&config.data_dir, &config.nickname, config.onion_port).await?;
@@ -323,17 +417,15 @@ pub async fn run(config: NodeConfig) -> Result<()> {
             network.onion,
             network.port
         );
-        (
-            Some(Arc::new(tokio::sync::Mutex::new(network))),
-            String::new(),
-        )
+        Some(network)
     };
-    // The onion address is known only after the service has generated its key.
-    let (network, onion) = if let Some(network) = network {
-        let onion = network.lock().await.onion.clone();
-        (Some(network), onion)
-    } else {
-        (network, onion)
+    let inbound_onion = arti.as_mut().and_then(ArtiNetwork::take_inbound);
+    let (network, onion) = match arti {
+        Some(network) => {
+            let onion = network.onion.clone();
+            (Some(Arc::new(network)), onion)
+        }
+        None => (None, "offline.invalid".to_string()),
     };
 
     // Scope the lock: two guards in one expression would deadlock.
@@ -369,12 +461,23 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         onion,
         onion_port: config.onion_port,
         clearnet,
+        seeds_path: seeds_path.clone(),
+        default_seeds_path: if config.no_default_seeds {
+            PathBuf::new()
+        } else {
+            default_seeds_path.clone()
+        },
         local_peer: Mutex::new(local_peer),
         local_extra_peers: Mutex::new(local_extra_peers),
         connections: Mutex::new(HashMap::new()),
+        handshaked: Arc::new(Mutex::new(HashSet::new())),
+        peer_heights: Mutex::new(HashMap::new()),
         manifests: Mutex::new(HashMap::new()),
         forks: Mutex::new(HashMap::new()),
         connecting: Mutex::new(HashSet::new()),
+        sync_request: Mutex::new(None),
+        peer_last_seen: Mutex::new(HashMap::new()),
+        active_nodes_file: config.data_dir.join("active-nodes.json"),
         peers_paused: Arc::new(AtomicBool::new(config.data_dir.join("p2p-paused").exists())),
         target_height: AtomicU64::new(chain.lock().unwrap().height()),
         max_peers: config.max_peers,
@@ -404,6 +507,9 @@ pub async fn run(config: NodeConfig) -> Result<()> {
             .into_iter()
             .map(|endpoint| (endpoint, true)),
     );
+    // Persisted/bootstrap contacts take priority so a `--bootstrap` endpoint
+    // that is also listed in the defaults is still written to `seeds.txt`.
+    contacts.sort_by_key(|contact| std::cmp::Reverse(contact.1));
     let mut seen = HashSet::new();
     for (endpoint, persist) in contacts {
         match seeds::parse_endpoint(&endpoint) {
@@ -447,7 +553,8 @@ pub async fn run(config: NodeConfig) -> Result<()> {
     .with_peers_paused(
         state.peers_paused.clone(),
         config.data_dir.join("p2p-paused"),
-    );
+    )
+    .with_connected_peers(state.handshaked.clone());
     if let Some(endpoint) = &state.clearnet {
         context = context.with_clearnet(endpoint.endpoint());
     }
@@ -467,22 +574,34 @@ pub async fn run(config: NodeConfig) -> Result<()> {
             });
         }),
     );
+    let active_nodes_state = state.clone();
+    let context =
+        context.with_active_nodes(Arc::new(move || active_nodes_snapshot(&active_nodes_state)));
+    // Bind both listeners before declaring startup complete so a bad RPC
+    // address or an occupied P2P port aborts the process with a clear error.
+    let rpc_listener = rpc::bind_rpc(&context, &rpc_address)?;
+    let clearnet_listener = match clearnet_bind.or_else(|| state.clearnet.clone()) {
+        Some(bind) => {
+            let listener = TcpListener::bind((bind.host(), bind.port())).await?;
+            tracing::info!("clearnet peer listener on {}", listener.local_addr()?);
+            Some(listener)
+        }
+        None => None,
+    };
     thread::spawn(move || {
-        if let Err(error) = rpc::serve(context, &rpc_address) {
+        if let Err(error) = rpc::serve_bound(context, rpc_listener) {
             tracing::error!("RPC server stopped: {error:#}");
         }
     });
 
     // Accept inbound onion streams.
-    let mut receiver = match state.network.as_ref() {
-        Some(network) => network.lock().await.take_inbound(),
-        None => None,
-    };
-    if let Some(receiver) = receiver.take() {
+    if let Some(mut receiver) = inbound_onion {
         let inbound_state = state.clone();
         tokio::spawn(async move {
-            let mut receiver = receiver;
             while let Some(stream) = receiver.recv().await {
+                if inbound_state.peers_paused.load(Ordering::Relaxed) {
+                    continue;
+                }
                 let state = inbound_state.clone();
                 tokio::spawn(async move {
                     if let Err(error) = handle_connection(state, stream.compat(), None).await {
@@ -494,14 +613,16 @@ pub async fn run(config: NodeConfig) -> Result<()> {
     }
 
     // Accept inbound clearnet TCP streams when a listener was configured.
-    if let Some(bind) = clearnet_bind.or_else(|| state.clearnet.clone()) {
-        let listener = TcpListener::bind((bind.host(), bind.port())).await?;
-        tracing::info!("clearnet peer listener on {}", listener.local_addr()?);
+    if let Some(listener) = clearnet_listener {
         let inbound_state = state.clone();
+        let paused = state.peers_paused.clone();
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, peer)) => {
+                        if paused.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         let state = inbound_state.clone();
                         tokio::spawn(async move {
                             if let Err(error) = handle_connection(state, stream, None).await {
@@ -530,7 +651,7 @@ pub async fn run(config: NodeConfig) -> Result<()> {
         config.rpc,
         state.chain.lock().unwrap().height()
     );
-    tokio::signal::ctrl_c().await?;
+    shutdown.await;
     Ok(())
 }
 
@@ -578,13 +699,26 @@ where
     let result = connection_loop(&state, &sender, &mut reader, &mut key).await;
 
     state.connections.lock().unwrap().remove(&key);
+    state.handshaked.lock().unwrap().remove(&key);
+    state.peer_heights.lock().unwrap().remove(&key);
     state.manifests.lock().unwrap().remove(&key);
+    state.forks.lock().unwrap().remove(&key);
+    state.peer_last_seen.lock().unwrap().remove(&key);
     if key != temporary_key {
         state.connections.lock().unwrap().remove(&temporary_key);
+        state.handshaked.lock().unwrap().remove(&temporary_key);
+        state.peer_heights.lock().unwrap().remove(&temporary_key);
         state.manifests.lock().unwrap().remove(&temporary_key);
+        state.forks.lock().unwrap().remove(&temporary_key);
+        state.peer_last_seen.lock().unwrap().remove(&temporary_key);
     }
-    if let Some(endpoint) = outbound {
-        state.connecting.lock().unwrap().remove(&endpoint);
+    {
+        let mut connecting = state.connecting.lock().unwrap();
+        if let Some(endpoint) = outbound {
+            connecting.remove(&endpoint);
+        }
+        connecting.remove(&key);
+        connecting.remove(&temporary_key);
     }
     writer_task.abort();
     result
@@ -599,7 +733,11 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
     let mut handshaked = false;
     let mut window_start = Instant::now();
     let mut window_count = 0u32;
-    while let Some(message) = read_message(reader).await? {
+    while let Some(message) = timeout(Duration::from_secs(30), read_message(reader))
+        .await
+        .context("peer read timed out")?
+        .context("peer read failed")?
+    {
         if state.peers_paused.load(Ordering::Relaxed) {
             queue(
                 sender,
@@ -609,6 +747,14 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
             )?;
             bail!("P2P sync is paused");
         }
+        // Any authenticated-or-not protocol activity refreshes the active
+        // directory timestamp. Before Version re-keying this is the temporary
+        // socket key; the Version arm records the canonical endpoint too.
+        state
+            .peer_last_seen
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Instant::now());
         if window_start.elapsed() >= Duration::from_secs(MESSAGE_WINDOW_SECONDS) {
             window_start = Instant::now();
             window_count = 0;
@@ -666,6 +812,15 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     )?;
                     continue;
                 }
+                if peer.version < MIN_PROTOCOL_VERSION || peer.version > PROTOCOL_VERSION {
+                    queue(
+                        sender,
+                        Message::Error {
+                            message: "unsupported peer record version".into(),
+                        },
+                    )?;
+                    continue;
+                }
                 if peer.verify_identity().is_err() {
                     queue(
                         sender,
@@ -684,7 +839,8 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     )?;
                     continue;
                 }
-                state.note_height(height);
+                state.note_peer_height(key, height);
+                state.note_peer_height(key, peer.height);
                 if work.is_finite() && work > 0.0 {
                     let _ = work; // compared via manifest/inv
                 }
@@ -693,6 +849,9 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 let endpoint = peer.endpoint();
                 {
                     let mut connections = state.connections.lock().unwrap();
+                    if connections.contains_key(&endpoint) {
+                        bail!("duplicate connection to {endpoint}");
+                    }
                     let tx = connections.remove(key).unwrap_or_else(|| sender.clone());
                     connections.insert(endpoint.clone(), tx);
                 }
@@ -702,7 +861,22 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                         manifests.insert(endpoint.clone(), manifest);
                     }
                 }
+                {
+                    let mut heights = state.peer_heights.lock().unwrap();
+                    if let Some(value) = heights.remove(key) {
+                        heights.insert(endpoint.clone(), value);
+                    }
+                }
+                {
+                    let mut connecting = state.connecting.lock().unwrap();
+                    connecting.remove(key);
+                }
                 *key = endpoint;
+                state
+                    .peer_last_seen
+                    .lock()
+                    .unwrap()
+                    .insert(key.clone(), Instant::now());
                 queue(sender, Message::Verack)?;
                 queue(sender, Message::GetAddr)?;
                 queue(
@@ -712,7 +886,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 queue(
                     sender,
                     Message::Addr {
-                        peers: state.peers.lock().unwrap().gossip(key, 1000),
+                        peers: state.gossip_records(Some(key)),
                         hops: 0,
                     },
                 )?;
@@ -720,13 +894,15 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 if !txs.is_empty() {
                     queue(sender, Message::Mempool { txs })?;
                 }
-                request_missing(state, sender)?;
+                request_missing(state, key, sender)?;
             }
             Message::Verack => {
                 handshaked = true;
+                state.handshaked.lock().unwrap().insert(key.clone());
+                request_missing(state, key, sender)?;
             }
             Message::GetAddr => {
-                let peers = state.peers.lock().unwrap().gossip(key, 1000);
+                let peers = state.gossip_records(Some(key));
                 queue(sender, Message::Addr { peers, hops: 0 })?;
             }
             Message::Addr { peers, hops } => {
@@ -755,7 +931,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                         Some(key),
                     );
                 }
-                request_missing(state, sender)?;
+                request_missing(state, key, sender)?;
             }
             Message::Ping { nonce } => {
                 queue(sender, Message::Pong { nonce })?;
@@ -792,7 +968,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     .lock()
                     .unwrap()
                     .insert(key.clone(), manifest.clone());
-                state.note_height(manifest.height);
+                state.note_peer_height(key, manifest.height);
                 sync_from_peer(state, key, &manifest, sender)?;
             }
             Message::GetManifest => {
@@ -806,7 +982,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 hashes,
                 work,
             } => {
-                state.note_height(height);
+                state.note_peer_height(key, height);
                 let tip = hashes.first().map(String::as_str);
                 if have_is_better(state, height, work, tip) {
                     let cached = state.manifests.lock().unwrap().get(key).cloned();
@@ -865,7 +1041,9 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     && *expected != block.hash()
                 {
                     tracing::debug!("block {index} rejected: hash is not in peer manifest");
+                    state.peers.lock().unwrap().penalize(key, 5);
                     state.forks.lock().unwrap().remove(key);
+                    request_missing(state, key, sender)?;
                     continue;
                 }
 
@@ -875,6 +1053,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                 enum ForkStep {
                     Request(u64),
                     Finish(ForkPull),
+                    Abort,
                 }
                 let step = {
                     let mut forks = state.forks.lock().unwrap();
@@ -884,6 +1063,8 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                             let expected = pull.next();
                             if index != expected {
                                 Some(ForkStep::Request(expected))
+                            } else if pull.blocks.len() >= MAX_FORK_BLOCKS {
+                                Some(ForkStep::Abort)
                             } else {
                                 pull.blocks.push(block.clone());
                                 let next = pull.next();
@@ -902,6 +1083,12 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                         queue(sender, Message::GetData { index: next })?;
                         continue;
                     }
+                    Some(ForkStep::Abort) => {
+                        state.peers.lock().unwrap().penalize(key, 15);
+                        state.forks.lock().unwrap().remove(key);
+                        request_missing(state, key, sender)?;
+                        continue;
+                    }
                     Some(ForkStep::Finish(pull)) => {
                         let mut chain = state.chain.lock().unwrap();
                         if pull.from as usize > chain.blocks.len() {
@@ -917,6 +1104,7 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                             Err(error) => {
                                 drop(chain);
                                 tracing::debug!("peer chain failed validation: {error:#}");
+                                state.peers.lock().unwrap().penalize(key, 15);
                                 continue;
                             }
                         };
@@ -936,6 +1124,27 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     None => {}
                 }
 
+                // A retransmitted block (the Version/Verack kicks and the
+                // best-peer driver can race, or two peers answer) is benign
+                // when it is exactly the block we already accepted.
+                let current_height = state.chain.lock().unwrap().height();
+                if index <= current_height {
+                    let known_hash = state
+                        .chain
+                        .lock()
+                        .unwrap()
+                        .blocks
+                        .get(index as usize)
+                        .map(|known| known.hash());
+                    if known_hash == Some(block.hash()) {
+                        drive_linear_sync(state)?;
+                        continue;
+                    }
+                    tracing::debug!("conflicting stale block {index} ignored");
+                    state.peers.lock().unwrap().penalize(key, 2);
+                    drive_linear_sync(state)?;
+                    continue;
+                }
                 let added = {
                     let mut chain = state.chain.lock().unwrap();
                     chain.add_piece(index, &bytes, now())
@@ -944,9 +1153,15 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
                     Ok(()) => {
                         tracing::info!("downloaded block {index}");
                         on_new_block(state, &block);
-                        request_missing(state, sender)?;
+                        // Continue from the tallest matching peer, which may
+                        // differ from the connection that sent this block.
+                        drive_linear_sync(state)?;
                     }
-                    Err(error) => tracing::debug!("block {index} rejected: {error:#}"),
+                    Err(error) => {
+                        tracing::debug!("block {index} rejected: {error:#}");
+                        state.peers.lock().unwrap().penalize(key, 5);
+                        request_missing(state, key, sender)?;
+                    }
                 }
             }
             Message::Tx(tx) => {
@@ -971,17 +1186,278 @@ async fn connection_loop<R: tokio::io::AsyncRead + Unpin>(
     Ok(())
 }
 
-fn request_missing(state: &NodeState, sender: &PeerSender) -> Result<()> {
+fn request_missing(state: &NodeState, key: &str, sender: &PeerSender) -> Result<()> {
     let height = state.chain.lock().unwrap().height();
-    let target = state.target_height.load(Ordering::Relaxed);
+    let target = state
+        .peer_heights
+        .lock()
+        .unwrap()
+        .get(key)
+        .copied()
+        .unwrap_or(0);
     if height < target {
-        queue(sender, Message::GetData { index: height + 1 })?;
+        let next = height + 1;
+        // The Version and Verack handlers both call this; suppress a duplicate
+        // GetData for the same block while it is still in flight.
+        let mut inflight = state.sync_request.lock().unwrap();
+        if let Some((index, sent_at)) = *inflight
+            && index == next
+            && sent_at.elapsed() < Duration::from_secs(SYNC_REQUEST_TIMEOUT_SECONDS)
+        {
+            return Ok(());
+        }
+        *inflight = Some((next, Instant::now()));
+        queue(sender, Message::GetData { index: next })?;
     }
     Ok(())
 }
 
+/// Select the active peer with the greatest advertised height whose chain
+/// matches ours. "Match" means the same genesis and the peer's block at our
+/// current height is exactly our tip hash; because block hashes commit to
+/// their parent hash, that one comparison proves the whole shared prefix.
+/// A peer that disagrees at or below our tip is on a fork and is handled by
+/// the separate fork-pull path, not the linear downloader.
+fn best_sync_peer(state: &NodeState) -> Option<(String, u64)> {
+    let (local_height, local_tip, genesis) = {
+        let chain = state.chain.lock().unwrap();
+        (chain.height(), chain.tip().hash(), chain.blocks[0].hash())
+    };
+    let handshaked = state.handshaked.lock().unwrap();
+    let manifests = state.manifests.lock().unwrap();
+    let mut best: Option<(String, u64, f64)> = None;
+    for (key, manifest) in manifests.iter() {
+        if !handshaked.contains(key)
+            || manifest.genesis != genesis
+            || !manifest.is_consistent()
+            || manifest.height <= local_height
+        {
+            continue;
+        }
+        if manifest.pieces.get(local_height as usize) != Some(&local_tip) {
+            // Divergent chain: the fork downloader decides whether it is heavier.
+            continue;
+        }
+        let take = match &best {
+            None => true,
+            Some((best_key, best_height, best_work)) => {
+                manifest.height > *best_height
+                    || (manifest.height == *best_height && manifest.work > *best_work)
+                    || (manifest.height == *best_height
+                        && manifest.work == *best_work
+                        && key < best_key)
+            }
+        };
+        if take {
+            best = Some((key.clone(), manifest.height, manifest.work));
+        }
+    }
+    best.map(|(key, height, _)| (key, height))
+}
+
+/// Download the next block from the tallest active peer with a matching
+/// chain. All linear initial-block-download and live-tip traffic is steered
+/// through this function so the node always follows its best connected
+/// source instead of whichever peer announced first. The in-flight guard
+/// makes the Version/Verack/Manifest/Inv/maintenance triggers idempotent.
+fn drive_linear_sync(state: &Arc<NodeState>) -> Result<()> {
+    if state.peers_paused.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let Some((key, target_height)) = best_sync_peer(state) else {
+        return Ok(());
+    };
+    let next = state.chain.lock().unwrap().height() + 1;
+    if next > target_height {
+        return Ok(());
+    }
+    {
+        let mut inflight = state.sync_request.lock().unwrap();
+        if let Some((index, sent_at)) = *inflight
+            && index == next
+            && sent_at.elapsed() < Duration::from_secs(SYNC_REQUEST_TIMEOUT_SECONDS)
+        {
+            return Ok(());
+        }
+        *inflight = Some((next, Instant::now()));
+    }
+    let Some(sender) = state.connections.lock().unwrap().get(&key).cloned() else {
+        state.sync_request.lock().unwrap().take();
+        return Ok(());
+    };
+    tracing::debug!("requesting block {next} from best peer {key} (height {target_height})");
+    queue(&sender, Message::GetData { index: next })
+}
+
+/// One row of the active-node directory.
+struct ActiveCandidate {
+    endpoint: String,
+    height: u64,
+    age_seconds: u64,
+    tip: String,
+    work: f64,
+    miner_address: String,
+    version: u32,
+}
+
+/// Build the directory of nodes seen within
+/// [`ACTIVE_SEEN_WINDOW_SECONDS`] that are fully synced: handshaked, on the
+/// same genesis and chain prefix, and within [`SYNCED_HEIGHT_TOLERANCE`]
+/// blocks of the best known height. The node itself is included when synced.
+/// Served by `GET /api/nodes/active` and mirrored to `active-nodes.json`.
+pub fn active_nodes_snapshot(state: &NodeState) -> serde_json::Value {
+    let observed_at = Instant::now();
+    let (local_height, local_work, local_tip, genesis, local_hashes) = {
+        let chain = state.chain.lock().unwrap();
+        (
+            chain.height(),
+            chain.total_work(),
+            chain.tip().hash(),
+            chain.blocks[0].hash(),
+            chain
+                .blocks
+                .iter()
+                .map(|block| block.hash())
+                .collect::<Vec<Hash>>(),
+        )
+    };
+    let network_height = state
+        .peer_heights
+        .lock()
+        .unwrap()
+        .values()
+        .copied()
+        .fold(local_height, u64::max);
+
+    let (mut candidates, active_connections) = {
+        let last_seen = state.peer_last_seen.lock().unwrap();
+        let handshaked = state.handshaked.lock().unwrap();
+        let manifests = state.manifests.lock().unwrap();
+        let peers = state.peers.lock().unwrap();
+        let heights = state.peer_heights.lock().unwrap();
+        let active_connections = handshaked.len();
+        let mut candidates = Vec::new();
+        for endpoint in handshaked.iter() {
+            let Some(seen_at) = last_seen.get(endpoint) else {
+                continue;
+            };
+            let age_seconds = observed_at.duration_since(*seen_at).as_secs();
+            if age_seconds > ACTIVE_SEEN_WINDOW_SECONDS {
+                continue;
+            }
+            let height = heights.get(endpoint).copied().unwrap_or(0);
+            if height.saturating_add(SYNCED_HEIGHT_TOLERANCE) < network_height {
+                continue;
+            }
+            let Some(manifest) = manifests.get(endpoint) else {
+                continue;
+            };
+            if manifest.genesis != genesis || !manifest.is_consistent() {
+                continue;
+            }
+            // A block hash commits to its parent, so equality of the shared
+            // prefix proves the two chains agree up to the shorter height.
+            let shared = local_hashes.len().min(manifest.pieces.len());
+            if (0..shared).any(|index| manifest.pieces[index] != local_hashes[index]) {
+                continue;
+            }
+            let record = peers.get(endpoint);
+            candidates.push(ActiveCandidate {
+                endpoint: endpoint.clone(),
+                height: manifest.height,
+                age_seconds,
+                tip: crate::core::hash::to_hex(&manifest.tip),
+                work: manifest.work,
+                miner_address: record
+                    .map(|record| record.miner_address.clone())
+                    .unwrap_or_default(),
+                version: record
+                    .map(|record| record.version)
+                    .unwrap_or(PROTOCOL_VERSION),
+            });
+        }
+        (candidates, active_connections)
+    };
+    candidates.sort_by(|a, b| {
+        b.height
+            .cmp(&a.height)
+            .then_with(|| a.endpoint.cmp(&b.endpoint))
+    });
+
+    let synced_self = local_height.saturating_add(SYNCED_HEIGHT_TOLERANCE) >= network_height;
+    let mut nodes: Vec<serde_json::Value> = candidates
+        .iter()
+        .map(|candidate| {
+            let network = if candidate.endpoint.contains(".onion") {
+                "onion"
+            } else {
+                "clearnet"
+            };
+            serde_json::json!({
+                "endpoint": candidate.endpoint,
+                "network": network,
+                "height": candidate.height,
+                "tip": candidate.tip,
+                "work": candidate.work,
+                "version": candidate.version,
+                "miner_address": candidate.miner_address,
+                "last_seen_seconds_ago": candidate.age_seconds,
+                "synced": true,
+                "self": false,
+            })
+        })
+        .collect();
+    if synced_self {
+        for record in state.local_records() {
+            let endpoint = record.endpoint();
+            let network = if endpoint.contains(".onion") {
+                "onion"
+            } else {
+                "clearnet"
+            };
+            nodes.push(serde_json::json!({
+                "endpoint": endpoint,
+                "network": network,
+                "height": local_height,
+                "tip": crate::core::hash::to_hex(&local_tip),
+                "work": local_work,
+                "version": PROTOCOL_VERSION,
+                "miner_address": record.miner_address,
+                "last_seen_seconds_ago": 0,
+                "synced": true,
+                "self": true,
+            }));
+        }
+    }
+
+    serde_json::json!({
+        "generated_at": crate::net::protocol::now(),
+        "window_seconds": ACTIVE_SEEN_WINDOW_SECONDS,
+        "synced_tolerance_blocks": SYNCED_HEIGHT_TOLERANCE,
+        "network_height": network_height,
+        "active_connections": active_connections,
+        "count": nodes.len(),
+        "nodes": nodes,
+    })
+}
+
+/// Atomically persist the active-node directory for operators and the website.
+fn write_active_nodes_snapshot(state: &NodeState) {
+    if state.active_nodes_file.as_os_str().is_empty() {
+        return;
+    }
+    let snapshot = active_nodes_snapshot(state);
+    let temporary = state.active_nodes_file.with_extension("json.tmp");
+    let payload = serde_json::to_vec_pretty(&snapshot).unwrap_or_default();
+    if let Err(error) = fs::write(&temporary, payload)
+        .and_then(|()| fs::rename(&temporary, &state.active_nodes_file))
+    {
+        tracing::debug!("could not write active-nodes snapshot: {error}");
+    }
+}
+
 /// First index where the peer's manifest differs from our chain, when its
-/// advertised chain is better by cumulative work. Returns the shared prefix
+/// advertised chain is heavier by cumulative work. Returns the shared prefix
 /// length for a chain that simply extends ours.
 fn fork_start(chain: &Chain, manifest: &Manifest) -> Option<u64> {
     if manifest.genesis != chain.blocks[0].hash() || !manifest.is_consistent() {
@@ -989,8 +1465,9 @@ fn fork_start(chain: &Chain, manifest: &Manifest) -> Option<u64> {
     }
     let local_work = chain.total_work();
     let better = manifest.work > local_work
-        || manifest.height > chain.height()
-        || (manifest.height == chain.height() && manifest.tip < chain.tip().hash());
+        || (manifest.work == local_work
+            && manifest.height == chain.height()
+            && manifest.tip < chain.tip().hash());
     if !better {
         return None;
     }
@@ -1006,9 +1483,15 @@ fn fork_start(chain: &Chain, manifest: &Manifest) -> Option<u64> {
 /// Whether a tip announcement claims a chain we should examine.
 fn have_is_better(state: &NodeState, height: u64, work: f64, tip: Option<&str>) -> bool {
     let chain = state.chain.lock().unwrap();
-    height > chain.height()
-        || (work.is_finite() && work > chain.total_work())
-        || (height == chain.height() && tip.is_some_and(|tip| tip != chain.tip().hash_hex()))
+    (work.is_finite() && work > chain.total_work())
+        || (height > chain.height()
+            && work.is_finite()
+            && work >= chain.total_work()
+            && tip.is_some_and(|tip| tip != chain.tip().hash_hex()))
+        || (height == chain.height()
+            && work.is_finite()
+            && work == chain.total_work()
+            && tip.is_some_and(|tip| tip != chain.tip().hash_hex()))
 }
 
 /// Ask a peer for the next block, or start/renew a divergent-suffix download.
@@ -1027,9 +1510,12 @@ fn sync_from_peer(
         return Ok(());
     };
     if start > local_height {
+        // The peer simply extends our chain. Download through the globally
+        // best matching peer rather than this announcer, so a late tall peer
+        // immediately becomes the source for subsequent blocks.
         state.forks.lock().unwrap().remove(key);
         if start == local_height + 1 {
-            queue(sender, Message::GetData { index: start })?;
+            drive_linear_sync(state)?;
         }
         return Ok(());
     }
@@ -1120,21 +1606,14 @@ fn reconcile_mempool(state: &NodeState, old_blocks: &[Block]) {
     }
 }
 
-/// Advertise our current tip (Bitcoin-style inv) and refresh our addr record.
+/// Advertise our current tip (Bitcoin-style inv) so peers regularly compare
+/// chain height and work with us and pull anything they are missing.
 fn announce_tip(state: &NodeState) {
     state.update_local_peer();
     let (height, tip, work) = {
         let chain = state.chain.lock().unwrap();
         (chain.height(), chain.tip().hash_hex(), chain.total_work())
     };
-    broadcast(
-        state,
-        Message::Addr {
-            peers: known_peer_gossip(state, 1000),
-            hops: 0,
-        },
-        None,
-    );
     broadcast(
         state,
         Message::Inv {
@@ -1144,6 +1623,25 @@ fn announce_tip(state: &NodeState) {
         },
         None,
     );
+}
+
+/// Share a bounded, signed peer roster with every handshaked neighbor,
+/// including our own onion/clearnet records so peers publish and retain them.
+fn share_roster(state: &NodeState) {
+    let connections = state.connections.lock().unwrap();
+    let handshaked = state.handshaked.lock().unwrap();
+    for key in handshaked.iter() {
+        let Some(sender) = connections.get(key) else {
+            continue;
+        };
+        let _ = queue(
+            sender,
+            Message::Addr {
+                peers: state.gossip_records(Some(key)),
+                hops: 0,
+            },
+        );
+    }
 }
 
 fn on_new_block(state: &NodeState, block: &Block) {
@@ -1161,17 +1659,18 @@ fn on_chain_replaced(state: &NodeState) {
     announce_tip(state);
 }
 
-/// Bounded snapshot of the peer roster for periodic sharing with neighbors.
-fn known_peer_gossip(state: &NodeState, limit: usize) -> Vec<PeerRecord> {
-    let mut records = state.peers.lock().unwrap().records();
-    records.truncate(limit);
-    records
-}
-
 pub fn broadcast(state: &NodeState, message: Message, exclude: Option<&str>) {
+    if state.peers_paused.load(Ordering::Relaxed) && !matches!(message, Message::Ping { .. }) {
+        return;
+    }
     let connections = state.connections.lock().unwrap();
+    let handshaked = state.handshaked.lock().unwrap();
     for (key, sender) in connections.iter() {
         if exclude.is_some_and(|excluded| excluded == key) {
+            continue;
+        }
+        // Never send data messages before `Verack`; receivers penalize that.
+        if !matches!(message, Message::Ping { .. }) && !handshaked.contains(key) {
             continue;
         }
         if let Err(error) = sender.try_send(message.clone()) {
@@ -1195,67 +1694,66 @@ async fn connect_outbound(state: &Arc<NodeState>, endpoint: &str) -> Result<()> 
             return Ok(());
         }
     }
-    let result = if parsed.is_onion() {
-        let Some(network) = state.network.as_ref() else {
-            bail!("Tor is disabled for onion peers");
-        };
-        let stream = network.lock().await.connect(&key).await?;
-        handle_connection(state.clone(), stream.compat(), Some(key.clone())).await
-    } else {
-        let stream = timeout(
-            Duration::from_secs(10),
-            TcpStream::connect((parsed.host(), parsed.port())),
-        )
-        .await
-        .context("clearnet connect timed out")??;
-        stream.set_nodelay(true)?;
-        handle_connection(state.clone(), stream, Some(key.clone())).await
-    };
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            state.connecting.lock().unwrap().remove(&key);
-            Err(error)
+    let result = async {
+        if parsed.is_onion() {
+            let Some(network) = state.network.as_ref() else {
+                bail!("Tor is disabled for onion peers");
+            };
+            let stream = timeout(Duration::from_secs(30), network.connect(&key))
+                .await
+                .context("onion connect timed out")??;
+            handle_connection(state.clone(), stream.compat(), Some(key.clone())).await
+        } else {
+            let stream = timeout(
+                Duration::from_secs(10),
+                TcpStream::connect((parsed.host(), parsed.port())),
+            )
+            .await
+            .context("clearnet connect timed out")??;
+            stream.set_nodelay(true)?;
+            handle_connection(state.clone(), stream, Some(key.clone())).await
         }
     }
+    .await;
+    // Every exit path, including pre-connection dial errors, must release the
+    // in-flight key so maintenance can retry a transient failure.
+    state.connecting.lock().unwrap().remove(&key);
+    result
 }
 
 async fn maintenance(state: Arc<NodeState>) {
     let mut tick = 0u64;
     loop {
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(ANTI_ENTROPY_SECONDS)).await;
         tick += 1;
         state.update_local_peer();
         if state.peers_paused.load(Ordering::Relaxed) {
             continue;
         }
-        // Anti-entropy: once a minute, re-announce our tip. Reliable tip
-        // delivery is what heals nodes that missed a block broadcast or were
-        // partitioned; a lagging neighbour then asks for the manifest.
-        if tick % 12 == 0 {
-            let (height, tip, work) = {
-                let chain = state.chain.lock().unwrap();
-                (chain.height(), chain.tip().hash_hex(), chain.total_work())
-            };
-            broadcast(
-                &state,
-                Message::Inv {
-                    height,
-                    hashes: vec![tip],
-                    work,
-                },
-                None,
-            );
+        // Anti-entropy: every node regularly announces its tip to every
+        // neighbor, so missed block broadcasts or partitions heal within one
+        // tick and every peer checks the others for chain updates.
+        announce_tip(&state);
+        // Share our signed onion/clearnet records and the bounded peer roster.
+        share_roster(&state);
+        // Continuously catch up from the tallest matching active peer. This
+        // also retries a stalled block request after the in-flight timeout.
+        if let Err(error) = drive_linear_sync(&state) {
+            tracing::debug!("best-peer sync tick failed: {error:#}");
         }
-        // Share the known roster (Bitcoin-style addr gossip) on every tick.
-        broadcast(
-            &state,
-            Message::Addr {
-                peers: known_peer_gossip(&state, 1000),
-                hops: 0,
-            },
-            None,
-        );
+        if tick.is_multiple_of(ACTIVE_NODES_SNAPSHOT_TICKS) {
+            write_active_nodes_snapshot(&state);
+        }
+        if tick % 6 == 0 {
+            // Actively refresh node lists from connected peers.
+            let connections = state.connections.lock().unwrap();
+            let handshaked = state.handshaked.lock().unwrap();
+            for (key, sender) in connections.iter() {
+                if handshaked.contains(key) {
+                    let _ = queue(sender, Message::GetAddr);
+                }
+            }
+        }
 
         let mut endpoints: Vec<String> = state
             .peers
@@ -1265,6 +1763,16 @@ async fn maintenance(state: Arc<NodeState>) {
             .into_iter()
             .map(|peer| peer.endpoint())
             .collect();
+        if !state.seeds_path.as_os_str().is_empty()
+            && let Ok(seeds) = seeds::load(&state.seeds_path)
+        {
+            endpoints.extend(seeds);
+        }
+        if !state.default_seeds_path.as_os_str().is_empty()
+            && let Ok(seeds) = seeds::load(&state.default_seeds_path)
+        {
+            endpoints.extend(seeds);
+        }
         endpoints.sort();
         endpoints.dedup();
         for endpoint in endpoints {
@@ -1314,12 +1822,19 @@ mod tests {
             onion,
             onion_port: 80,
             clearnet: None,
+            seeds_path: PathBuf::new(),
+            default_seeds_path: PathBuf::new(),
             local_peer: Mutex::new(local_peer),
             local_extra_peers: Mutex::new(Vec::new()),
             connections: Mutex::new(HashMap::new()),
+            handshaked: Arc::new(Mutex::new(HashSet::new())),
+            peer_heights: Mutex::new(HashMap::new()),
             manifests: Mutex::new(HashMap::new()),
             forks: Mutex::new(HashMap::new()),
             connecting: Mutex::new(HashSet::new()),
+            sync_request: Mutex::new(None),
+            peer_last_seen: Mutex::new(HashMap::new()),
+            active_nodes_file: PathBuf::new(),
             peers_paused: Arc::new(AtomicBool::new(false)),
             target_height: AtomicU64::new(0),
             max_peers: 24,
@@ -1393,6 +1908,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert("peer".into(), sender);
+        state.handshaked.lock().unwrap().insert("peer".into());
         on_new_block(&state, &outcome.block);
 
         let mut announcement = None;
@@ -1503,6 +2019,125 @@ mod tests {
         assert_eq!(converged, b.chain.lock().unwrap().tip().hash());
         task_a.abort();
         task_b.abort();
+    }
+
+    #[test]
+    fn best_sync_peer_picks_tallest_matching_chain_and_skips_forks() {
+        let state = test_state("c");
+        mine_blocks(&state, 1, 0);
+        assert_eq!(state.chain.lock().unwrap().height(), 1);
+
+        // A peer that extends our exact chain by two blocks.
+        let mut matching_chain = state.chain.lock().unwrap().clone();
+        for _ in 0..2 {
+            let template = matching_chain
+                .template(&matching_chain.tip().miner.clone(), &[], now())
+                .unwrap();
+            let outcome = mine(template, Arc::new(AtomicBool::new(false))).unwrap();
+            matching_chain.push(outcome.block, now(), false).unwrap();
+        }
+        let matching_manifest = matching_chain.manifest();
+        assert_eq!(matching_manifest.height, 3);
+
+        // A taller peer on a divergent chain (different block timestamps).
+        let fork_state = test_state("d");
+        mine_blocks(&fork_state, 4, 7);
+        let fork_manifest = fork_state.chain.lock().unwrap().manifest();
+        assert_eq!(fork_manifest.height, 4);
+
+        {
+            let mut manifests = state.manifests.lock().unwrap();
+            manifests.insert("fork-peer".into(), fork_manifest);
+            manifests.insert("match-peer".into(), matching_manifest);
+            let mut handshaked = state.handshaked.lock().unwrap();
+            handshaked.insert("fork-peer".into());
+            handshaked.insert("match-peer".into());
+        }
+
+        let best = best_sync_peer(&state).expect("a matching peer must be selected");
+        assert_eq!(best.0, "match-peer");
+        assert_eq!(best.1, 3);
+
+        // A taller divergent peer alone is not a linear download source.
+        state.manifests.lock().unwrap().remove("match-peer");
+        assert!(best_sync_peer(&state).is_none());
+    }
+
+    #[test]
+    fn active_directory_lists_only_recent_synced_matching_peers() {
+        let state = test_state("e");
+        mine_blocks(&state, 1, 0);
+
+        // A peer exactly one block ahead: fully synced under the tolerance.
+        let mut synced_chain = state.chain.lock().unwrap().clone();
+        let template = synced_chain
+            .template(&synced_chain.tip().miner.clone(), &[], now())
+            .unwrap();
+        let block = mine(template, Arc::new(AtomicBool::new(false)))
+            .unwrap()
+            .block;
+        synced_chain.push(block, now(), false).unwrap();
+        let manifest = synced_chain.manifest();
+        let endpoint = "synced-peer.onion:80".to_string();
+        {
+            state
+                .manifests
+                .lock()
+                .unwrap()
+                .insert(endpoint.clone(), manifest);
+            state.handshaked.lock().unwrap().insert(endpoint.clone());
+            state
+                .peer_heights
+                .lock()
+                .unwrap()
+                .insert(endpoint.clone(), 2);
+            state
+                .peer_last_seen
+                .lock()
+                .unwrap()
+                .insert(endpoint.clone(), Instant::now());
+        }
+
+        let snapshot = active_nodes_snapshot(&state);
+        assert_eq!(snapshot["network_height"], 2);
+        let nodes = snapshot["nodes"].as_array().unwrap();
+        // The synced peer plus this node itself.
+        assert_eq!(snapshot["count"], 2);
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes.iter().all(|node| node["synced"] == true));
+        assert!(nodes.iter().any(|node| node["self"] == true));
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node["endpoint"] == "synced-peer.onion:80" && node["self"] == false)
+        );
+
+        // A peer not seen within the five-minute window is dropped.
+        state.peer_last_seen.lock().unwrap().insert(
+            endpoint.clone(),
+            Instant::now() - Duration::from_secs(ACTIVE_SEEN_WINDOW_SECONDS + 30),
+        );
+        let snapshot = active_nodes_snapshot(&state);
+        assert_eq!(snapshot["count"], 1, "stale peers must be excluded");
+        assert_eq!(snapshot["nodes"][0]["self"], true);
+
+        // A lagging peer against a much taller network is excluded.
+        state
+            .peer_last_seen
+            .lock()
+            .unwrap()
+            .insert(endpoint.clone(), Instant::now());
+        state
+            .peer_heights
+            .lock()
+            .unwrap()
+            .insert("tall-peer.onion:80".to_string(), 50);
+        let snapshot = active_nodes_snapshot(&state);
+        assert_eq!(snapshot["network_height"], 50);
+        assert_eq!(
+            snapshot["count"], 0,
+            "neither the lagging peer nor the lagging self is fully synced"
+        );
     }
 
     #[tokio::test]

@@ -2,7 +2,13 @@
 
 The Android app is a native single-screen wallet for `svc-v2`. It creates or
 imports a P-521 key, keeps it on the phone, shows node and chain information,
-and signs transfers locally before submitting them to a public payment node.
+and signs transfers locally before submitting them to its embedded `svc-node`.
+A foreground `SvcNodeService` hosts the real Rust node (compiled from this
+repository as `libsavecoins.so` via JNI): it publishes a v3 Arti onion service,
+bootstraps from `node.savecoin.eu:9411`, registers its signed onion peer record,
+and continuously syncs peer lists and blocks over Tor. The wallet talks to the
+node's token-protected loopback JSON RPC at `http://127.0.0.1:9500`; you can
+still point it at `https://node.savecoin.eu` in the Node field.
 
 ```
 android/
@@ -10,12 +16,17 @@ android/
   gradlew, gradle/wrapper/
   app/build.gradle
   app/src/main/AndroidManifest.xml
+  app/src/main/jniLibs/   packaged Rust cdylib (libsavecoins.so) per ABI
   app/src/main/java/eu/savecoin/wallet/
-    MainActivity.java   GUI and wallet flow
-    SvcWallet.java      P-521 keys, address, canonical tx, ECDSA signature
-    NodeClient.java     HTTPS JSON client for /api/*
-    WalletStore.java    Android Keystore + AES-GCM sealed key storage
-  app/src/main/res/     layout, theme, icon, network security config
+    MainActivity.java     GUI and wallet flow
+    SvcNodeService.java   foreground service hosting the embedded Rust node
+    SvcNative.java        JNI entrypoints for start/stop
+    SvcWallet.java        P-521 keys, address, canonical tx, ECDSA signature
+    SvcSpv.java           partial-SPV header proof checks
+    SvcPayment.java       canonical payment encoding
+    NodeClient.java       loopback/HTTPS JSON client for /api/*
+    WalletStore.java      Android Keystore + AES-GCM sealed key storage
+  app/src/main/res/       layout, theme, icon, network security config
 ```
 
 ## Compatibility
@@ -47,13 +58,36 @@ balance update.
 Requirements:
 
 - JDK 17 or 21.
-- Android SDK with platform 35 and build-tools 35.
-- Network access for Gradle and Maven Central on the first build.
+- Android SDK with platform 35, build-tools 35 and NDK 27.2.12479018.
+- Rust stable with the `aarch64-linux-android`, `armv7-linux-androideabi` and
+  `x86_64-linux-android` targets.
+- Network access for Gradle, Maven Central and crates.io on the first build.
+
+Build the embedded Rust node for every packed ABI first (the release workflow
+runs the same step):
 
 ```bash
+export ANDROID_HOME=/path/to/android-sdk
+NDK="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+export CC_aarch64_linux_android="$NDK/aarch64-linux-android24-clang"
+export AR_aarch64_linux_android="$NDK/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/aarch64-linux-android24-clang"
+export CC_armv7_linux_androideabi="$NDK/armv7a-linux-androideabi24-clang"
+export AR_armv7_linux_androideabi="$NDK/llvm-ar"
+export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK/armv7a-linux-androideabi24-clang"
+export CC_x86_64_linux_android="$NDK/x86_64-linux-android24-clang"
+export AR_x86_64_linux_android="$NDK/llvm-ar"
+export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$NDK/x86_64-linux-android24-clang"
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+for pair in "aarch64-linux-android:arm64-v8a" "armv7-linux-androideabi:armeabi-v7a" "x86_64-linux-android:x86_64"; do
+  target="${pair%%:*}"; abi="${pair##*:}"
+  cargo build --release --lib --target "$target"
+  mkdir -p "android/app/src/main/jniLibs/$abi"
+  cp "target/$target/release/libsavecoins.so" "android/app/src/main/jniLibs/$abi/libsavecoins.so"
+done
+
 cd android
 export JAVA_HOME=/path/to/jdk-21
-export ANDROID_HOME=/path/to/android-sdk
 ./gradlew assembleDebug
 ```
 
@@ -94,11 +128,13 @@ against `SHA256SUMS` / `SHA256SUMS.asc` in the GitHub release (see
 
 ## First run
 
-1. The app defaults to `https://node.savecoin.eu`. Change it only if you run
-   your own node.
-   The URL must use HTTPS. Cleartext is allowed only for `10.0.2.2`,
-   `127.0.0.1` and `localhost` so the Android emulator can reach a node on the
-   host machine.
+1. On first launch the foreground service starts the embedded Rust `svc-node`
+   and the app defaults to its loopback RPC `http://127.0.0.1:9500` with the
+   generated `/rpc-token` filled in automatically. The node publishes a Tor v3
+   onion address, bootstraps from `node.savecoin.eu:9411` and syncs automatically
+   while the app is open. To use a remote node instead, enter its HTTPS URL
+   (for example `https://node.savecoin.eu`). Remote non-loopback URLs must use
+   HTTPS; cleartext is permitted only for loopback and local emulator addresses.
 2. Press **New wallet**. The app generates a P-521 key on the device.
 3. Press **Export** and store the JSON offline. The key is sealed with an
    Android Keystore AES-256-GCM key; uninstalling the app or wiping the device
@@ -118,10 +154,10 @@ To migrate from the Rust CLI, paste a wallet v3 JSON file or the 132-hex
 private scalar into **Import key**. Exporting from the app produces the same
 JSON that `svc-wallet` reads from `data/wallet/<name>.json`.
 
-## Node requirements
+## Remote node requirements
 
-The node must expose the payment API. Start it with `--public-api` and put it
-behind HTTPS:
+The embedded local node serves the payment API on loopback without `--public-api`.
+If you switch to a remote node, it must expose the payment API behind HTTPS:
 
 ```bash
 svc-node --data-dir /var/lib/savecoins \

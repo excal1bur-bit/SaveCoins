@@ -1,6 +1,6 @@
 [package]
 name = "savecoins"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "SaveCoins (SVC): a P-521/SHA-512 early-beta blockchain with Arti peer-to-peer sync"
 license = "MIT OR Apache-2.0"
@@ -9,6 +9,9 @@ publish = false
 [lib]
 name = "savecoins"
 path = "src/lib.rs"
+# Native desktop builds link the rlib; Android packages the embedded node as a
+# JNI shared library loaded by the foreground SvcNodeService.
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "svc-node"
@@ -29,19 +32,20 @@ path = "src/bin/svc-gui.rs"
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
-arti-client = { version = "0.48.0", features = ["onion-service-client", "onion-service-service"] }
+# rustls keeps Arti's TLS self-contained: no OpenSSL or system TLS on Android.
+arti-client = { version = "0.48.0", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "onion-service-service"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
-# Native desktop GUI (X11/Wayland); no web view or browser runtime needed.
-eframe = "0.37"
 dirs = "6"
 futures = "0.3"
 hex = "0.4"
 p521 = { version = "0.13", features = ["pkcs8"] }
 pbkdf2 = { version = "0.12", features = ["hmac"] }
-# QR rendering for address sharing; modules are drawn directly with egui.
-qrcode = { version = "0.14", default-features = false }
 rand = "0.8"
+# Arti's rustls backend leaves CryptoProvider installation to the application.
+# Use ring (no cmake/asm cross-build complications for Android) and keep
+# aws-lc-rs out of the dependency graph.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # Arti's persistence layer needs SQLite; bundle it so no system lib is required.
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -56,12 +60,22 @@ tor-cell = "0.48.0"
 tor-hscrypto = "0.48.0"
 tor-hsservice = "0.48.0"
 tor-persist = "0.48.0"
-tor-rtcompat = { version = "0.48.0", features = ["tokio"] }
+tor-rtcompat = { version = "0.48.0", default-features = false, features = ["tokio", "rustls"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Portable HTTPS client for the desktop GUI and CLI RPC calls. The default
 # rustls backend keeps Windows, Linux and macOS builds self-contained.
 ureq = "2.12"
+
+# Native desktop GUI (X11/Wayland); no web view or browser runtime needed.
+# Android packages the embedded node library and Java UI, not egui/winit.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = "0.37"
+# QR rendering for address sharing; modules are drawn directly with egui.
+qrcode = { version = "0.14", default-features = false }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
 
 [dev-dependencies]
 tempfile = "3"

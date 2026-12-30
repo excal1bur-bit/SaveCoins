@@ -11,8 +11,9 @@ not treat early-beta SVC as having monetary value.
 
 | Version | Protocol | Support |
 | --- | --- | --- |
-| `0.6.x` | 5.0.0 (frozen) | Current; security fixes only without consensus changes |
-| `0.5.x` | 5.0.0 (frozen) | Superseded by 0.6.0; upgrade for GUI/SPV and node-control fixes |
+| `0.7.x` | 5.0.0 (frozen) | Current; embedded Android node and automatic bootstrap/sync |
+| `0.6.x` | 5.0.0 (frozen) | Superseded by 0.7.0; security fixes only without consensus changes |
+| `0.5.x` | 5.0.0 (frozen) | Superseded; upgrade for GUI/SPV, node-control and P2P bootstrap fixes |
 | `< 0.5.0` | retired | Unsupported; do not connect to v5 peers |
 
 Consensus-affecting fixes require a new major protocol version and a new

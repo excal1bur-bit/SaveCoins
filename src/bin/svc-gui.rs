@@ -33,8 +33,11 @@ use serde_json::{Value, json};
 
 const TABS: [&str; 5] = ["Overview", "Network", "Wallets", "Miner", "Chain"];
 const BLOCK_WINDOW: u64 = 50;
-/// Public payment node used when the GUI is started without `--rpc`.
-const DEFAULT_PUBLIC_NODE: &str = "https://node.savecoin.eu";
+/// Local RPC of the auto-started node; the node bootstraps its chain from
+/// `node.savecoin.eu:9411` and publishes its own onion P2P endpoint there.
+const DEFAULT_LOCAL_NODE: &str = "http://127.0.0.1:9400";
+/// Initial first contact for a fresh local node.
+const DEFAULT_BOOTSTRAP: &str = "node.savecoin.eu:9411";
 /// Wallet that receives automatic mining rewards. It is created on first run
 /// when the wallet directory is empty.
 const DEFAULT_WALLET_NAME: &str = "savings";
@@ -42,29 +45,35 @@ const DEFAULT_WALLET_NAME: &str = "savings";
 #[derive(Parser, Debug)]
 #[command(
     name = "svc-gui",
-    about = "SaveCoins native GUI (connects to remote/public node by default; local node/mining only when using a local RPC)"
+    about = "SaveCoins native GUI (starts a local svc-node bootstrapped from node.savecoin.eu by default)"
 )]
 struct GuiArgs {
     /// RPC address(es) of node(s) to connect to (comma-separated for failover),
-    /// e.g. "https://node.savecoin.eu,http://127.0.0.1:9400"
-    #[arg(long = "rpc", alias = "node", default_value = DEFAULT_PUBLIC_NODE)]
+    /// e.g. "http://127.0.0.1:9400,https://node.savecoin.eu"
+    #[arg(long = "rpc", alias = "node", default_value = DEFAULT_LOCAL_NODE)]
     node: String,
+    /// First-contact P2P endpoint(s) passed to an auto-started local node
+    #[arg(long, default_value = DEFAULT_BOOTSTRAP)]
+    bootstrap: String,
     /// RPC bearer token (default: read/create <data-dir>/rpc-token)
     #[arg(long)]
     rpc_token: Option<String>,
     /// Data directory used when the GUI has to start its own node
     #[arg(long, default_value = "data/node-gui")]
     data_dir: PathBuf,
-    /// Clearnet endpoint advertised by an auto-started node (default: detected local IP)
+    /// Explicit clearnet endpoint advertised by an auto-started node. Passing
+    /// this (or --clearnet-bind) opts into a public clearnet record; without
+    /// it the GUI node is onion-only and registers just its onion address.
     #[arg(long)]
     clearnet: Option<String>,
     /// Clearnet bind address when different from --clearnet
     #[arg(long)]
     clearnet_bind: Option<String>,
-    /// Port for the automatic public clearnet listener
+    /// Port for the explicit public clearnet listener
     #[arg(long, default_value_t = DEFAULT_CLEARNET_PORT)]
     clearnet_port: u16,
-    /// Disable the automatic public clearnet listener for auto-started nodes
+    /// Disable the clearnet listener/advertisement for auto-started nodes.
+    /// This is the default for GUI nodes; outbound clearnet bootstrap still works.
     #[arg(long)]
     no_clearnet: bool,
     /// Wallet directory (defaults to ~/home when it exists)
@@ -108,6 +117,7 @@ struct Contact {
 struct App {
     rpc: String,
     rpc_token: String,
+    bootstrap: String,
     wallet_dir: PathBuf,
     data_dir: PathBuf,
     node_bin: PathBuf,
@@ -425,6 +435,20 @@ struct ClearnetLaunch<'a> {
     disabled: bool,
 }
 
+/// GUI-spawned nodes register only their v3 onion endpoint with the bootstrap
+/// directory by default: desktop wallets sit behind NAT and should not publish
+/// a self-detected LAN/clearnet address. Operators who explicitly pass
+/// `--clearnet`/`--clearnet-bind` opt into a public clearnet record;
+/// `--no-clearnet` always forces onion-only. Outbound clearnet connections to
+/// the bootstrap seed still work either way.
+fn gui_clearnet_disabled(
+    no_clearnet: bool,
+    clearnet: &Option<String>,
+    clearnet_bind: &Option<String>,
+) -> bool {
+    no_clearnet || (clearnet.is_none() && clearnet_bind.is_none())
+}
+
 /// Copy an auto-started node's output to both its log file and the GUI's own
 /// terminal, so `./svc-gui` shows the same startup lines as `./svc-node`.
 fn mirror_node_output<R: Read + Send + 'static>(stream: R, log: Arc<Mutex<File>>, is_stderr: bool) {
@@ -438,18 +462,60 @@ fn mirror_node_output<R: Read + Send + 'static>(stream: R, log: Arc<Mutex<File>>
     }
 }
 
-/// If RPC is already up, connect to it. Otherwise launch `svc-node` locally and
-/// wait until its RPC accepts connections. This makes the GUI self-contained.
+/// Extract the bare `host:port` bind address for the child `svc-node` from the
+/// GUI's RPC setting (which may be a URL, a bare address, or a failover list).
+fn local_rpc_bind(rpc: &str) -> Result<String> {
+    let base = parse_rpc_endpoints(rpc)
+        .into_iter()
+        .next()
+        .context("empty RPC address")?;
+    let authority = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .unwrap_or(&base);
+    let authority = authority.split('/').next().unwrap_or(authority);
+    let host = authority
+        .rsplit_once(':')
+        .map(|(host, port)| {
+            if port.parse::<u16>().is_ok() {
+                host
+            } else {
+                authority
+            }
+        })
+        .unwrap_or(authority);
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        bail!("refusing to start a local node on non-loopback RPC {rpc}");
+    }
+    Ok(authority.to_string())
+}
+
+/// An already-running local node is reusable only if it answers with our
+/// token and speaks the same network.
+fn compatible_local_node(rpc: &str, token: &str) -> bool {
+    match call(rpc, token, "GET", "/api/status", None) {
+        Ok(status) => {
+            status.get("network").and_then(Value::as_str) == Some(savecoins::core::tx::NETWORK)
+        }
+        Err(_) => false,
+    }
+}
+
+/// If a compatible RPC is already up, connect to it. Otherwise launch
+/// `svc-node` locally, bootstrap from `node.savecoin.eu:9411`, publish our
+/// onion endpoint, and wait until its RPC accepts connections.
 fn ensure_node(
     rpc: &str,
     token: &str,
+    bootstrap: &str,
     data_dir: &PathBuf,
     node_bin: &PathBuf,
     clearnet: &ClearnetLaunch<'_>,
 ) -> Result<Option<Child>> {
-    if call(rpc, token, "GET", "/api/status", None).is_ok() {
+    if compatible_local_node(rpc, token) {
         return Ok(None);
     }
+    let bind = local_rpc_bind(rpc)?;
     fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
     let log_path = data_dir.join("gui-node.log");
     let log = Arc::new(Mutex::new(
@@ -460,9 +526,15 @@ fn ensure_node(
         .arg("--data-dir")
         .arg(data_dir)
         .arg("--rpc")
-        .arg(rpc)
+        .arg(&bind)
         .arg("--rpc-token")
         .arg(token);
+    for endpoint in bootstrap.split(|c: char| c == ',' || c.is_whitespace()) {
+        let endpoint = endpoint.trim();
+        if !endpoint.is_empty() {
+            command.arg("--bootstrap").arg(endpoint);
+        }
+    }
     if let Some(endpoint) = clearnet.endpoint {
         command.arg("--clearnet").arg(endpoint);
     }
@@ -497,7 +569,7 @@ fn ensure_node(
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        if call(rpc, token, "GET", "/api/status", None).is_ok() {
+        if compatible_local_node(rpc, token) {
             return Ok(Some(child));
         }
         if let Some(status) = child.try_wait()? {
@@ -505,6 +577,8 @@ fn ensure_node(
         }
         thread::sleep(Duration::from_millis(250));
     }
+    let _ = child.kill();
+    let _ = child.wait();
     bail!(
         "node did not open RPC at {rpc} within 30s; see {}",
         log_path.display()
@@ -523,7 +597,8 @@ impl App {
         let clearnet = args.clearnet.clone();
         let clearnet_bind = args.clearnet_bind.clone();
         let clearnet_port = args.clearnet_port;
-        let no_clearnet = args.no_clearnet;
+        let no_clearnet =
+            gui_clearnet_disabled(args.no_clearnet, &args.clearnet, &args.clearnet_bind);
         let wallet_dir = args.wallet_dir.unwrap_or_else(default_wallet_dir);
         let created_wallet = match ensure_default_wallet(&wallet_dir) {
             Ok(wallet) => wallet,
@@ -555,6 +630,7 @@ impl App {
         Self {
             rpc: rpc.clone(),
             rpc_token: token,
+            bootstrap: args.bootstrap,
             wallet_dir: wallet_dir.clone(),
             data_dir: args.data_dir,
             node_bin: args.node_bin.unwrap_or_else(|| {
@@ -637,6 +713,7 @@ impl App {
         match ensure_node(
             &self.rpc,
             &self.rpc_token,
+            &self.bootstrap,
             &self.data_dir,
             &self.node_bin,
             &launch,
@@ -955,15 +1032,29 @@ impl App {
         self.next_poll = Instant::now();
     }
 
-    /// Token-protected node admin call: drop every peer/seed and disable P2P sync.
+    /// Token-protected node admin call: pause P2P sync while preserving peers
+    /// and seeds, so Resume immediately reconnects.
     fn clear_peers(&mut self) {
         match self.ui_call("POST", "/api/peers/clear", None) {
+            Ok(_) => self.notify(
+                "P2P sync paused; peer roster and seeds preserved (click Resume P2P to reconnect)",
+            ),
+            Err(error) => self.notify(format!(
+                "Could not pause P2P (admin token required): {error}"
+            )),
+        }
+        self.next_poll = Instant::now();
+    }
+
+    /// Destructive admin call: remove peers and seeds entirely.
+    fn wipe_peers(&mut self) {
+        match self.ui_call("POST", "/api/peers/wipe", None) {
             Ok(result) => self.notify(format!(
-                "Removed {} peers; P2P sync paused (RPC-only mode)",
+                "Removed {} peers and cleared seeds; P2P sync paused",
                 result.get("removed").and_then(Value::as_u64).unwrap_or(0)
             )),
             Err(error) => self.notify(format!(
-                "Could not remove peers (admin token required): {error}"
+                "Could not wipe peers (admin token required): {error}"
             )),
         }
         self.next_poll = Instant::now();
@@ -1872,9 +1963,28 @@ fn short(value: &str, length: usize) -> String {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.node_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            self.node_pid = None;
+        }
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        // Reap an exited child so auto-restart can replace it cleanly.
+        if let Some(child) = self.node_child.as_mut()
+            && let Some(status) = child.try_wait().ok().flatten()
+        {
+            tracing::warn!("auto-started node exited ({status})");
+            self.node_child = None;
+            self.node_pid = None;
+            self.next_start = Instant::now() + Duration::from_secs(5);
+        }
         if self.auto_node
             && self.snapshot.lock().unwrap().error.is_some()
             && self.node_child.is_none()
@@ -2089,28 +2199,38 @@ impl App {
         ui.label(
             "Enter an onion:80 or clearnet host:port endpoint. One invitation is enough; Bitcoin-style addr gossip discovers peers afterwards.",
         );
+        let paused = snapshot
+            .peer_status
+            .as_ref()
+            .and_then(|status| status.get("paused"))
+            .and_then(Value::as_bool)
+            == Some(true);
         ui.horizontal(|ui| {
-            if ui.button("Remove all peers (isolate node)").clicked() {
+            if ui.button("Pause P2P").clicked() {
                 self.clear_peers();
             }
             if ui.button("Resume P2P").clicked() {
                 self.resume_peers();
             }
-            if snapshot
-                .peer_status
-                .as_ref()
-                .and_then(|status| status.get("paused"))
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
+            if ui.button("Wipe peers").clicked() {
+                self.wipe_peers();
+            }
+            if paused {
                 ui.colored_label(
                     egui::Color32::from_rgb(255, 200, 100),
                     "P2P paused · RPC only",
                 );
+            } else if let Some(connected) = snapshot
+                .peer_status
+                .as_ref()
+                .and_then(|status| status.get("connected"))
+                .and_then(Value::as_u64)
+            {
+                ui.label(format!("Connected peers: {connected}"));
             }
         });
         ui.small(
-            "Removing all peers clears the node's peer roster and seeds and stops P2P block sync; the GUI then reads only from the configured RPC endpoint. Requires the node's admin token.",
+            "Pause keeps the peer roster and seeds so Resume reconnects immediately; Wipe clears them permanently. Both require the node's admin token.",
         );
         let seeds = array(&snapshot.seeds);
         if !seeds.is_empty() {
@@ -2778,9 +2898,16 @@ fn main() -> eframe::Result<()> {
             endpoint: args.clearnet.as_deref(),
             bind: args.clearnet_bind.as_deref(),
             port: args.clearnet_port,
-            disabled: args.no_clearnet,
+            disabled: gui_clearnet_disabled(args.no_clearnet, &args.clearnet, &args.clearnet_bind),
         };
-        match ensure_node(&args.node, &token, &args.data_dir, &node_bin, &launch) {
+        match ensure_node(
+            &args.node,
+            &token,
+            &args.bootstrap,
+            &args.data_dir,
+            &node_bin,
+            &launch,
+        ) {
             Ok(child) => child,
             Err(error) => {
                 eprintln!("GUI could not auto-start svc-node: {error:#}");

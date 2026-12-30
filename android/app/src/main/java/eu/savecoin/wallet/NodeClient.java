@@ -11,6 +11,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 
 /**
  * HTTP client for a SaveCoins node. With --public-api the read endpoints and
@@ -26,7 +27,10 @@ public final class NodeClient {
             clean = clean.substring(0, clean.length() - 1);
         }
         if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
-            clean = "https://" + clean;
+            String host = clean.split("[/:]")[0].toLowerCase(Locale.ROOT);
+            boolean loopback = host.equals("127.0.0.1") || host.equals("localhost")
+                    || host.equals("::1") || host.equals("[::1]");
+            clean = (loopback ? "http://" : "https://") + clean;
         }
         this.baseUrl = clean;
         this.token = token == null ? "" : token.trim();

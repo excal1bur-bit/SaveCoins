@@ -420,11 +420,12 @@ broadcast(
     None,
 );
 </code></pre>
-<p>The bundled roster starts empty, so operators should add an independent onion
-or clearnet peer for first contact. The public <code>svc-v2</code> deployment advertises
-<code>node.savecoin.eu:9411</code> for this purpose. Onion addresses are unguessable and
-clearnet hosts require a reachable address; a node with zero contacts cannot be
-discovered.</p>
+<p>The bundled roster (<code>seeds.default.txt</code>) ships with the public first-contact
+peer <code>node.savecoin.eu:9411</code>, so desktop GUI and Android nodes bootstrap
+automatically, publish their signed onion endpoint there, and discover the rest
+of the swarm by gossip. Private test networks can disable it with
+<code>--no-default-seeds</code>. Onion addresses are unguessable and clearnet hosts require
+a reachable address; a node with zero contacts cannot be discovered.</p>
 <hr />
 <h2 id="8-block-and-transaction-propagation">8. Block and transaction propagation</h2>
 <p>The peer protocol carries <code>version</code>, <code>verack</code>, <code>getaddr</code>, <code>addr</code>, <code>ping</code>,
@@ -571,10 +572,9 @@ that the public key hash to the sender address and that the ECDSA signature
 verifies over the domain-separated canonical payload.</p>
 <h3 id="censorship-and-single-points-of-failure">Censorship and single points of failure</h3>
 <p>First-contact seeds are hints, not authorities. After one successful
-connection, discovery is peer-to-peer. The bundled roster starts empty and the
-public deployment currently advertises one clearnet invitation,
-<code>node.savecoin.eu:9411</code>; resilience requires additional independent onion or
-clearnet peers.</p>
+connection, discovery is peer-to-peer. The bundled roster points at the public
+clearnet invitation <code>node.savecoin.eu:9411</code>; resilience requires additional
+independent onion or clearnet peers.</p>
 <h3 id="privacy">Privacy</h3>
 <p>Onion transport hides the network location of nodes from ordinary peers. A node
 that advertises a clearnet endpoint deliberately reveals that address and should

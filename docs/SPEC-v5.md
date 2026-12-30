@@ -3,7 +3,7 @@
 **Specification version:** 5.0.0
 **Freeze date:** 2026-12-22
 **Network identifier:** `svc-v2` (SHA-512 / P-521, no premine)
-**Reference implementation:** Rust `savecoins` 0.6.0 (`cargo test --all-targets`, `cargo run --example gen_vectors`)
+**Reference implementation:** Rust `savecoins` 0.7.0 (`cargo test --all-targets`, `cargo run --example gen_vectors`)
 **Canonical vectors:** [`docs/v5-vectors.json`](v5-vectors.json)
 **Status:** Frozen for review and early-beta operation. Consensus-affecting changes require a new major protocol version and a new genesis; this document is immutable for v5.
 
@@ -74,6 +74,12 @@ All strings are UTF-8; integer fields are decimal without leading zeros.
 7. Remaining transactions have valid P-521 signatures, unique ids, sequential account nonces, sufficient balance for `amount + fee`, and `fee >= serialized_size(tx) * 1`.
 8. Frozen checkpoints (height/hash pairs in `CHECKPOINTS`) are hard rejects even against a heavier fork. Genesis is checkpoint 0; later checkpoints are added only via signed releases.
 9. Fork choice is highest cumulative proof of work among valid chains that satisfy all checkpoints. Cumulative work = sum over blocks of `2^512 / (target + 1)`.
+
+The `1` base unit/byte floor is retained in 0.7.0 (~566 base units, or 0.00000566 SVC,
+for a typical 566-byte P-521 transaction; the same nominal byte rate as Bitcoin's
+1 sat/vB). Lowering the minimum fee is a consensus relaxation that old nodes would
+reject, so it cannot be applied to the live SPEC-v5 chain without a coordinated
+upgrade (`SPEC-v6.md` and a new genesis).
 
 ## 6. Network and light-client rules
 

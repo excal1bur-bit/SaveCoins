@@ -30,7 +30,10 @@ desktop.ini
 
 # Rust build and runtime data
 /target/
+/target-android/
 /data/
+# Android JNI libraries are built from Rust source by .github/workflows/release.yml
+/android/app/src/main/jniLibs/
 Cargo.lock.bak
 *.rs.bk
 

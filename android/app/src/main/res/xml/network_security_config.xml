@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Production traffic must use HTTPS. Cleartext is allowed only so the
-         app can talk to a node on the emulator host or a local test machine. -->
+    <!-- Production traffic to remote nodes must use HTTPS. Cleartext is
+         permitted only for the embedded node's loopback JSON RPC and local
+         emulator/host test addresses. -->
     <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">10.0.2.2</domain>

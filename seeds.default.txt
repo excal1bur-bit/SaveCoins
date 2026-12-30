@@ -1,11 +1,8 @@
-# SaveCoins svc-v2 first-contact roster (I2P-style reseed hints).
+# SaveCoins svc-v2 first-contact roster (editable).
 #
-# No v1 seed is bundled: add an endpoint you trust, or pass --bootstrap once.
-# These endpoints are entry hints only. They have no authority over the chain
-# or the peer directory. This file is copied to <data-dir>/seeds.default.txt
-# and can be edited; use --no-default-seeds to skip it entirely.
-# Both .onion:80 and clearnet host:port lines are accepted.
-#
-# Discovery after the first connection is decentralized: signed peer records
-# are gossiped and stored in the XOR DHT, and every node shares its full known
-# peer list with its neighbors.
+# Fresh nodes connect to this bootstrap peer to download the chain, publish
+# their own signed onion peer record, and discover the rest of the swarm
+# through signed addr gossip. Any seed is a hint only: it has no authority
+# over the chain or the peer directory. Edit or remove this line to choose
+# another first contact, or pass --no-default-seeds to start a fresh network.
+node.savecoin.eu:9411

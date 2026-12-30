@@ -46,26 +46,49 @@ pub fn load(path: &Path) -> Result<Vec<String>> {
         if line.is_empty() {
             continue;
         }
-        let canonical = parse_endpoint(line)?.endpoint();
-        if !seeds.contains(&canonical) {
-            seeds.push(canonical);
+        // A hand-edited or truncated line must never stop the node from
+        // starting; skip bad hints and keep the rest of the roster.
+        match parse_endpoint(line) {
+            Ok(parsed) => {
+                let canonical = parsed.endpoint();
+                if !seeds.contains(&canonical) {
+                    seeds.push(canonical);
+                }
+            }
+            Err(error) => tracing::warn!(
+                "ignoring malformed seed '{}' in {}: {error:#}",
+                line,
+                path.display()
+            ),
         }
     }
     Ok(seeds)
 }
 
-/// Add an endpoint to the roster. Returns true if it was new.
+/// Add an endpoint to the roster while preserving comments. Returns true if it was new.
 pub fn append(path: &Path, endpoint: &str) -> Result<bool> {
     let canonical = parse_endpoint(endpoint)?.endpoint();
-    let mut seeds = load(path)?;
+    let seeds = load(path)?;
     if seeds.contains(&canonical) {
         return Ok(false);
     }
-    seeds.push(canonical);
+    let existing = if path.exists() {
+        fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+    let mut updated = if existing.ends_with('\n') || existing.is_empty() {
+        existing
+    } else {
+        format!("{existing}\n")
+    };
+    updated.push_str(&format!("{canonical}\n"));
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, format!("{}\n", seeds.join("\n")))?;
+    let temporary = path.with_extension("txt.tmp");
+    fs::write(&temporary, updated)?;
+    fs::rename(&temporary, path)?;
     Ok(true)
 }
 
@@ -74,8 +97,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundled_default_roster_has_no_retired_peers() {
-        let mut count = 0;
+    fn bundled_default_roster_boots_from_the_public_node() {
+        let mut endpoints = Vec::new();
         for line in default_file().lines() {
             let endpoint = line.split('#').next().unwrap_or("").trim();
             if endpoint.is_empty() {
@@ -85,12 +108,21 @@ mod tests {
                 parse_endpoint(endpoint).is_ok(),
                 "bad default seed: {endpoint}"
             );
-            count += 1;
+            endpoints.push(parse_endpoint(endpoint).unwrap().endpoint());
         }
-        assert_eq!(
-            count, 0,
-            "fresh v2 roster must not point at retired testnet peers"
-        );
+        assert_eq!(endpoints, vec!["node.savecoin.eu:9411"]);
+    }
+
+    #[test]
+    fn load_skips_malformed_lines_and_append_preserves_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SEEDS_FILE);
+        fs::write(&path, "# operator note\nnode.example.org:9411\ngarbage\n").unwrap();
+        assert_eq!(load(&path).unwrap(), vec!["node.example.org:9411"]);
+        assert!(append(&path, "node.savecoin.eu:9411").unwrap());
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("# operator note"));
+        assert_eq!(load(&path).unwrap().len(), 2);
     }
 
     #[test]

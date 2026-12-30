@@ -124,6 +124,12 @@ fn is_valid_clearnet_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
     }
+    // `.invalid` is reserved by RFC 2606 and is used by this node's
+    // no-transport placeholder (`offline.invalid:1`). Such a record must never
+    // be accepted into the public peer directory via a signed Version/Addr.
+    if host == "invalid" || host.ends_with(".invalid") {
+        return false;
+    }
     if host.parse::<IpAddr>().is_ok() {
         return true;
     }
@@ -177,5 +183,8 @@ mod tests {
         assert!(PeerEndpoint::parse(&format!("{}.onion:0", "a".repeat(56))).is_err());
         assert!(PeerEndpoint::parse("bad host:80").is_err());
         assert!(PeerEndpoint::parse("::1:9401").is_err());
+        // Reserved placeholder TLD used by the offline fallback record.
+        assert!(PeerEndpoint::parse("offline.invalid:1").is_err());
+        assert!(PeerEndpoint::parse("node.invalid:9411").is_err());
     }
 }

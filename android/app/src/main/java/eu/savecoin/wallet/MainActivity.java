@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -38,6 +39,7 @@ import com.journeyapps.barcodescanner.ScanOptions;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
@@ -66,7 +68,7 @@ public final class MainActivity extends Activity {
     private WalletStore store;
     private SvcWallet wallet;
     private SvcSpv spv;
-    private String nodeUrl = "https://node.savecoin.eu";
+    private String nodeUrl = SvcNodeService.LOCAL_RPC;
     private String nodeToken = "";
     private long balanceUnits = 0;
     private long nextNonce = 0;
@@ -119,8 +121,29 @@ public final class MainActivity extends Activity {
 
         nodeUrl = store.getNodeUrl();
         nodeToken = store.getNodeToken();
+        try {
+            File tokenFile = new File(getFilesDir(), "rpc-token");
+            if (tokenFile.exists()) {
+                String localToken = new String(
+                        java.nio.file.Files.readAllBytes(tokenFile.toPath()),
+                        StandardCharsets.UTF_8).trim();
+                if (!localToken.isEmpty()) {
+                    nodeToken = localToken;
+                    store.setNodeToken(nodeToken);
+                }
+            }
+        } catch (Exception error) {
+            log("local RPC token: " + error.getMessage());
+        }
         nodeUrlView.setText(nodeUrl);
         nodeTokenView.setText(nodeToken);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                    new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+        }
+        SvcNodeService.start(this);
 
         watchAddress = store.getWatchAddress();
         watchPublicKey = store.getWatchPublicKey();
@@ -200,7 +223,7 @@ public final class MainActivity extends Activity {
     private void applySettings(boolean announce) {
         String url = nodeUrlView.getText().toString().trim();
         if (url.isEmpty()) {
-            url = "https://node.savecoin.eu";
+            url = SvcNodeService.LOCAL_RPC;
             nodeUrlView.setText(url);
         }
         boolean nodeChanged = !url.equals(nodeUrl);
@@ -339,7 +362,7 @@ public final class MainActivity extends Activity {
             } catch (Exception error) {
                 main.post(() -> {
                     statusText.setText("Connection failed: " + error.getMessage());
-                    chainText.setText("No chain data. Check the node URL and that it serves HTTPS.");
+                    chainText.setText("No chain data. Check the node URL and that the local node service or HTTPS node is reachable.");
                     log("refresh: " + error.getMessage());
                     finishBusy();
                 });
@@ -362,8 +385,11 @@ public final class MainActivity extends Activity {
                 .append(" · difficulty ").append(status.optDouble("difficulty"))
                 .append(" · mempool ").append(status.optLong("mempool"))
                 .append(" · peers ").append(status.optLong("peers"))
+                .append(" · connected ").append(status.optLong("connected_peers"))
                 .append("\ntip ").append(status.optString("tip", "—"));
         text.append("\nminer ").append(status.optString("miner", "—"));
+        text.append("\nonion ").append(status.optString("onion", "—"))
+                .append(":").append(status.optInt("onion_port", 80));
         text.append("\n").append(spvSummary);
 
         if (blocks != null && blocks.length() > 0) {

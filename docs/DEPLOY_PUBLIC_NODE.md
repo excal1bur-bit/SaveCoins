@@ -141,6 +141,11 @@ sudo -u savecoins /opt/savecoins/svc-node \
   --no-default-seeds
 ```
 
+This node is the P2P first contact: local desktop/Android nodes bootstrap their
+chain from `node.savecoin.eu:9411`, publish their signed onion peer records to
+it, and continuously sync peer lists and blocks with the swarm. Keep P2P
+enabled (`p2p-paused` absent) so they can register and catch up.
+
 Leave it running long enough to print the `.onion` address and to create
 `/var/lib/savecoins/rpc-token`, then stop it with `Ctrl-C`. Confirm:
 
@@ -272,7 +277,7 @@ server {
     # Never pass $proxy_add_x_forwarded_for here: a client-supplied header
     # would let it bypass the node's own per-IP rate limit. Set $remote_addr.
     # Token-protected admin endpoints are throttled at the edge too.
-    location ~ ^/api/(peers/(clear|resume|status)|identity|seeds)$ {
+    location ~ ^/api/(peers/(clear|wipe|resume|status)|identity|seeds)$ {
         limit_req zone=svc_admin burst=10 nodelay;
         limit_except GET POST OPTIONS {
             deny all;
@@ -319,7 +324,7 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    location ~ ^/api/(health|status|tip|manifest|blocks|chain|balance|activity|help|mempool|peers|template|header|headers|proof|checkpoints)$ {
+    location ~ ^/api/(health|status|tip|manifest|blocks|chain|balance|activity|help|mempool|peers|nodes/active|template|header|headers|proof|checkpoints)$ {
         limit_req zone=svc_read burst=100 nodelay;
         limit_except GET HEAD OPTIONS {
             deny all;
@@ -362,10 +367,31 @@ bantime = 600
 port = 80,443
 ```
 
-To stop P2P sync without interrupting payment RPC clients, call the
-token-protected `POST /api/peers/clear` (or use **Remove all peers** in the GUI
-Network tab). This clears the peer roster and seed files and pauses inbound and
-outbound P2P; `POST /api/peers/resume` restores it.
+To temporarily pause P2P sync without interrupting payment RPC clients, call
+the token-protected `POST /api/peers/clear` (or use **Pause P2P** in the GUI
+Network tab). The peer roster and seeds are preserved, so `POST /api/peers/resume`
+(redial) restores P2P immediately. `POST /api/peers/wipe` is the separate
+destructive endpoint that clears peers and seed files as well.
+
+### Active-node directory
+
+Every node continuously maintains a directory of **current active nodes**:
+handshaked peers seen within the last 5 minutes whose chain is on the same
+genesis/prefix and within one block of the best known height (i.e. fully
+synced). It is available as public read-only JSON:
+
+```bash
+curl -fsS https://node.savecoin.eu/api/nodes/active | jq .
+```
+
+and the node also atomically writes the same document to
+`/var/lib/savecoins/active-nodes.json` every ~30 seconds. Each entry lists the
+onion or clearnet endpoint, height, tip, cumulative work, protocol version,
+miner address, and `last_seen_seconds_ago`; the node itself is included with
+`"self": true` when synced. New desktop GUI and Android nodes bootstrap from
+`node.savecoin.eu:9411` on first launch, and their signed peer record (onion
+endpoint) is inserted into this node's peer directory during the handshake and
+then gossiped to the rest of the swarm.
 
 ## 8. Verify from outside
 
@@ -375,6 +401,7 @@ From a machine that is not the server:
 curl -fsS https://node.savecoin.eu/api/health
 curl -fsS https://node.savecoin.eu/api/status
 curl -fsS "https://node.savecoin.eu/api/blocks?from=0&count=3"
+curl -fsS "https://node.savecoin.eu/api/nodes/active"
 curl -fsS "https://node.savecoin.eu/api/template?miner=svc1…"
 curl -fsS --max-time 60 https://node.savecoin.eu/api/chain -o /tmp/chain.jsonl
 ```

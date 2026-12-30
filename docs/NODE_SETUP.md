@@ -4,9 +4,9 @@ SaveCoins is a **consensus-based** network: every node validates blocks/transact
 
 ## How networking works
 
-- **P2P (consensus) layer:** nodes connect to peers over TCP (port `9411` by default), exchange signed peer addresses (`getaddr`/`addr` gossip), and sync blocks (`inv`/`getdata`/`block`). This is where consensus happens.
-- **RPC (wallet/client) layer:** wallets/GUI/miners talk to a node's HTTP JSON RPC (`127.0.0.1:9400` by default). A public node may expose only the safe payment API over HTTPS via a reverse proxy.
-- **GUI/Wallet sync:** the GUI/wallet does not do P2P itself; it reads chain/balance and submits signed txs through a node RPC. For convenience you can point them at a public node (e.g. `https://node.savecoin.eu`). For trust-minimized multi-peer consensus, run your own node (it gossips/syncs from peers) and point wallet/GUI at it (`--rpc http://127.0.0.1:9400`). 
+- **P2P (consensus) layer:** nodes connect to peers over Tor onion services and TCP clearnet (port `9411` by default), exchange signed peer addresses (`getaddr`/`addr` gossip), and sync blocks (`inv`/`getdata`/`block`). This is where consensus happens.
+- **RPC (wallet/client) layer:** wallets/GUI/miners talk to a node's HTTP JSON RPC (`127.0.0.1:9400` for the desktop GUI, `127.0.0.1:9500` for Android's embedded node). A public node may expose only the safe payment API over HTTPS via a reverse proxy.
+- **GUI/Wallet sync:** the desktop GUI and Android app start their own local `svc-node` automatically on launch, connect to `node.savecoin.eu:9411`, publish their signed onion endpoint, and continuously sync peer lists and blocks. GUI/Android nodes are **onion-only by default**: they make outbound clearnet bootstrap connections but register only their v3 onion address in the public directory (desktop operators can opt into a clearnet record with explicit `--clearnet`/`--clearnet-bind`). You can override the RPC endpoint to use a public payment node (e.g. `https://node.savecoin.eu`) or your own server (`--rpc http://127.0.0.1:9400`).
 - **RPC failover:** `--rpc` / `--node` accepts comma-separated endpoints (tried in order with failover), e.g. `--rpc "http://127.0.0.1:9400,https://node.savecoin.eu"`. The wallet/GUI will fall back to the next reachable node.
 
 ## Quick Linux server setup (bootstrap from main node)

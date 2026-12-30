@@ -1,7 +1,7 @@
 //! Small local HTTP/JSON RPC used by the CLI, miner and the browser dashboard.
 //! It intentionally has no third-party HTTP dependencies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
@@ -34,13 +34,14 @@ const PUBLIC_TX_PER_MINUTE: u32 = 30;
 /// Higher than the nginx budget so normal wallet polling is unaffected.
 const PUBLIC_READ_PER_MINUTE: u32 = 1800;
 /// Read-only endpoints that are always public.
-const PUBLIC_GET: [&str; 11] = [
+const PUBLIC_GET: [&str; 12] = [
     "/api/health",
     "/api/status",
     "/api/tip",
     "/api/blocks",
     "/api/chain",
     "/api/peers",
+    "/api/nodes/active",
     "/api/mempool",
     "/api/header",
     "/api/headers",
@@ -67,6 +68,8 @@ struct RateWindow {
 pub type NotifyTx = Arc<dyn Fn(Transaction) + Send + Sync>;
 pub type NotifyBlock = Arc<dyn Fn(Block) + Send + Sync>;
 pub type NotifyPeer = Arc<dyn Fn(PeerRecord) + Send + Sync>;
+/// Live active-node directory snapshot supplied by the P2P service.
+pub type ActiveNodesProvider = Arc<dyn Fn() -> Value + Send + Sync>;
 
 /// Use an explicit token when supplied; otherwise read or create a random
 /// 256-bit token in the node data directory. The file is mode 0600 on Unix.
@@ -130,11 +133,15 @@ pub struct RpcContext {
     /// no gossip accepted) and serves its local chain over RPC only.
     peers_paused: Arc<AtomicBool>,
     peers_paused_path: Option<PathBuf>,
+    /// Set of completed P2P handshakes, so status reports live connections
+    /// rather than the number of known address hints.
+    connected_peers: Option<Arc<Mutex<HashSet<String>>>>,
     public_tx_rate: Arc<Mutex<HashMap<IpAddr, RateWindow>>>,
     public_read_rate: Arc<Mutex<HashMap<IpAddr, RateWindow>>>,
     on_tx: NotifyTx,
     on_block: NotifyBlock,
     on_peer: NotifyPeer,
+    active_nodes: ActiveNodesProvider,
 }
 
 impl RpcContext {
@@ -161,11 +168,19 @@ impl RpcContext {
             public_api: false,
             peers_paused: Arc::new(AtomicBool::new(false)),
             peers_paused_path: None,
+            connected_peers: None,
             public_tx_rate: Arc::new(Mutex::new(HashMap::new())),
             public_read_rate: Arc::new(Mutex::new(HashMap::new())),
             on_tx: Arc::new(|_| {}),
             on_block: Arc::new(|_| {}),
             on_peer: Arc::new(|_| {}),
+            active_nodes: Arc::new(|| {
+                json!({
+                    "window_seconds": 300,
+                    "count": 0,
+                    "nodes": [],
+                })
+            }),
         }
     }
 
@@ -207,6 +222,11 @@ impl RpcContext {
     pub fn with_peers_paused(mut self, paused: Arc<AtomicBool>, path: impl Into<PathBuf>) -> Self {
         self.peers_paused = paused;
         self.peers_paused_path = Some(path.into());
+        self
+    }
+
+    pub fn with_connected_peers(mut self, keys: Arc<Mutex<HashSet<String>>>) -> Self {
+        self.connected_peers = Some(keys);
         self
     }
 
@@ -270,9 +290,16 @@ impl RpcContext {
         self.on_peer = on_peer;
         self
     }
+
+    pub fn with_active_nodes(mut self, provider: ActiveNodesProvider) -> Self {
+        self.active_nodes = provider;
+        self
+    }
 }
 
-pub fn serve(context: RpcContext, address: &str) -> Result<()> {
+/// Bind the RPC listener synchronously so a bad address or port conflict
+/// fails node startup instead of leaving a headless P2P-only process.
+pub fn bind_rpc(context: &RpcContext, address: &str) -> Result<TcpListener> {
     if context.token.is_empty() {
         bail!("RPC token is required; pass --rpc-token or keep rpc-token in the data directory");
     }
@@ -284,6 +311,15 @@ pub fn serve(context: RpcContext, address: &str) -> Result<()> {
     } else {
         tracing::info!("authenticated RPC listening on http://{address}");
     }
+    Ok(listener)
+}
+
+pub fn serve(context: RpcContext, address: &str) -> Result<()> {
+    let listener = bind_rpc(&context, address)?;
+    serve_bound(context, listener)
+}
+
+pub fn serve_bound(context: RpcContext, listener: TcpListener) -> Result<()> {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
@@ -507,11 +543,18 @@ fn route(
         ("GET", "/api/tip") => tip_json(context),
         ("GET", "/api/manifest") => Ok(json!(context.chain.lock().unwrap().manifest())),
         ("GET", "/api/peers") => peer_list_json(context.peers.lock().unwrap().records()),
+        ("GET", "/api/nodes/active") => Ok((context.active_nodes)()),
         ("GET", "/api/peers/status") => Ok(json!({
             "peers": context.peers.lock().unwrap().len(),
+            "connected": context
+                .connected_peers
+                .as_ref()
+                .map(|keys| keys.lock().unwrap().len())
+                .unwrap_or(0),
             "paused": context.peers_paused.load(Ordering::Relaxed),
         })),
-        ("POST", "/api/peers/clear") => clear_peers(context),
+        ("POST", "/api/peers/clear") => pause_peers(context, false),
+        ("POST", "/api/peers/wipe") => pause_peers(context, true),
         ("POST", "/api/peers/resume") => resume_peers(context),
         ("GET", "/api/identity") => identity_json(context),
 
@@ -600,6 +643,12 @@ fn status_json(context: &RpcContext) -> Result<Value> {
         "genesis": chain.blocks[0].hash_hex(),
         "pieces": chain.blocks.len(),
         "peers": context.peers.lock().unwrap().len(),
+        "connected_peers": context
+            .connected_peers
+            .as_ref()
+            .map(|keys| keys.lock().unwrap().len())
+            .unwrap_or(0),
+        "p2p_paused": context.peers_paused.load(Ordering::Relaxed),
         "fee_policy": "size_to_block_miner",
         "fee_rate_per_byte": tx::FEE_RATE_PER_BYTE,
         "max_supply": tx::MAX_SUPPLY,
@@ -973,36 +1022,81 @@ fn add_peer(context: &RpcContext, body: &[u8]) -> Result<Value> {
     Ok(json!({ "ok": true, "message": if is_new { "peer added" } else { "peer already known" } }))
 }
 
-/// Remove every peer and seed and stop P2P sync on this node. Token-only even
-/// when `--public-api` is enabled. The local chain and RPC stay available.
-fn clear_peers(context: &RpcContext) -> Result<Value> {
-    let removed = context.peers.lock().unwrap().clear();
-    for path in [&context.seeds_path, &context.default_seeds_path]
-        .into_iter()
-        .flatten()
-    {
-        fs::write(path, "# Peer list cleared; P2P sync paused by admin.\n")?;
+/// Pause P2P sync without destroying the peer roster or seeds, so `resume`
+/// immediately reconnects and catches up. With `wipe = true` (the separate
+/// token-only `POST /api/peers/wipe`), also removes peers and seed files.
+/// Token-only even when `--public-api` is enabled.
+fn pause_peers(context: &RpcContext, wipe: bool) -> Result<Value> {
+    // Persist the pause marker first: an I/O failure can leave the node
+    // paused, never wiped-and-still-synced.
+    if let Some(path) = &context.peers_paused_path {
+        let temporary = path.with_extension("paused.tmp");
+        fs::write(&temporary, "paused\n")?;
+        fs::rename(&temporary, path)?;
     }
     context.peers_paused.store(true, Ordering::Relaxed);
-    if let Some(path) = &context.peers_paused_path {
-        fs::write(path, "paused\n")?;
-    }
+    let removed = if wipe {
+        let removed = context.peers.lock().unwrap().clear();
+        for path in [&context.seeds_path, &context.default_seeds_path]
+            .into_iter()
+            .flatten()
+        {
+            fs::write(path, "# Peer list cleared; P2P sync paused by admin.\n")?;
+        }
+        removed
+    } else {
+        0
+    };
+    let peers = context.peers.lock().unwrap().len();
     Ok(json!({
         "ok": true,
         "removed": removed,
+        "peers": peers,
         "paused": true,
-        "message": "all peers removed; P2P sync paused (use POST /api/peers/resume to re-enable)"
+        "message": if wipe {
+            "all peers removed; P2P sync paused (use POST /api/peers/resume to re-enable)"
+        } else {
+            "P2P sync paused; peer roster and seeds preserved (use POST /api/peers/resume to reconnect)"
+        }
     }))
 }
 
 fn resume_peers(context: &RpcContext) -> Result<Value> {
-    context.peers_paused.store(false, Ordering::Relaxed);
     if let Some(path) = &context.peers_paused_path
         && path.exists()
     {
         fs::remove_file(path)?;
     }
-    Ok(json!({ "ok": true, "paused": false }))
+    context.peers_paused.store(false, Ordering::Relaxed);
+    // Immediately redial known peers and seed files rather than waiting for
+    // the next maintenance pass. Seeds are included so Resume reconnects even
+    // after a destructive wipe or on a bootstrap node with an empty roster.
+    let mut redial = context.peers.lock().unwrap().best(24);
+    let mut seen: std::collections::HashSet<String> =
+        redial.iter().map(|record| record.endpoint()).collect();
+    let mut seed_endpoints = Vec::new();
+    for path in [&context.seeds_path, &context.default_seeds_path]
+        .into_iter()
+        .flatten()
+    {
+        seed_endpoints.extend(seeds::load(path)?);
+    }
+    let (height, tip) = {
+        let chain = context.chain.lock().unwrap();
+        (chain.height(), chain.tip().hash_hex())
+    };
+    for endpoint in seed_endpoints {
+        if seen.insert(endpoint.clone())
+            && let Ok(parsed) = parse_endpoint(&endpoint)
+        {
+            redial.push(PeerRecord::new(parsed, height, tip.clone()));
+        }
+    }
+    let count = redial.len();
+    for record in redial {
+        (context.on_peer)(record);
+    }
+    Ok(json!({ "ok": true, "paused": false, "redialing": count }))
 }
 
 pub fn parse_endpoint(endpoint: &str) -> Result<PeerEndpoint> {
@@ -1017,11 +1111,13 @@ fn help_json() -> Value {
             "GET /api/header?index=1", "GET /api/headers?from=0&count=100",
             "GET /api/proof?txid=<128 hex chars>", "GET /api/checkpoints",
             "GET /api/chain?from=0 (full chain as JSONL; drop the response into <data-dir>/chain.jsonl)",
-            "GET /api/peers", "GET /api/identity", "GET /api/dht", "GET /api/seeds",
+            "GET /api/peers", "GET /api/peers/status", "GET /api/identity", "GET /api/seeds",
             "GET /api/mempool", "GET /api/balance?address=svc1… (balance, nonce, pending_nonce, fee_policy, fee_rate_per_byte)",
             "GET /api/activity?address=svc1…,svc1…",
             "POST /api/fee (transaction fields; returns the automatic size-based fee)",
-            "POST /api/tx", "POST /api/block", "POST /api/peers {\"endpoint\":\"onion:80 | host:port\"}"
+            "POST /api/tx", "POST /api/block", "POST /api/peers {\"endpoint\":\"onion:80 | host:port\"}",
+            "POST /api/peers/clear (non-destructive P2P pause)", "POST /api/peers/resume",
+            "POST /api/peers/wipe (destructive peer/seed removal)"
         ],
         "public_api": "SPV header/proof/checkpoint reads are always public. With --public-api: GET manifest/block/balance/activity/help/template and POST fee/tx/block work without a token; node-control endpoints still require it."
     })
@@ -1366,24 +1462,32 @@ mod tests {
         peers.lock().unwrap().upsert(peer);
         assert_eq!(peers.lock().unwrap().len(), 1);
 
-        let result = clear_peers(&context).unwrap();
-        assert_eq!(result["removed"], 1);
+        let result = pause_peers(&context, false).unwrap();
+        assert_eq!(result["removed"], 0);
         assert_eq!(result["paused"], true);
         assert!(paused.load(Ordering::Relaxed));
-        assert_eq!(peers.lock().unwrap().len(), 0);
-        assert!(seeds::load(&seeds_path).unwrap().is_empty());
-        assert!(seeds::load(&default_seeds_path).unwrap().is_empty());
+        assert_eq!(peers.lock().unwrap().len(), 1);
+        assert_eq!(seeds::load(&seeds_path).unwrap().len(), 1);
+        assert_eq!(seeds::load(&default_seeds_path).unwrap().len(), 1);
         assert!(dir.path().join("p2p-paused").exists());
 
         let (status, _, body) = route(&context, "GET", "/api/peers/status", "", &[]);
         assert_eq!(status, 200);
         let status: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(status["paused"], true);
-        assert_eq!(status["peers"], 0);
+        assert_eq!(status["peers"], 1);
 
         resume_peers(&context).unwrap();
         assert!(!paused.load(Ordering::Relaxed));
         assert!(!dir.path().join("p2p-paused").exists());
+        assert_eq!(peers.lock().unwrap().len(), 1);
+
+        let result = pause_peers(&context, true).unwrap();
+        assert_eq!(result["removed"], 1);
+        assert_eq!(peers.lock().unwrap().len(), 0);
+        assert!(seeds::load(&seeds_path).unwrap().is_empty());
+        assert!(seeds::load(&default_seeds_path).unwrap().is_empty());
+        resume_peers(&context).unwrap();
     }
 
     #[test]

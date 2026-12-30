@@ -22,7 +22,7 @@ than inviting peers.
   - a conformance checklist another implementation can self-certify against.
 - [x] Publish a signed permanent `v5.0.0-spec` tag and archive the spec/vectors
   with a DOI; any future consensus change requires `SPEC-v6.md` and a new genesis.
-- [x] Configure signed `v0.6.0` release automation: GitHub release attaches
+- [x] Configure signed `v0.7.0` release automation (following the `v0.6.0` prerelease): GitHub release attaches
   SHA-256 checksums (`SHA256SUMS`), a software bill of materials (`sbom.json`),
   a detached GPG signature (`SHA256SUMS.asc`) from key
   `16C397E9CAF17BC8258CD6D21108BC3856F13702` (public key
@@ -139,8 +139,12 @@ been an independent audit. There is nothing to speculate on yet.
 - [x] Replace node-trusted reads with header/Merkle-proof verification (SPV).
   The GUI uses one consistent RPC endpoint per poll with a shared HTTP agent,
   compares configured node tips, and keeps last known balances on transient
-  errors; a token-protected `POST /api/peers/clear` isolates a misbehaving node
-  from P2P sync without stopping its payment API.
+  errors; a token-protected `POST /api/peers/clear` pauses P2P sync while
+  preserving the peer list and seeds so `POST /api/peers/resume` reconnects
+  immediately, and `POST /api/peers/wipe` is the separate destructive control.
+- [x] Desktop GUI and Android start a local embedded `svc-node` by default,
+  bootstrap from `node.savecoin.eu:9411`, publish their signed onion endpoint,
+  and continuously sync peer lists and the chain over Tor.
 - [x] Edge rate limits and abuse monitoring for the public payment API: nginx
   per-IP request/connection limits, a fail2ban jail for repeated 429s, and a
   node backstop (30 submissions and 1800 reads per IP/minute).
