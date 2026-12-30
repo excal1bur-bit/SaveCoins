@@ -129,12 +129,17 @@ against `SHA256SUMS` / `SHA256SUMS.asc` in the GitHub release (see
 ## First run
 
 1. On first launch the foreground service starts the embedded Rust `svc-node`
-   and the app defaults to its loopback RPC `http://127.0.0.1:9500` with the
-   generated `/rpc-token` filled in automatically. The node publishes a Tor v3
-   onion address, bootstraps from `node.savecoin.eu:9411` and syncs automatically
-   while the app is open. To use a remote node instead, enter its HTTPS URL
-   (for example `https://node.savecoin.eu`). Remote non-loopback URLs must use
-   HTTPS; cleartext is permitted only for loopback and local emulator addresses.
+   and the app uses its loopback RPC `http://127.0.0.1:9500` with the generated
+   `rpc-token` created before the first poll. Upgrades from 0.6.x migrate a
+   previously saved `https://node.savecoin.eu` default back to loopback once.
+   The node publishes a Tor v3 onion address, bootstraps from
+   `node.savecoin.eu:9411` and syncs automatically. The first-run dialog asks
+   to keep the node and miner running in the background: Allow grants the
+   notification permission and asks for battery-optimization exemption; the
+   `specialUse` foreground service keeps the process alive after the UI closes.
+   To use a remote node instead, enter its HTTPS URL (for example
+   `https://node.savecoin.eu`). Remote non-loopback URLs must use HTTPS;
+   cleartext is permitted only for loopback and local emulator addresses.
 2. Press **New wallet**. The app generates a P-521 key on the device.
 3. Press **Export** and store the JSON offline. The key is sealed with an
    Android Keystore AES-256-GCM key; uninstalling the app or wiping the device
@@ -144,9 +149,12 @@ against `SHA256SUMS` / `SHA256SUMS.asc` in the GitHub release (see
    Send card.
 5. Mine or receive a small test amount, then press **Refresh**.
 6. Press **Start mining** to mine blocks directly to the wallet address. The
-   miner fetches a template, searches nonces with SHA-512, submits every block
-   it finds and shows the running hash count and rate. **Stop** ends the loop
-   after the current hash. Mining uses the phone CPU and will warm the device.
+   process-wide `MiningEngine` fetches a template, searches nonces with
+   SHA-512, submits every block it finds and shows the running hash count and
+   rate. **Stop** ends the loop after the current hash. The enabled/miner
+   address is persisted, so the foreground `SvcNodeService` resumes mining after
+   the app is closed or the service is recreated. Mining uses the phone CPU and
+   will warm the device; keep the phone plugged in for long sessions.
 7. Send a small test transfer. The app signs locally, asks for confirmation,
    and posts the signed transaction to `/api/tx`.
 
@@ -212,8 +220,10 @@ TLS, DNS, firewall and reverse-proxy setup.
 - **Mining trusts the node's template.** The app verifies the proof-of-work
   target before searching and the node revalidates the submitted block, but the
   app does not independently verify every transaction in the template.
-- **Multi-account switching, background sync and push notifications are not
-  implemented yet.**
+- **Multi-account switching and push notifications are not implemented yet.**
+  Background node/mining runs inside the foreground service while the device
+  has battery/notification permission; Android may still throttle it under
+  extreme power saving or force-stop.
 - **Unaudited beta.** Do not store real value.
 
 ## Troubleshooting

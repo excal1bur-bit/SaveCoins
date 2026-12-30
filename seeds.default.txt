@@ -5,4 +5,9 @@
 # through signed addr gossip. Any seed is a hint only: it has no authority
 # over the chain or the peer directory. Edit or remove this line to choose
 # another first contact, or pass --no-default-seeds to start a fresh network.
+#
+# The second entry is the bootstrap node's own Tor onion service. It gives
+# joining nodes a fallback first contact that survives clearnet/DNS outages;
+# peer-list gossip then discovers the rest of the swarm.
 node.savecoin.eu:9411
+cnff6jj6c53bdk74tsmnw55435mwp6p75vesi2khcxaufev75227dsid.onion:80

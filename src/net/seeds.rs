@@ -110,7 +110,13 @@ mod tests {
             );
             endpoints.push(parse_endpoint(endpoint).unwrap().endpoint());
         }
-        assert_eq!(endpoints, vec!["node.savecoin.eu:9411"]);
+        assert_eq!(
+            endpoints,
+            vec![
+                "node.savecoin.eu:9411",
+                "cnff6jj6c53bdk74tsmnw55435mwp6p75vesi2khcxaufev75227dsid.onion:80"
+            ]
+        );
     }
 
     #[test]

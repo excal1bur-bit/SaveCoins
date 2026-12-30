@@ -106,6 +106,7 @@ public final class MainActivity extends Activity {
         @Override
         public void run() {
             if (!isFinishing() && !isDestroyed()) {
+                syncMiningUi();
                 refreshAll();
                 main.postDelayed(this, AUTO_REFRESH_MS);
             }
@@ -119,31 +120,24 @@ public final class MainActivity extends Activity {
         store = new WalletStore(this);
         bindViews();
 
+        // 0.6.x persisted the public node URL; migrate that stale default to
+        // the embedded loopback node before any client is built.
+        store.migrateLegacyNodeUrlToEmbedded();
         nodeUrl = store.getNodeUrl();
-        nodeToken = store.getNodeToken();
         try {
-            File tokenFile = new File(getFilesDir(), "rpc-token");
-            if (tokenFile.exists()) {
-                String localToken = new String(
-                        java.nio.file.Files.readAllBytes(tokenFile.toPath()),
-                        StandardCharsets.UTF_8).trim();
-                if (!localToken.isEmpty()) {
-                    nodeToken = localToken;
-                    store.setNodeToken(nodeToken);
-                }
-            }
+            // Create/read the token BEFORE starting the service so the first
+            // poll already authenticates (the service reuses the same file).
+            nodeToken = SvcNodeService.getOrCreateRpcToken(this);
+            store.setNodeToken(nodeToken);
         } catch (Exception error) {
+            nodeToken = store.getNodeToken();
             log("local RPC token: " + error.getMessage());
         }
         nodeUrlView.setText(nodeUrl);
         nodeTokenView.setText(nodeToken);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                        != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(
-                    new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
-        }
         SvcNodeService.start(this);
+        installMiningListener();
+        maybeRequestBackgroundConsent();
 
         watchAddress = store.getWatchAddress();
         watchPublicKey = store.getWatchPublicKey();
@@ -164,7 +158,9 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         main.removeCallbacks(autoRefresh);
-        mining.set(false);
+        // Do NOT stop MiningEngine here: the foreground node service keeps the
+        // process alive and background mining continues after the UI closes.
+        MiningEngine.get().setListener(null);
         executor.shutdownNow();
         super.onDestroy();
     }
@@ -267,7 +263,7 @@ public final class MainActivity extends Activity {
                 walletName.setText("Watch-only (no signing key)");
                 walletAddress.setText(address);
                 copyButton.setEnabled(true);
-                startMiningButton.setEnabled(!mining.get());
+                startMiningButton.setEnabled(!MiningEngine.get().isMining());
             }
             exportButton.setEnabled(false);
             sendButton.setEnabled(false);
@@ -865,7 +861,8 @@ public final class MainActivity extends Activity {
             toast("Create or import a wallet first");
             return;
         }
-        if (!mining.compareAndSet(false, true)) {
+        MiningEngine engine = MiningEngine.get();
+        if (engine.isMining()) {
             return;
         }
         applySettings(false);
@@ -878,23 +875,118 @@ public final class MainActivity extends Activity {
         } else if (SvcWallet.isValidAddress(requested)) {
             miner = requested;
         } else {
-            mining.set(false);
             toast("Miner address must be svc1 followed by 128 lowercase hex characters");
             return;
         }
+        // Persist so the foreground service resumes mining after a restart.
+        store.setMinerAddress(miner);
+        store.setMiningEnabled(true);
         startMiningButton.setEnabled(false);
         stopMiningButton.setEnabled(true);
         miningText.setText("Fetching a mining template …");
-        Thread thread = new Thread(() -> mineLoop(url, token, miner), "svc-miner");
-        miningThread = thread;
-        thread.start();
+        engine.start(url, token, miner);
         log("mining to " + miner);
     }
 
     private void stopMining() {
-        mining.set(false);
+        store.setMiningEnabled(false);
+        MiningEngine.get().stop();
         stopMiningButton.setEnabled(false);
         miningText.setText("Stopping after the current hash …");
+    }
+
+    /** Reflect the process-wide mining engine in the Activity's controls. */
+    private void syncMiningUi() {
+        if (miningText == null || startMiningButton == null || stopMiningButton == null) {
+            return;
+        }
+        MiningEngine engine = MiningEngine.get();
+        boolean active = engine.isMining();
+        String status = engine.getStatus();
+        if (active || (status != null && !"Mining stopped.".equals(status))) {
+            miningText.setText(status);
+        }
+        startMiningButton.setEnabled(wallet != null && !active);
+        stopMiningButton.setEnabled(active);
+    }
+
+    private void installMiningListener() {
+        MiningEngine.get().setListener(new MiningEngine.Listener() {
+            @Override
+            public void onStatus(final String status) {
+                main.post(() -> {
+                    if (!isFinishing() && !isDestroyed() && miningText != null) {
+                        miningText.setText(status);
+                    }
+                });
+            }
+
+            @Override
+            public void onBlockMined(final long index, final long totalHashes) {
+                main.post(() -> {
+                    log("mined block #" + index);
+                    refreshAll();
+                });
+            }
+
+            @Override
+            public void onStopped(final String finalStatus) {
+                main.post(() -> syncMiningUi());
+            }
+        });
+    }
+
+    /**
+     * Ask once for background operation: the foreground notification is the
+     * actual keep-alive for the node/miner; the battery exemption prevents
+     * Doze from throttling long sync/mining sessions when the UI is closed.
+     */
+    private void maybeRequestBackgroundConsent() {
+        maybeRequestNotificationPermission();
+        if (store.hasBackgroundConsent()) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Keep node & mining running?")
+                .setMessage("SaveCoins runs an embedded P2P node and can mine blocks. "
+                        + "Allow the persistent notification and unrestricted battery use so "
+                        + "syncing and mining continue in the background after you close the app. "
+                        + "You can change this later in Android settings.")
+                .setPositiveButton("Allow background", (dialog, which) -> {
+                    store.setBackgroundConsent(true);
+                    maybeRequestNotificationPermission();
+                    requestBatteryOptimizationExemption();
+                })
+                .setNegativeButton("Only while open", (dialog, which) ->
+                        store.setBackgroundConsent(false))
+                .setCancelable(false)
+                .show();
+    }
+
+    private void maybeRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1001);
+        }
+    }
+
+    private void requestBatteryOptimizationExemption() {
+        try {
+            android.os.PowerManager power =
+                    (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            String pkg = getPackageName();
+            if (power != null && power.isIgnoringBatteryOptimizations(pkg)) {
+                return;
+            }
+            Intent intent = new Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:" + pkg));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception error) {
+            log("battery optimization prompt unavailable: " + error.getMessage());
+        }
     }
 
     /** Fetch a template, search nonces, submit the block, and repeat. */

@@ -1345,10 +1345,6 @@ pub fn active_nodes_snapshot(state: &NodeState) -> serde_json::Value {
             if age_seconds > ACTIVE_SEEN_WINDOW_SECONDS {
                 continue;
             }
-            let height = heights.get(endpoint).copied().unwrap_or(0);
-            if height.saturating_add(SYNCED_HEIGHT_TOLERANCE) < network_height {
-                continue;
-            }
             let Some(manifest) = manifests.get(endpoint) else {
                 continue;
             };
@@ -1361,10 +1357,19 @@ pub fn active_nodes_snapshot(state: &NodeState) -> serde_json::Value {
             if (0..shared).any(|index| manifest.pieces[index] != local_hashes[index]) {
                 continue;
             }
+            // Prefer the latest Version/Inv-advertised height (updated every
+            // block) over the height baked into the last full Manifest, which
+            // is only re-requested periodically; take the max so the directory
+            // never reports a stale, lower value.
+            let advertised = heights.get(endpoint).copied().unwrap_or(manifest.height);
+            let height = advertised.max(manifest.height);
+            if height.saturating_add(SYNCED_HEIGHT_TOLERANCE) < network_height {
+                continue;
+            }
             let record = peers.get(endpoint);
             candidates.push(ActiveCandidate {
                 endpoint: endpoint.clone(),
-                height: manifest.height,
+                height,
                 age_seconds,
                 tip: crate::core::hash::to_hex(&manifest.tip),
                 work: manifest.work,
@@ -1752,6 +1757,14 @@ async fn maintenance(state: Arc<NodeState>) {
                 if handshaked.contains(key) {
                     let _ = queue(sender, Message::GetAddr);
                 }
+            }
+        }
+        if tick % 6 == 0 {
+            // Durably persist the gossiped roster every ~30 s so a restart —
+            // or an unreachable clearnet bootstrap — still has live peers to
+            // dial and download chain updates from.
+            if let Err(error) = state.peers.lock().unwrap().save() {
+                tracing::debug!("peer roster persist failed: {error}");
             }
         }
 

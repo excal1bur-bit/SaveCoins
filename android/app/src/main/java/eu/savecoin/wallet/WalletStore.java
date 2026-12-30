@@ -41,6 +41,11 @@ public final class WalletStore {
     private static final String KEY_CONTACTS = "contacts";
     private static final String KEY_WATCH_ADDRESS = "watch_address";
     private static final String KEY_WATCH_PUBLIC = "watch_public_key";
+    private static final String KEY_MINING_ENABLED = "mining_enabled";
+    private static final String KEY_MINER_ADDRESS = "miner_address";
+    private static final String KEY_BG_CONSENT = "background_consent";
+    private static final String KEY_NODE_MIGRATION_V7 = "node_migration_v7_done";
+    public static final String EMBEDDED_NODE_URL = "http://127.0.0.1:9500";
     private static final int MAX_CONTACTS = 200;
 
     /** A saved recipient. Only the address is needed to pay; no private keys here. */
@@ -142,6 +147,65 @@ public final class WalletStore {
 
     public void setNodeToken(String token) {
         prefs.edit().putString(KEY_NODE_TOKEN, token.trim()).apply();
+    }
+
+    /**
+     * Upgrades from 0.6.x persisted the public payment node URL
+     * (https://node.savecoin.eu) as the default. 0.7.0 runs an embedded node,
+     * so migrate that stale default to loopback exactly once. Afterwards any
+     * URL the user explicitly saves is respected.
+     */
+    public void migrateLegacyNodeUrlToEmbedded() {
+        if (prefs.getBoolean(KEY_NODE_MIGRATION_V7, false)) {
+            return;
+        }
+        SharedPreferences.Editor editor = prefs.edit();
+        String url = prefs.getString(KEY_NODE_URL, EMBEDDED_NODE_URL);
+        if (url != null && isPublicDefaultHost(url)) {
+            editor.putString(KEY_NODE_URL, EMBEDDED_NODE_URL);
+        }
+        editor.putBoolean(KEY_NODE_MIGRATION_V7, true).apply();
+    }
+
+    private static boolean isPublicDefaultHost(String url) {
+        String host = url.trim().toLowerCase(Locale.ROOT);
+        int scheme = host.indexOf("://");
+        if (scheme >= 0) {
+            host = host.substring(scheme + 3);
+        }
+        int slash = host.indexOf('/');
+        if (slash >= 0) {
+            host = host.substring(0, slash);
+        }
+        int colon = host.indexOf(':');
+        if (colon >= 0) {
+            host = host.substring(0, colon);
+        }
+        return "node.savecoin.eu".equals(host) || "www.savecoin.eu".equals(host);
+    }
+
+    public boolean isMiningEnabled() {
+        return prefs.getBoolean(KEY_MINING_ENABLED, false);
+    }
+
+    public void setMiningEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_MINING_ENABLED, enabled).apply();
+    }
+
+    public String getMinerAddress() {
+        return prefs.getString(KEY_MINER_ADDRESS, "");
+    }
+
+    public void setMinerAddress(String address) {
+        prefs.edit().putString(KEY_MINER_ADDRESS, address == null ? "" : address.trim()).apply();
+    }
+
+    public boolean hasBackgroundConsent() {
+        return prefs.getBoolean(KEY_BG_CONSENT, false);
+    }
+
+    public void setBackgroundConsent(boolean allowed) {
+        prefs.edit().putBoolean(KEY_BG_CONSENT, allowed).apply();
     }
 
     public String getWatchAddress() {
