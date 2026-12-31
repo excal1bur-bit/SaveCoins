@@ -33,8 +33,19 @@ use savecoins::node::service::DEFAULT_CLEARNET_PORT;
 use savecoins::wallet::{Wallet, format_amount, import_file, parse_amount};
 use serde_json::{Value, json};
 
-const TABS: [&str; 5] = ["Overview", "Network", "Wallets", "Miner", "Chain"];
+// 0.8.0 redesign: the giant Wallets tab is replaced by focused Send/Receive
+// tabs; wallet picking and encryption live in the startup modal and Settings.
+const TABS: [&str; 6] = ["Overview", "Send", "Receive", "Miner", "Network", "Chain"];
 const BLOCK_WINDOW: u64 = 50;
+
+// Shared gold/black palette (mirrors `apply_theme`).
+const GOLD: egui::Color32 = egui::Color32::from_rgb(245, 197, 66);
+const GOLD_BRIGHT: egui::Color32 = egui::Color32::from_rgb(255, 220, 120);
+const CREAM: egui::Color32 = egui::Color32::from_rgb(246, 240, 226);
+const DIM: egui::Color32 = egui::Color32::from_rgb(183, 167, 138);
+const INK: egui::Color32 = egui::Color32::from_rgb(24, 17, 5);
+const PANEL_GOLD: egui::Color32 = egui::Color32::from_rgb(28, 22, 12);
+const GOLD_STROKE: egui::Color32 = egui::Color32::from_rgb(110, 82, 21);
 /// Local RPC of the auto-started node; the node bootstraps its chain from
 /// `node.savecoin.eu:9411` and publishes its own onion P2P endpoint there.
 const DEFAULT_LOCAL_NODE: &str = "http://127.0.0.1:9400";
@@ -95,6 +106,9 @@ struct GuiArgs {
 #[derive(Clone, Default)]
 struct Snapshot {
     status: Option<Value>,
+    /// Node identity/endpoints. Fetched for diagnostics; the 0.8 UI shows
+    /// peers/endpoints on the Network tab and keeps the raw value available.
+    #[allow(dead_code)]
     identity: Option<Value>,
     peers: Option<Value>,
     peer_status: Option<Value>,
@@ -106,6 +120,8 @@ struct Snapshot {
     /// Locally verified header chain and payment inclusion proofs.
     spv: Option<Value>,
     /// Bounded plain-text tail of the node log written by an auto-started node.
+    /// Retained for diagnostics/tests; the in-app log viewer was removed in 0.8.
+    #[allow(dead_code)]
     log: Option<String>,
     error: Option<String>,
 }
@@ -114,6 +130,39 @@ struct Snapshot {
 struct Contact {
     name: String,
     address: String,
+}
+
+/// Persisted desktop GUI preferences (`<data-dir>/gui-settings.json`).
+///
+/// `auto_mine` defaults to **off** in 0.8.0: mining never starts without an
+/// explicit opt-in and an unlocked wallet. `default_wallet` is the wallet
+/// preferred on launch and used as the mining reward target.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct GuiSettings {
+    #[serde(default)]
+    default_wallet: Option<String>,
+    #[serde(default)]
+    auto_mine: bool,
+}
+
+fn gui_settings_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("gui-settings.json")
+}
+
+fn load_gui_settings(data_dir: &Path) -> GuiSettings {
+    let path = gui_settings_path(data_dir);
+    match fs::read_to_string(&path) {
+        Ok(contents) => serde_json::from_str::<GuiSettings>(&contents).unwrap_or_default(),
+        Err(_) => GuiSettings::default(),
+    }
+}
+
+fn save_gui_settings(data_dir: &Path, settings: &GuiSettings) -> Result<()> {
+    fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
+    let path = gui_settings_path(data_dir);
+    let json = serde_json::to_string_pretty(settings)?;
+    fs::write(&path, json).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
 }
 
 struct App {
@@ -170,6 +219,25 @@ struct App {
     chain_path: String,
     unsigned_path: String,
     signed_path: String,
+    /// Persisted preferences (default wallet + auto-mine opt-in).
+    settings: GuiSettings,
+    /// Settings gear window is open.
+    show_settings: bool,
+    /// Startup "Choose a wallet" modal has been resolved (wallet unlocked).
+    startup_complete: bool,
+    /// Startup picker should show the create-wallet form (true when no wallets).
+    picker_create: bool,
+    /// Plain-wallet encryption migration modal is open.
+    migrate_open: bool,
+    /// System tray icon handle; kept alive for the whole process (dropping it
+    /// removes the icon). `None` when the platform backend could not start.
+    #[allow(dead_code)]
+    tray: Option<tray_icon::TrayIcon>,
+    /// Tray/Quit requested: allow the window close instead of hiding to tray.
+    quit_requested: bool,
+    /// Insurance deadline: if the Close command does not end the event loop,
+    /// shut the node down and exit explicitly.
+    quit_deadline: Option<Instant>,
 }
 
 const UNSIGNED_TX_TYPE: &str = "svc-unsigned-tx-v1";
@@ -646,10 +714,11 @@ impl App {
     fn new(args: GuiArgs, token: String, node_child: Option<EmbeddedNode>) -> Self {
         let local_node = is_local_node(&args.node);
         let auto_node = !args.no_auto_node && local_node;
-        // Auto-mining is only enabled for local nodes by default. Mining a
-        // remote/public node is still possible via the Miner tab/manual run,
-        // but it should not start silently.
-        let auto_mine = !args.no_auto_mine && local_node;
+        // 0.8.0: auto-mining is opt-in and persisted (default OFF). The CLI
+        // --no-auto-mine flag still forces it off for one launch. Mining a
+        // remote/public node remains possible via the Miner tab/manual run.
+        let settings = load_gui_settings(&args.data_dir);
+        let auto_mine = !args.no_auto_mine && settings.auto_mine;
         let rpc = args.node;
         let clearnet = args.clearnet.clone();
         let clearnet_bind = args.clearnet_bind.clone();
@@ -665,11 +734,19 @@ impl App {
             }
         };
         let wallets = Wallet::list(&wallet_dir).unwrap_or_default();
-        let selected = if wallets.iter().any(|name| name == DEFAULT_WALLET_NAME) {
-            Some(DEFAULT_WALLET_NAME.to_string())
-        } else {
-            wallets.first().cloned()
-        };
+        let selected = settings
+            .default_wallet
+            .as_ref()
+            .filter(|name| wallets.contains(name))
+            .cloned()
+            .or_else(|| {
+                wallets
+                    .iter()
+                    .any(|name| name == DEFAULT_WALLET_NAME)
+                    .then(|| DEFAULT_WALLET_NAME.to_string())
+            })
+            .or_else(|| wallets.first().cloned());
+        let picker_create = wallets.is_empty();
         let mut notice = if node_child.is_some() {
             format!("Started in-process local node; connecting to {rpc}")
         } else if local_node {
@@ -733,6 +810,15 @@ impl App {
             chain_path: String::new(),
             unsigned_path: String::new(),
             signed_path: String::new(),
+            settings,
+            show_settings: false,
+            // The startup picker is shown until a wallet is unlocked/created.
+            startup_complete: false,
+            picker_create,
+            migrate_open: false,
+            tray: None,
+            quit_requested: false,
+            quit_deadline: None,
         }
     }
 
@@ -846,9 +932,28 @@ impl App {
     }
 
     fn unlock_wallet(&mut self) {
-        if self.wallet_for_signing().is_some() {
+        if let Some(wallet) = self.wallet_for_signing() {
             self.next_poll = Instant::now();
+            if !wallet.is_encrypted() {
+                let name = wallet.name().to_string();
+                self.begin_plain_wallet_migration(name);
+            }
         }
+    }
+
+    /// Open the mandatory encryption wizard for an unlocked plain wallet.
+    /// Background UI (and the Settings window) is blocked while `migrate_open`
+    /// is set, and the wizard has no close or Skip affordance: the wallet must
+    /// be encrypted via `confirm_migration` before continuing.
+    fn begin_plain_wallet_migration(&mut self, name: String) {
+        self.manage_password.clear();
+        self.manage_password_confirm.clear();
+        self.migrate_open = true;
+        self.startup_complete = true;
+        self.show_settings = false;
+        self.notify(format!(
+            "Wallet {name} is stored unencrypted; set a password to continue"
+        ));
     }
 
     fn lock_wallet(&mut self) {
@@ -862,6 +967,9 @@ impl App {
     }
 
     /// Encrypt or re-password the selected wallet without sending keys to the node.
+    /// Plain (legacy) wallets have no password to begin with: encryption uses
+    /// the unlocked in-memory key (or loads the plain file with no password),
+    /// never an old password.
     fn set_wallet_password(&mut self, password: &str) {
         let Some(name) = self.selected.clone() else {
             self.notify("Create or select a wallet first");
@@ -875,8 +983,19 @@ impl App {
             self.notify("New passwords do not match");
             return;
         }
-        let Some(mut wallet) = self.wallet_for_signing() else {
-            return;
+        let mut wallet = if self.selected_is_plain() {
+            match self.plain_wallet_for_encryption(&name) {
+                Some(wallet) => wallet,
+                None => {
+                    self.notify(format!("Could not load unencrypted wallet {name}"));
+                    return;
+                }
+            }
+        } else {
+            let Some(wallet) = self.wallet_for_signing() else {
+                return;
+            };
+            wallet
         };
         match wallet.set_password(Some(password)) {
             Ok(()) => {
@@ -884,9 +1003,32 @@ impl App {
                 self.manage_password.clear();
                 self.manage_password_confirm.clear();
                 self.password.clear();
+                self.migrate_open = false;
+                self.startup_complete = true;
+                if self.settings.default_wallet.is_none() {
+                    self.settings.default_wallet = Some(name.clone());
+                    self.persist_settings();
+                }
+                self.refresh_wallets();
                 self.notify(format!("Wallet {name} is encrypted with the new password"));
             }
             Err(error) => self.notify(format!("Could not encrypt {name}: {error}")),
+        }
+    }
+
+    /// Get a plain wallet's unlocked key for encryption without asking for an
+    /// old password: reuse the session's unlocked copy when present, otherwise
+    /// read the plain JSON file from disk with `None` password.
+    fn plain_wallet_for_encryption(&self, name: &str) -> Option<Wallet> {
+        if let Some((owner, wallet)) = &self.unlocked
+            && owner == name
+            && !wallet.is_encrypted()
+        {
+            return Some(wallet.clone());
+        }
+        match Wallet::load(&self.wallet_dir, name, None) {
+            Ok(wallet) if !wallet.is_encrypted() => Some(wallet),
+            _ => None,
         }
     }
 
@@ -1162,10 +1304,32 @@ impl App {
             Ok(file) => {
                 let name = file.name.clone();
                 let address = file.address.clone();
+                // Plain legacy files carry `secret`; `Wallet::is_encrypted` is
+                // `file.secret.is_none()`.
+                let is_plain = file.secret.is_some();
                 self.import_path.clear();
                 self.refresh_wallets();
                 self.selected = Some(name.clone());
-                self.notify(format!("Imported {name}: {address}"));
+                if is_plain {
+                    // Load the freshly imported plaintext wallet and open the
+                    // mandatory encryption wizard right away.
+                    match Wallet::load(&self.wallet_dir, &name, None) {
+                        Ok(wallet) => {
+                            self.unlocked = Some((name.clone(), wallet));
+                            self.begin_plain_wallet_migration(name.clone());
+                            self.notify(format!(
+                                "Imported {name} ({address}) — set a new password to encrypt it"
+                            ));
+                        }
+                        Err(error) => {
+                            self.notify(format!(
+                                "Imported {name}, but could not open it for encryption: {error}"
+                            ));
+                        }
+                    }
+                } else {
+                    self.notify(format!("Imported {name}: {address}"));
+                }
             }
             Err(error) => self.notify(format!("Import failed: {error:#}")),
         }
@@ -1201,34 +1365,42 @@ impl App {
 
     fn create_wallet(&mut self) {
         let name = self.new_name.trim().to_string();
+        if name.is_empty() {
+            self.notify("Enter a wallet name");
+            return;
+        }
         let password = self.new_password.clone();
+        // 0.8.0: every newly created wallet is encrypted. Blank passwords are
+        // rejected here at the action layer (the old optional/plain path is gone
+        // from the create dialog).
+        if password.is_empty() {
+            self.notify("A password is required: new wallets are always encrypted");
+            return;
+        }
         if password != self.new_password_confirm {
             self.notify("Wallet passwords do not match");
             return;
         }
-        let password = (!password.is_empty()).then_some(password.as_str());
-        match Wallet::create(&self.wallet_dir, &name, password) {
+        match Wallet::create(&self.wallet_dir, &name, Some(&password)) {
             Ok(wallet) => {
-                let label = if password.is_some() {
-                    "Created encrypted wallet"
-                } else {
-                    "Created wallet"
-                };
-                self.notify(format!("{label} {name}: {}", wallet.address()));
+                let address = wallet.address().to_string();
+                self.notify(format!("Created encrypted wallet {name}: {address}"));
                 self.selected = Some(name.clone());
-                if password.is_some() {
-                    self.unlocked = Some((name, wallet));
-                } else {
-                    self.unlocked = None;
-                }
+                self.unlocked = Some((name.clone(), wallet));
+                self.startup_complete = true;
+                self.migrate_open = false;
                 self.password.clear();
                 self.new_name.clear();
                 self.new_password.clear();
                 self.new_password_confirm.clear();
+                // A freshly created wallet becomes the persisted default.
+                self.settings.default_wallet = Some(name);
+                self.persist_settings();
             }
             Err(error) => self.notify(format!("Could not create wallet: {error}")),
         }
         self.refresh_wallets();
+        self.next_poll = Instant::now();
     }
 
     fn balance(&self, address: &str) -> Result<(u64, u64, u64), String> {
@@ -1287,6 +1459,10 @@ impl App {
         let Some(wallet) = self.wallet_for_signing() else {
             return;
         };
+        if !wallet.is_encrypted() {
+            self.unlock_wallet();
+            return;
+        }
         let (balance, _, pending_nonce) = match self.balance(wallet.address()) {
             Ok(value) => value,
             Err(error) => {
@@ -1511,6 +1687,10 @@ impl App {
         let Some(wallet) = self.wallet_for_signing() else {
             return;
         };
+        if !wallet.is_encrypted() {
+            self.unlock_wallet();
+            return;
+        }
         let (path, signed_path) = self.offline_paths();
         let result = (|| -> Result<(u64, String)> {
             let raw =
@@ -1598,9 +1778,7 @@ impl App {
             self.notify("A manual mining batch is already running");
             return;
         }
-        let Some(address) =
-            default_wallet_address(&self.wallet_dir).or_else(|| self.reward_address())
-        else {
+        let Some(address) = self.mining_address() else {
             self.notify("Open or create a wallet before mining");
             return;
         };
@@ -1660,7 +1838,7 @@ impl App {
         if !self.auto_mine || self.auto_mine_started.load(Ordering::Relaxed) {
             return;
         }
-        let Some(address) = default_wallet_address(&self.wallet_dir) else {
+        let Some(address) = self.mining_address() else {
             self.notify("Auto-mine waiting for a default wallet");
             self.next_auto_mine = Instant::now() + Duration::from_secs(5);
             return;
@@ -2016,6 +2194,13 @@ fn short(value: &str, length: usize) -> String {
     }
 }
 
+/// Find the polled account JSON for a wallet name in a snapshot.
+fn account_for<'a>(snapshot: &'a Snapshot, name: &str) -> Option<&'a Value> {
+    array(&snapshot.accounts)
+        .iter()
+        .find(|account| field(account, "name") == name)
+}
+
 impl Drop for App {
     fn drop(&mut self) {
         // Gracefully signal the in-process node and stop its runtime.
@@ -2069,9 +2254,39 @@ fn apply_theme(ctx: &egui::Context) {
     ctx.set_style_of(theme, style);
 }
 
+/// Small font-independent gear button (the bundled egui fonts lack the gear
+/// glyph). Returns true when clicked.
+fn gear_button(ui: &mut egui::Ui) -> bool {
+    let size = ui.spacing().interact_size.y.max(24.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    let painter = ui.painter();
+    if response.hovered() || response.is_pointer_button_down_on() {
+        painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(61, 47, 20));
+    }
+    let center = rect.center();
+    let hub = size * 0.26;
+    let orbit = size * 0.27;
+    let tooth = size * 0.085;
+    for index in 0..8u32 {
+        let angle = (index as f32 / 8.0) * std::f32::consts::TAU;
+        let point = center + egui::vec2(angle.cos(), angle.sin()) * (orbit + tooth * 0.9);
+        painter.circle_filled(point, tooth, GOLD_BRIGHT);
+    }
+    painter.circle_stroke(
+        center,
+        orbit,
+        egui::Stroke::new((size * 0.10).max(1.6), GOLD_BRIGHT),
+    );
+    painter.circle_filled(center, hub, GOLD_BRIGHT);
+    response.on_hover_text("Settings").clicked()
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_theme(ctx);
+        // Tray menu/icon events and close-to-tray interception run even while
+        // the window is hidden (eframe keeps calling logic on repaint).
+        self.handle_window_events(ctx);
         self.poll();
         // Detect an in-process node task that ended so auto-restart can replace it.
         if let Some(node) = self.node_child.as_mut()
@@ -2088,7 +2303,11 @@ impl eframe::App for App {
         {
             self.start_node();
         }
+        // 0.8.0: never auto-mine before the user has unlocked/created a wallet,
+        // even if the persisted opt-in is on.
         if self.auto_mine
+            && self.startup_complete
+            && self.unlocked.is_some()
             && self.snapshot.lock().unwrap().error.is_none()
             && !self.auto_mine_started.load(Ordering::Relaxed)
             && Instant::now() >= self.next_auto_mine
@@ -2100,87 +2319,84 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        // The startup picker and plain-wallet migration are true modals:
+        // every widget behind them is disabled until the dialog is resolved.
+        let modal_blocked = !self.startup_complete || self.migrate_open;
         egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("SaveCoins");
-                ui.label("svc-v2 · P-521/SHA-512 early beta");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    for (index, tab) in TABS.iter().enumerate() {
-                        let selected = self.tab == index;
-                        let label = egui::RichText::new(*tab).color(if selected {
-                            egui::Color32::from_rgb(24, 17, 5)
-                        } else {
-                            egui::Color32::from_rgb(246, 240, 226)
-                        });
-                        let tab_button = egui::Button::new(label)
-                            .fill(if selected {
-                                egui::Color32::from_rgb(245, 197, 66)
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            })
-                            .stroke(egui::Stroke::new(0.0, egui::Color32::TRANSPARENT));
-                        if ui.add(tab_button).clicked() {
-                            self.tab = index;
-                        }
+            ui.add_enabled_ui(!modal_blocked, |ui| {
+                self.header(ui);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Node RPC");
+                    ui.text_edit_singleline(&mut self.rpc);
+                    if ui.button("Refresh now").clicked() {
+                        self.next_poll = Instant::now();
                     }
                 });
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Node RPC");
-                ui.text_edit_singleline(&mut self.rpc);
-                if ui.button("Refresh now").clicked() {
-                    self.next_poll = Instant::now();
+                let notice = self.notice.lock().unwrap().clone();
+                if !notice.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(245, 197, 66), notice);
                 }
-            });
-            let notice = self.notice.lock().unwrap().clone();
-            if !notice.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(245, 197, 66), notice);
-            }
 
-            let snapshot = self.snapshot.lock().unwrap().clone();
-            if let Some(spv) = &snapshot.spv {
-                let status = field(spv, "status");
-                let height = number(spv, "verified_height");
-                let label = if status == "verified" {
-                    format!("SPV verified · header {height}")
-                } else {
-                    format!("SPV {status} · header {height}")
-                };
-                let color = if status == "verified" {
-                    egui::Color32::from_rgb(245, 197, 66)
-                } else {
-                    egui::Color32::YELLOW
-                };
-                ui.colored_label(color, label);
-                if spv.get("warning").is_some() || spv.get("error").is_some() {
-                    ui.small(
-                        spv.get("error")
-                            .or_else(|| spv.get("warning"))
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                    );
+                let snapshot = self.snapshot.lock().unwrap().clone();
+                if let Some(spv) = &snapshot.spv {
+                    let status = field(spv, "status");
+                    let height = number(spv, "verified_height");
+                    let label = if status == "verified" {
+                        format!("SPV verified · header {height}")
+                    } else {
+                        format!("SPV {status} · header {height}")
+                    };
+                    let color = if status == "verified" {
+                        egui::Color32::from_rgb(245, 197, 66)
+                    } else {
+                        egui::Color32::YELLOW
+                    };
+                    ui.colored_label(color, label);
+                    if spv.get("warning").is_some() || spv.get("error").is_some() {
+                        ui.small(
+                            spv.get("error")
+                                .or_else(|| spv.get("warning"))
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                        );
+                    }
                 }
-            }
-            if let Some(error) = &snapshot.error {
-                ui.colored_label(egui::Color32::RED, format!("RPC: {error}"));
-            }
-            ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                0 => self.overview(ui, &snapshot),
-                1 => self.network(ui, &snapshot),
-                2 => self.wallets(ui, &snapshot),
-                3 => self.miner_tab(ui, &snapshot),
-                _ => self.chain(ui, &snapshot),
+                if let Some(error) = &snapshot.error {
+                    ui.colored_label(egui::Color32::RED, format!("RPC: {error}"));
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                    0 => self.overview(ui, &snapshot),
+                    1 => self.send_tab(ui, &snapshot),
+                    2 => self.receive_tab(ui, &snapshot),
+                    3 => self.miner_tab(ui, &snapshot),
+                    4 => self.network(ui, &snapshot),
+                    _ => self.chain(ui, &snapshot),
+                });
             });
         });
+        // Floating windows are built outside the disabled modal scope so their
+        // own inputs stay interactive while the background is blocked.
+        self.settings_window(&ctx);
+        self.picker_window(&ctx);
+        self.migration_window(&ctx);
+        // Intercept the X button on visible frames (see handle_close_request).
+        self.handle_close_request(&ctx);
     }
 }
 
 impl App {
     fn overview(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        // The balance card stays visible even while the node is briefly
+        // unreachable: balances are retained from the last successful poll.
+        self.balance_card(ui, snapshot);
+        self.node_status_line(ui, snapshot);
+
         let Some(status) = &snapshot.status else {
+            ui.separator();
             ui.heading("Node unreachable");
             ui.label(format!("Trying to reach {}", self.rpc));
             if let Some(error) = &snapshot.error {
@@ -2197,6 +2413,7 @@ impl App {
             });
             return;
         };
+        ui.separator();
         ui.heading("Chain");
         ui.horizontal_wrapped(|ui| {
             for (label, value) in [
@@ -2217,84 +2434,7 @@ impl App {
                 });
             }
         });
-        ui.separator();
-        ui.heading("Node endpoints / log");
-        if self.node_child.is_some() {
-            ui.label("Local node running in-process (native Rust)");
-        }
-        if let Some(identity) = &snapshot.identity {
-            let onion = field(identity, "endpoint");
-            let clearnet = field(identity, "clearnet");
-            ui.horizontal(|ui| {
-                ui.label("LAN / clearnet");
-                ui.monospace(clearnet);
-                if ui
-                    .add_enabled(clearnet != "—", egui::Button::new("Copy"))
-                    .clicked()
-                {
-                    ui.ctx().copy_text(clearnet.to_string());
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("Tor / onion");
-                ui.monospace(onion);
-                if ui
-                    .add_enabled(onion != "—", egui::Button::new("Copy"))
-                    .clicked()
-                {
-                    ui.ctx().copy_text(onion.to_string());
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("RPC (local only)");
-                ui.monospace(&self.rpc);
-                if ui.button("Copy").clicked() {
-                    ui.ctx().copy_text(self.rpc.clone());
-                }
-            });
-            ui.small(
-                "On another device, paste one of the endpoint lines into Network → Add peer. Do not use the RPC address as a peer endpoint.",
-            );
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("directory key");
-                ui.monospace(short(field(identity, "dht_key"), 12));
-            });
-            ui.horizontal(|ui| {
-                ui.label("identity key");
-                ui.monospace(short(field(identity, "public_key"), 12));
-            });
-            ui.horizontal(|ui| {
-                ui.label("published miner");
-                ui.monospace(short(field(status, "miner"), 12));
-            });
-        } else {
-            ui.label("Identity unavailable");
-        }
-        ui.separator();
-        if self.node_child.is_some() {
-            ui.horizontal(|ui| {
-                ui.strong("In-process node log");
-                if ui.button("Copy tail").clicked() {
-                    ui.ctx().copy_text(snapshot.log.clone().unwrap_or_default());
-                }
-            });
-            ui.small(format!(
-                "File: {}",
-                self.data_dir.join("gui-node.log").display()
-            ));
-            ui.collapsing("Show last 30 lines", |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(180.0)
-                    .show(ui, |ui| {
-                        ui.monospace(snapshot.log.as_deref().unwrap_or("Waiting for log…"));
-                    });
-            });
-        } else {
-            ui.small(
-                "Node log is shown only for nodes started by this GUI. For an existing node, use that node's console or log file.",
-            );
-        }
+        ui.small("Peers, seeds and the node identity are on the Network tab. The detailed node log is written to data/node-gui/gui-node.log.");
     }
 
     fn network(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
@@ -2368,6 +2508,464 @@ impl App {
         });
     }
 
+    // ------------------------------------------------------------------
+    // 0.8.0 redesign: header, balance card and focused Send/Receive tabs
+    // ------------------------------------------------------------------
+
+    /// Title row with the settings gear, followed by the tab bar.
+    fn header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("SaveCoins");
+            ui.label("svc-v2 · P-521/SHA-512 early beta");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if gear_button(ui) {
+                    self.show_settings = true;
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (index, tab) in TABS.iter().enumerate() {
+                let selected = self.tab == index;
+                let label = egui::RichText::new(*tab).color(if selected { INK } else { CREAM });
+                let tab_button = egui::Button::new(label)
+                    .fill(if selected {
+                        GOLD
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .stroke(egui::Stroke::new(0.0, egui::Color32::TRANSPARENT));
+                if ui.add(tab_button).clicked() {
+                    self.tab = index;
+                }
+            }
+        });
+    }
+
+    /// Public address of the selected wallet, read from the unlocked session
+    /// wallet when available and otherwise straight from the wallet file.
+    fn selected_address(&self) -> Option<String> {
+        if let Some((name, wallet)) = &self.unlocked
+            && self.selected.as_deref() == Some(name.as_str())
+        {
+            return Some(wallet.address().to_string());
+        }
+        let selected = self.selected.as_deref()?;
+        wallet_addresses(&self.wallet_dir)
+            .into_iter()
+            .find(|(name, _, _)| name == selected)
+            .map(|(_, address, _)| address)
+    }
+
+    /// Whether the selected wallet is stored unencrypted on disk.
+    fn selected_is_plain(&self) -> bool {
+        let Some(name) = self.selected.as_deref() else {
+            return false;
+        };
+        if let Some((unlocked_name, wallet)) = &self.unlocked
+            && unlocked_name == name
+        {
+            return !wallet.is_encrypted();
+        }
+        wallet_addresses(&self.wallet_dir)
+            .iter()
+            .find(|(candidate, _, _)| candidate == name)
+            .map(|(_, _, plain)| *plain)
+            .unwrap_or(false)
+    }
+
+    /// Synced balance (base units) of the selected wallet.
+    fn selected_balance(&self, snapshot: &Snapshot) -> Option<u64> {
+        let name = self.selected.as_ref()?;
+        account_for(snapshot, name)?
+            .get("balance")
+            .and_then(Value::as_u64)
+    }
+
+    /// Deterministic automatic fee estimate for the current Send form.
+    fn estimated_send_fee(&self) -> u64 {
+        let Ok(amount) = parse_amount(&self.amount) else {
+            return 0;
+        };
+        if amount == 0 {
+            return 0;
+        }
+        let from = self.selected_address().unwrap_or_default();
+        auto_fee(&Transaction {
+            from,
+            to: self.to.trim().to_string(),
+            amount,
+            fee: 0,
+            nonce: 0,
+            timestamp: now(),
+            public_key: "0".repeat(134),
+            signature: String::new(),
+        })
+    }
+
+    /// Prominent gold balance card shared by Overview and Send.
+    fn balance_card(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        egui::Frame::group(ui.style())
+            .fill(PANEL_GOLD)
+            .stroke(egui::Stroke::new(1.0, GOLD_STROKE))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.small(egui::RichText::new("TOTAL BALANCE").color(DIM));
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui.small_button("Switch wallet").clicked() {
+                                    self.startup_complete = false;
+                                    self.picker_create = self.wallets.is_empty();
+                                }
+                                if self.selected.is_some() {
+                                    let plain = self.selected_is_plain();
+                                    ui.colored_label(
+                                        if plain {
+                                            egui::Color32::YELLOW
+                                        } else {
+                                            GOLD_BRIGHT
+                                        },
+                                        if plain {
+                                            "unencrypted"
+                                        } else {
+                                            "encrypted"
+                                        },
+                                    );
+                                    // Open the encryption wizard on demand for
+                                    // an unlocked (or lockable plain) wallet;
+                                    // no old password is needed.
+                                    if plain && ui.small_button("Encrypt now").clicked() {
+                                        self.unlock_wallet();
+                                    }
+                                }
+                            },
+                        );
+                    });
+                    match self.selected.clone() {
+                        Some(name) => {
+                            if let Some(balance) = self.selected_balance(snapshot) {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format_amount(balance))
+                                            .size(38.0)
+                                            .color(GOLD_BRIGHT),
+                                    );
+                                    ui.colored_label(DIM, "SVC");
+                                });
+                            } else if account_for(snapshot, &name)
+                                .and_then(|account| account.get("error"))
+                                .is_some()
+                            {
+                                ui.heading("Balance unavailable");
+                                ui.small("The node is offline; the last known balance will return when it reconnects.");
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("syncing…")
+                                            .size(30.0)
+                                            .color(GOLD_BRIGHT),
+                                    );
+                                });
+                            }
+                            let address = self.selected_address().unwrap_or_default();
+                            ui.horizontal(|ui| {
+                                ui.strong(name);
+                                ui.monospace(short(&address, 18));
+                                if !address.is_empty() && ui.small_button("Copy address").clicked()
+                                {
+                                    ui.ctx().copy_text(address);
+                                }
+                            });
+                        }
+                        None => {
+                            ui.heading("No wallet selected");
+                            ui.small("Choose or create a wallet to see its balance.");
+                            if ui.button("Choose a wallet").clicked() {
+                                self.startup_complete = false;
+                                self.picker_create = self.wallets.is_empty();
+                            }
+                        }
+                    }
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    /// Compact one-line node status for the top of Overview.
+    fn node_status_line(&self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let spv_syncing = snapshot
+            .spv
+            .as_ref()
+            .map(|spv| field(spv, "status") == "syncing")
+            .unwrap_or(false);
+        let (text, color) = match &snapshot.status {
+            Some(status) => {
+                let height = number(status, "height");
+                let peers = status
+                    .get("connected_peers")
+                    .and_then(Value::as_u64)
+                    .or_else(|| status.get("peers").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                let mempool = number(status, "mempool");
+                let local = if self.node_child.is_some() {
+                    " · in-process node"
+                } else {
+                    ""
+                };
+                let state = if spv_syncing { "syncing" } else { "online" };
+                (
+                    format!(
+                        "Node: {state}{local} · height {height} · peers {peers} · mempool {mempool}"
+                    ),
+                    GOLD_BRIGHT,
+                )
+            }
+            None => (
+                format!("Node: connecting to {}…", self.rpc),
+                egui::Color32::YELLOW,
+            ),
+        };
+        ui.horizontal(|ui| {
+            ui.colored_label(color, text);
+        });
+    }
+
+    fn send_tab(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        ui.heading("Send");
+        self.balance_card(ui, snapshot);
+
+        let Some(selected) = self.selected.clone() else {
+            ui.label("Create or choose a wallet before sending.");
+            if ui.button("Choose a wallet").clicked() {
+                self.startup_complete = false;
+                self.picker_create = self.wallets.is_empty();
+            }
+            return;
+        };
+
+        let unlocked_here = self
+            .unlocked
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == &selected);
+        if !unlocked_here {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Unlock wallet to sign:");
+                    let response = ui.add_sized(
+                        [240.0, 20.0],
+                        egui::TextEdit::singleline(&mut self.password)
+                            .password(true)
+                            .hint_text("wallet password"),
+                    );
+                    let enter = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if ui.button("Unlock").clicked() || enter {
+                        self.unlock_wallet();
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        }
+
+        // Known recipients: other local wallets + saved contacts.
+        let mut recipients: Vec<(String, String)> = wallet_addresses(&self.wallet_dir)
+            .into_iter()
+            .filter(|(name, _, _)| name != &selected)
+            .map(|(name, address, _)| (format!("wallet: {name}"), address))
+            .collect();
+        for contact in &self.contacts {
+            let label = if contact.name.trim().is_empty() {
+                format!("contact: {}", short(&contact.address, 10))
+            } else {
+                format!("contact: {}", contact.name)
+            };
+            recipients.push((label, contact.address.clone()));
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Recipient");
+            egui::ComboBox::from_id_salt("send-recipient")
+                .selected_text(self.recipient.as_deref().unwrap_or("custom address"))
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(&mut self.recipient, None, "custom address")
+                        .clicked()
+                    {
+                        self.to.clear();
+                    }
+                    for (label, address) in &recipients {
+                        if ui
+                            .selectable_value(&mut self.recipient, Some(label.clone()), label)
+                            .clicked()
+                        {
+                            self.to = address.clone();
+                        }
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("To");
+            ui.add_sized(
+                [440.0, 20.0],
+                egui::TextEdit::singleline(&mut self.to).hint_text("svc1… recipient address"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Contact name");
+            ui.add_sized(
+                [180.0, 20.0],
+                egui::TextEdit::singleline(&mut self.contact_name).hint_text("optional label"),
+            );
+            if ui.button("Save contact").clicked() {
+                let address = self.to.trim().to_string();
+                self.remember_contact(&address);
+            }
+        });
+        if !self.contacts.is_empty() {
+            ui.collapsing(format!("Saved contacts ({})", self.contacts.len()), |ui| {
+                let contacts = self.contacts.clone();
+                for contact in contacts {
+                    ui.horizontal(|ui| {
+                        let label = if contact.name.trim().is_empty() {
+                            short(&contact.address, 12)
+                        } else {
+                            contact.name.clone()
+                        };
+                        if ui.button(label).clicked() {
+                            self.to = contact.address.clone();
+                            self.recipient = Some(if contact.name.trim().is_empty() {
+                                format!("contact: {}", short(&contact.address, 10))
+                            } else {
+                                format!("contact: {}", contact.name)
+                            });
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            self.remove_contact(&contact.address);
+                        }
+                    });
+                }
+            });
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Amount");
+            ui.add_sized(
+                [200.0, 20.0],
+                egui::TextEdit::singleline(&mut self.amount).hint_text("0.00 SVC"),
+            );
+            if let Some(balance) = self.selected_balance(snapshot) {
+                ui.small(format!("available {} SVC", format_amount(balance)));
+            }
+        });
+        let fee = self.estimated_send_fee();
+        ui.small(format!(
+            "Automatic network fee ≈ {} SVC ({} base units/byte). The fee is quoted by the node when available.",
+            format_amount(fee),
+            savecoins::core::tx::FEE_RATE_PER_BYTE
+        ));
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let send_button =
+                egui::Button::new(egui::RichText::new("Send transaction").color(INK).strong())
+                    .fill(GOLD)
+                    .min_size(egui::vec2(170.0, 34.0));
+            if ui.add(send_button).clicked() {
+                self.send();
+            }
+            if ui.button("Mine 1 block").clicked() {
+                self.mine_blocks(1);
+            }
+        });
+        ui.small("The transaction is signed in this process and submitted to your node. Pending transfers appear in the wallet activity on the Chain tab.");
+    }
+
+    fn receive_tab(&mut self, ui: &mut egui::Ui, _snapshot: &Snapshot) {
+        ui.heading("Receive");
+        let Some(address) = self.selected_address() else {
+            ui.label("Create or choose a wallet to receive SVC.");
+            if ui.button("Choose a wallet").clicked() {
+                self.startup_complete = false;
+                self.picker_create = self.wallets.is_empty();
+            }
+            return;
+        };
+        let wallet_name = self.selected.clone().unwrap_or_default();
+
+        egui::Frame::group(ui.style())
+            .fill(PANEL_GOLD)
+            .stroke(egui::Stroke::new(1.0, GOLD_STROKE))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.small(egui::RichText::new("YOUR ADDRESS").color(DIM));
+                    ui.strong(wallet_name);
+                    let mut display = address.clone();
+                    ui.add_sized(
+                        [520.0, 22.0],
+                        egui::TextEdit::singleline(&mut display)
+                            .clip_text(true)
+                            .interactive(false),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy address").clicked() {
+                            ui.ctx().copy_text(address.clone());
+                        }
+                        let uri = format!("svc:{address}");
+                        if ui.button("Copy payment URI").clicked() {
+                            ui.ctx().copy_text(uri);
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.strong("Scan to pay");
+                ui.add_space(4.0);
+                self.qr_code(ui, &address);
+            });
+        });
+        ui.small("Share this address or QR with the sender. Payments appear after the next block confirms them.");
+    }
+
+    /// Render the address QR matrix with the same painter used by the old
+    /// Wallets tab (the `qrcode` crate emits the matrix; egui paints modules).
+    fn qr_code(&self, ui: &mut egui::Ui, content: &str) {
+        let code = match qrcode::QrCode::new(content.as_bytes()) {
+            Ok(code) => code,
+            Err(error) => {
+                ui.colored_label(egui::Color32::RED, format!("QR error: {error}"));
+                return;
+            }
+        };
+        let modules = code.width();
+        let colors = code.to_colors();
+        let scale = 5.0;
+        // One quiet-zone module on each side keeps phone cameras happy.
+        let side = (modules as f32 + 2.0) * scale;
+        let (response, painter) = ui.allocate_painter(egui::vec2(side, side), egui::Sense::hover());
+        painter.rect_filled(response.rect, 0.0, egui::Color32::WHITE);
+        for y in 0..modules {
+            for x in 0..modules {
+                if colors[y * modules + x] == qrcode::Color::Dark {
+                    let origin = response.rect.min
+                        + egui::vec2((x as f32 + 1.0) * scale, (y as f32 + 1.0) * scale);
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(origin, egui::vec2(scale, scale)),
+                        0.0,
+                        egui::Color32::BLACK,
+                    );
+                }
+            }
+        }
+        ui.small(format!(
+            "{modules} modules · scan with the SaveCoins wallet scanner."
+        ));
+    }
+
+    #[allow(dead_code)]
     fn wallets(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         ui.heading("Create wallet");
         ui.horizontal(|ui| {
@@ -2847,10 +3445,520 @@ impl App {
         ui.small("Mining controls, reward address and batch mining are in the Miner tab.");
     }
 
+    // ------------------------------------------------------------------
+    // Settings, startup wallet picker and plain-wallet migration modals
+    // ------------------------------------------------------------------
+
+    fn persist_settings(&self) {
+        if let Err(error) = save_gui_settings(&self.data_dir, &self.settings) {
+            tracing::warn!("could not save GUI settings: {error}");
+        }
+    }
+
+    /// Update the persisted auto-mine preference and start/stop the loop.
+    fn set_auto_mine(&mut self, enabled: bool) {
+        self.auto_mine = enabled;
+        self.settings.auto_mine = enabled;
+        self.persist_settings();
+        if enabled {
+            self.next_auto_mine = Instant::now();
+        } else {
+            self.stop_auto_mine();
+        }
+    }
+
+    /// Persist the default wallet and make it the active selection.
+    fn set_default_wallet(&mut self, name: String) {
+        self.settings.default_wallet = Some(name.clone());
+        self.persist_settings();
+        self.select_wallet(name);
+    }
+
+    /// Public address that mining rewards are paid to. Mining only needs an
+    /// address (never the key), so encrypted wallets are valid targets.
+    fn mining_address(&self) -> Option<String> {
+        let entries = wallet_addresses(&self.wallet_dir);
+        if let Some(default_name) = self.settings.default_wallet.as_deref()
+            && let Some((_, address, _)) = entries.iter().find(|(name, _, _)| name == default_name)
+        {
+            return Some(address.clone());
+        }
+        if let Some(selected_name) = self.selected.as_deref()
+            && let Some((_, address, _)) = entries.iter().find(|(name, _, _)| name == selected_name)
+        {
+            return Some(address.clone());
+        }
+        if let Some((_, address, _)) = entries.first() {
+            return Some(address.clone());
+        }
+        self.reward_address()
+    }
+
+    /// Unlock the picker's selected wallet via the shared `unlock_wallet`
+    /// path (which opens the encryption wizard for plain wallets), then mark
+    /// startup complete and persist the default wallet for encrypted ones.
+    fn picker_unlock(&mut self) {
+        self.unlock_wallet();
+        if self.migrate_open {
+            return;
+        }
+        if let Some((name, wallet)) = self.unlocked.clone()
+            && self.selected.as_deref() == Some(name.as_str())
+            && wallet.is_encrypted()
+        {
+            self.startup_complete = true;
+            self.migrate_open = false;
+            if self.settings.default_wallet.is_none() {
+                self.settings.default_wallet = Some(name);
+                self.persist_settings();
+            }
+        }
+    }
+
+    /// Re-encrypt a plain wallet in place through `Wallet::set_password`
+    /// (the same encrypted save path used by the old encryption UI).
+    fn confirm_migration(&mut self) {
+        let password = self.manage_password.clone();
+        if password.is_empty() {
+            self.notify("Enter a new password to encrypt this wallet");
+            return;
+        }
+        if password != self.manage_password_confirm {
+            self.notify("New passwords do not match");
+            return;
+        }
+        // Encrypt the wallet named by the wizard (`self.selected` is what the
+        // `Encrypt <name>` title shows). Even if `self.unlocked` was cleared
+        // while the wizard was open, a plain legacy wallet reloads from disk
+        // with `None` password — no old password is ever required.
+        let target_name = self
+            .selected
+            .clone()
+            .or_else(|| self.unlocked.as_ref().map(|(name, _)| name.clone()));
+        let Some(name) = target_name else {
+            self.notify("Select a wallet to encrypt first");
+            return;
+        };
+        let have_matching_plain = self
+            .unlocked
+            .as_ref()
+            .is_some_and(|(owner, wallet)| owner == &name && !wallet.is_encrypted());
+        if !have_matching_plain {
+            match self.plain_wallet_for_encryption(&name) {
+                Some(loaded) => self.unlocked = Some((name.clone(), loaded)),
+                None => {
+                    self.notify(format!(
+                        "Could not load unencrypted wallet {name} to encrypt it"
+                    ));
+                    return;
+                }
+            }
+        }
+        let save_result = match self.unlocked.as_mut() {
+            Some((_, wallet)) => wallet.set_password(Some(&password)),
+            None => {
+                self.notify("Unlock the wallet before encrypting it");
+                return;
+            }
+        };
+        if let Err(error) = save_result {
+            self.notify(format!("Could not encrypt wallet: {error}"));
+            return;
+        }
+        self.manage_password.clear();
+        self.manage_password_confirm.clear();
+        self.password.clear();
+        self.migrate_open = false;
+        self.startup_complete = true;
+        if !name.is_empty() && self.settings.default_wallet.as_deref() != Some(name.as_str()) {
+            self.settings.default_wallet = Some(name.clone());
+        }
+        self.persist_settings();
+        self.refresh_wallets();
+        self.notify(format!("Wallet {name} is now encrypted (PBKDF2 + AES-GCM)"));
+        self.next_poll = Instant::now();
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        // Never overlap Settings with the startup picker or the mandatory
+        // encryption wizard (both are true modals; Settings renders outside
+        // the disabled background scope).
+        if !self.show_settings || self.migrate_open || !self.startup_complete {
+            return;
+        }
+        let mut open = self.show_settings;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.heading("Default wallet");
+                ui.label("Used on launch and as the mining reward address.");
+                let wallet_names = self.wallets.clone();
+                if wallet_names.is_empty() {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "No wallets yet. Use the startup dialog to create one.",
+                    );
+                } else {
+                    let selected_text = self
+                        .settings
+                        .default_wallet
+                        .clone()
+                        .or_else(|| self.selected.clone())
+                        .unwrap_or_else(|| "Select a wallet".to_string());
+                    egui::ComboBox::from_id_salt("settings-default-wallet")
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            for name in wallet_names {
+                                let is_default =
+                                    self.settings.default_wallet.as_deref() == Some(name.as_str())
+                                        || (self.settings.default_wallet.is_none()
+                                            && self.selected.as_deref() == Some(name.as_str()));
+                                if ui.selectable_label(is_default, &name).clicked() {
+                                    self.set_default_wallet(name);
+                                }
+                            }
+                        });
+                }
+
+                ui.separator();
+                ui.heading("Auto-mining");
+                let mut auto = self.auto_mine;
+                if ui
+                    .checkbox(&mut auto, "Auto-mine to the default wallet")
+                    .changed()
+                {
+                    // Persisted to gui-settings.json; the loop only starts
+                    // after a wallet is unlocked (see App::logic).
+                    self.set_auto_mine(auto);
+                }
+                ui.small(
+                    "Off by default. Even when enabled, mining starts only after a wallet is unlocked.",
+                );
+
+                ui.separator();
+                ui.heading("Wallet encryption");
+                if let Some(selected) = self.selected.clone() {
+                    if self.selected_is_plain() {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            format!("{selected} is stored unencrypted (legacy plain JSON)."),
+                        );
+                        ui.small(
+                            "No current password is required: SaveCoins uses your unlocked wallet key directly. Choose a new password to encrypt it now — your keys and address stay the same.",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("New password");
+                            ui.add_sized(
+                                [250.0, 20.0],
+                                egui::TextEdit::singleline(&mut self.manage_password)
+                                    .password(true),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Confirm password");
+                            let response = ui.add_sized(
+                                [250.0, 20.0],
+                                egui::TextEdit::singleline(&mut self.manage_password_confirm)
+                                    .password(true),
+                            );
+                            let enter = response.lost_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                            if ui.button("Encrypt wallet").clicked() || enter {
+                                let password = self.manage_password.clone();
+                                self.set_wallet_password(&password);
+                            }
+                        });
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(130, 220, 150),
+                            format!("{selected} is encrypted (PBKDF2 + AES-GCM)."),
+                        );
+                    }
+                } else {
+                    ui.label("Select a wallet to manage its encryption.");
+                }
+
+                ui.separator();
+                ui.heading("Backup & import");
+                ui.small(
+                    "Wallet files are the keys; keep an offline backup. Export copies the selected wallet JSON.",
+                );
+                ui.add_sized(
+                    [420.0, 20.0],
+                    egui::TextEdit::singleline(&mut self.backup_path).hint_text(
+                        "export destination path (blank = next to the wallet folder)",
+                    ),
+                );
+                if ui.button("Export selected wallet").clicked() {
+                    if let Some(name) = self.selected.clone() {
+                        self.export_wallet(&name);
+                    } else {
+                        self.notify("Select a wallet first");
+                    }
+                }
+                ui.add_sized(
+                    [420.0, 20.0],
+                    egui::TextEdit::singleline(&mut self.import_path)
+                        .hint_text("path to a wallet backup (.json or .svc-wallet)"),
+                );
+                if ui.button("Import wallet file").clicked() {
+                    self.import_wallet();
+                }
+
+                ui.separator();
+                ui.small(format!(
+                    "Settings file: {}",
+                    gui_settings_path(&self.data_dir).display()
+                ));
+                ui.small(format!("Wallet directory: {}", self.wallet_dir.display()));
+            });
+        self.show_settings = open;
+    }
+
+    fn picker_window(&mut self, ctx: &egui::Context) {
+        if self.startup_complete {
+            return;
+        }
+        if self.wallets.is_empty() {
+            self.picker_create = true;
+        }
+        egui::Window::new("Choose a wallet")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(470.0)
+            .show(ctx, |ui| {
+                ui.set_min_width(430.0);
+                ui.label(
+                    "Unlock an existing wallet or create a new encrypted wallet. The node keeps syncing in the background.",
+                );
+                ui.add_space(6.0);
+
+                if !self.wallets.is_empty() {
+                    ui.heading("Your wallets");
+                    egui::ScrollArea::vertical()
+                        .max_height(170.0)
+                        .show(ui, |ui| {
+                            for name in self.wallets.clone() {
+                                let active = self.selected.as_deref() == Some(name.as_str());
+                                if ui.selectable_label(active, &name).clicked() {
+                                    self.select_wallet(name);
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Password");
+                        let response = ui.add_sized(
+                            [230.0, 20.0],
+                            egui::TextEdit::singleline(&mut self.password)
+                                .password(true)
+                                .hint_text("required for encrypted wallets"),
+                        );
+                        let enter = response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if ui.button("Unlock").clicked() || enter {
+                            self.picker_unlock();
+                        }
+                    });
+                    if self.selected_is_plain() {
+                        ui.small(
+                            "The selected wallet is unencrypted; unlocking asks for a new password to encrypt it.",
+                        );
+                    }
+                    ui.separator();
+                }
+
+                ui.horizontal(|ui| {
+                    ui.heading("Create new wallet");
+                    if !self.picker_create && ui.button("Show form").clicked() {
+                        self.picker_create = true;
+                    }
+                });
+                if self.picker_create {
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        ui.add_sized(
+                            [280.0, 20.0],
+                            egui::TextEdit::singleline(&mut self.new_name)
+                                .hint_text("e.g. savings"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Password");
+                        ui.add_sized(
+                            [280.0, 20.0],
+                            egui::TextEdit::singleline(&mut self.new_password).password(true),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Confirm");
+                        let response = ui.add_sized(
+                            [280.0, 20.0],
+                            egui::TextEdit::singleline(&mut self.new_password_confirm)
+                                .password(true),
+                        );
+                        let enter = response.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if ui.button("Create encrypted wallet").clicked() || enter {
+                            self.create_wallet();
+                        }
+                    });
+                    ui.small(
+                        "A password is required. Keys are sealed with PBKDF2 + AES-GCM and never leave this computer.",
+                    );
+                }
+            });
+    }
+
+    fn migration_window(&mut self, ctx: &egui::Context) {
+        if !self.migrate_open {
+            return;
+        }
+        let wallet_name = self
+            .selected
+            .clone()
+            .unwrap_or_else(|| "wallet".to_string());
+        // Mandatory modal: no `.open()` handle means egui renders no close
+        // button, `.collapsible(false)` disables collapse, and there is no
+        // Skip button. Background UI and Settings are disabled while open.
+        egui::Window::new(format!("Encrypt {wallet_name}"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(450.0)
+            .show(ctx, |ui| {
+                ui.set_min_width(410.0);
+                ui.label(
+                    "This wallet is stored as plain JSON. Set a new password to encrypt it now with PBKDF2 + AES-GCM. The key and address stay unchanged and never leave this computer.",
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("New password");
+                    ui.add_sized(
+                        [250.0, 20.0],
+                        egui::TextEdit::singleline(&mut self.manage_password).password(true),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Confirm password");
+                    let response = ui.add_sized(
+                        [250.0, 20.0],
+                        egui::TextEdit::singleline(&mut self.manage_password_confirm)
+                            .password(true),
+                    );
+                    let enter = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if ui.button("Encrypt and continue").clicked() || enter {
+                        self.confirm_migration();
+                    }
+                });
+                ui.small(
+                    "A password is required to continue — unencrypted wallets are not allowed.",
+                );
+            });
+    }
+
+    /// Non-blocking tray event polling plus close-to-tray interception.
+    fn handle_window_events(&mut self, ctx: &egui::Context) {
+        // Pump AppIndicator D-Bus menu traffic and GTK signals on Linux, and
+        // keep logic() ticking at eframe's invisible-window cadence (10 Hz)
+        // while the tray is active so menus respond even with the window
+        // hidden. (egui picks the earliest requested repaint, overriding the
+        // 500 ms timer at the end of logic().) RPC `poll()` is self-throttled.
+        pump_gtk_main_context();
+        #[cfg(target_os = "linux")]
+        if self.tray.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+            match event.id.0.as_str() {
+                "show" => self.show_main_window(ctx),
+                // Raise the window and open the Settings dialog (never on
+                // top of a mandatory startup/migration modal).
+                "settings" => {
+                    if !self.migrate_open && self.startup_complete {
+                        self.show_settings = true;
+                    }
+                    self.show_main_window(ctx);
+                }
+                // "Close Window": hide to the tray, keep the node/wallet running.
+                "close" => self.hide_main_window(ctx),
+                "quit" => self.request_quit(ctx),
+                _ => {}
+            }
+        }
+        while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
+            if matches!(
+                event,
+                tray_icon::TrayIconEvent::Click { .. }
+                    | tray_icon::TrayIconEvent::DoubleClick { .. }
+            ) {
+                self.show_main_window(ctx);
+            }
+        }
+
+        // Note: the window X is intercepted in `ui()` (`handle_close_request`)
+        // because egui reuses the last visible frame's input while hidden, and
+        // acting on a stale `close_requested` here could immediately re-hide a
+        // window raised from the tray.
+
+        // Insurance in case ViewportCommand::Close does not end the loop.
+        if self.quit_requested
+            && let Some(deadline) = self.quit_deadline
+            && Instant::now() >= deadline
+        {
+            self.auto_mine_stop.store(true, Ordering::Relaxed);
+            if let Some(mut node) = self.node_child.take() {
+                node.shutdown();
+            }
+            std::process::exit(0);
+        }
+    }
+
+    /// Intercept the window close button: hide to the tray instead of exiting.
+    /// Only called from `ui`, which does not run while the window is hidden, so
+    /// a stale `close_requested` from the last visible frame cannot re-hide a
+    /// window that was just raised from the tray.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if close_requested && !self.quit_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+    }
+
+    fn show_main_window(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Hide the window while the app keeps running in the tray.
+    fn hide_main_window(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    fn request_quit(&mut self, ctx: &egui::Context) {
+        if self.quit_requested {
+            return;
+        }
+        self.quit_requested = true;
+        self.quit_deadline = Some(Instant::now() + Duration::from_millis(1500));
+        // Stop the auto-miner so its worker cannot restart while closing.
+        self.auto_mine = false;
+        self.auto_mine_stop.store(true, Ordering::Relaxed);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn miner_tab(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         ui.heading("Miner");
         let manual = self.manual_mining.load(Ordering::Relaxed);
-        match self.reward_address() {
+        match self.mining_address() {
             Some(address) => {
                 ui.horizontal(|ui| {
                     ui.label("reward address");
@@ -2870,31 +3978,36 @@ impl App {
         let auto_running = self.auto_mine_started.load(Ordering::Relaxed);
         let mut auto = self.auto_mine;
         if ui
-            .checkbox(&mut auto, "Auto-mine to the default local wallet")
+            .checkbox(&mut auto, "Auto-mine to the default wallet")
             .changed()
         {
-            self.auto_mine = auto;
-            if auto {
-                self.next_auto_mine = Instant::now();
-            } else {
-                self.stop_auto_mine();
-            }
+            // Persisted in gui-settings.json; the loop only starts once a
+            // wallet is unlocked (see App::logic).
+            self.set_auto_mine(auto);
         }
-        if let Some(address) = default_wallet_address(&self.wallet_dir) {
+        if let Some(address) = self.mining_address() {
             ui.horizontal(|ui| {
                 ui.label("auto-mine target");
                 ui.monospace(short(&address, 18));
             });
         }
+        if self.auto_mine && self.unlocked.is_none() {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "Unlock a wallet to start auto-mining.",
+            );
+        }
         ui.horizontal(|ui| {
             if auto_running {
                 ui.colored_label(egui::Color32::from_rgb(245, 197, 66), "auto-mining");
                 if ui.button("Stop auto-mine").clicked() {
-                    self.auto_mine = false;
-                    self.stop_auto_mine();
+                    self.set_auto_mine(false);
                 }
             } else if self.auto_mine {
-                ui.colored_label(egui::Color32::YELLOW, "auto-mine starting…");
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    "auto-mine waiting for an unlocked wallet…",
+                );
             } else {
                 ui.colored_label(egui::Color32::GRAY, "auto-mine off");
             }
@@ -2981,6 +4094,153 @@ impl App {
     }
 }
 
+/// Decode the icon compiled into this binary exactly once and return its RGBA
+/// pixels. Both the eframe window icon and the tray icon are built from this
+/// same buffer, so the window, taskbar and tray always show one SaveCoins mark.
+fn load_app_icon_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../icon.png")).ok()?;
+    Some((icon.width, icon.height, icon.rgba))
+}
+
+/// Edge length (px) of the tray copy of the icon. The full-resolution
+/// 1254×1254 icon is used for the window; tray hosts get a small 128×128 PNG
+/// derived from the exact same decoded RGBA bytes so AppIndicator payloads stay
+/// tiny and render reliably.
+const TRAY_ICON_SIZE: u32 = 128;
+
+/// Area-averaging (box filter) downsample of an RGBA buffer using straight
+/// channel averages. Pure std math — no image crate needed.
+fn downscale_rgba(rgba: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4));
+    if dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0 {
+        return Vec::new();
+    }
+    if expected.is_none_or(|len| rgba.len() < len) {
+        return Vec::new();
+    }
+    let scale_x = src_w as f64 / dst_w as f64;
+    let scale_y = src_h as f64 / dst_h as f64;
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for dy in 0..dst_h {
+        let y0 = dy as f64 * scale_y;
+        let y1 = (dy + 1) as f64 * scale_y;
+        let iy_start = y0.floor() as u32;
+        let iy_end = (y1.ceil() as u32).min(src_h);
+        for dx in 0..dst_w {
+            let x0 = dx as f64 * scale_x;
+            let x1 = (dx + 1) as f64 * scale_x;
+            let ix_start = x0.floor() as u32;
+            let ix_end = (x1.ceil() as u32).min(src_w);
+            let (mut r, mut g, mut b, mut a, mut weight_sum) =
+                (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for iy in iy_start..iy_end {
+                let wy = (y1.min((iy + 1) as f64) - y0.max(iy as f64)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                for ix in ix_start..ix_end {
+                    let wx = (x1.min((ix + 1) as f64) - x0.max(ix as f64)).max(0.0);
+                    let weight = wx * wy;
+                    if weight <= 0.0 {
+                        continue;
+                    }
+                    let idx = ((iy * src_w + ix) as usize) * 4;
+                    r += rgba[idx] as f64 * weight;
+                    g += rgba[idx + 1] as f64 * weight;
+                    b += rgba[idx + 2] as f64 * weight;
+                    a += rgba[idx + 3] as f64 * weight;
+                    weight_sum += weight;
+                }
+            }
+            let out_idx = ((dy * dst_w + dx) as usize) * 4;
+            if weight_sum > 0.0 {
+                out[out_idx] = (r / weight_sum).round().clamp(0.0, 255.0) as u8;
+                out[out_idx + 1] = (g / weight_sum).round().clamp(0.0, 255.0) as u8;
+                out[out_idx + 2] = (b / weight_sum).round().clamp(0.0, 255.0) as u8;
+                out[out_idx + 3] = (a / weight_sum).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Initialise GTK on Linux before creating AppIndicator widgets. Neither
+/// `tray-icon` 0.29 nor `libappindicator` 0.10 calls `gtk::init()` itself, and
+/// GTK3 menus/asserts misbehave without it. `gtk::init()` uses `gtk_init_check`
+/// so a missing display returns `Err` rather than aborting the process.
+fn init_gtk_for_tray() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        gtk::init().map_err(|error| format!("GTK initialization failed: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Non-blocking GLib main-context pump.
+///
+/// `gtk::init()` acquires GLib's default main context on the main thread.
+/// AppIndicator's D-Bus menu protocol (`com.canonical.dbusmenu`) and GTK menu
+/// `activate` signals (which emit muda `MenuEvent`s) are dispatched on that
+/// main context, which eframe's winit event loop does not pump by itself.
+fn pump_gtk_main_context() {
+    #[cfg(target_os = "linux")]
+    {
+        let context = gtk::glib::MainContext::default();
+        // Bounded non-blocking drain; stops as soon as no source is ready.
+        for _ in 0..64 {
+            if !context.iteration(false) {
+                break;
+            }
+        }
+    }
+}
+
+/// Build the system tray icon with a Show / Settings / Close / Quit menu.
+///
+/// `icon_rgba` is the exact full-resolution buffer used for the window icon;
+/// only the tray copy is downscaled to [`TRAY_ICON_SIZE`]. The returned
+/// `TrayIcon` owns its `Menu` (in both the GTK and Windows backends), so
+/// keeping it on `App` keeps the menu alive for the process lifetime.
+/// Returns `None` if GTK or the platform tray backend cannot initialise; the
+/// GUI then behaves as a normal window.
+fn build_tray_icon(icon_rgba: Option<(u32, u32, Vec<u8>)>) -> Option<tray_icon::TrayIcon> {
+    let build = move || -> Result<tray_icon::TrayIcon, Box<dyn std::error::Error>> {
+        init_gtk_for_tray().map_err(std::io::Error::other)?;
+        let (width, height, rgba) =
+            icon_rgba.ok_or_else(|| std::io::Error::other("bundled icon.png failed to decode"))?;
+        let tray_rgba = downscale_rgba(&rgba, width, height, TRAY_ICON_SIZE, TRAY_ICON_SIZE);
+        let icon = tray_icon::Icon::from_rgba(tray_rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE)?;
+        let menu = tray_icon::menu::Menu::new();
+        let show_item = tray_icon::menu::MenuItem::with_id("show", "Show SaveCoins", true, None);
+        let settings_item = tray_icon::menu::MenuItem::with_id("settings", "Settings…", true, None);
+        // "Close" hides the window to the tray (same as the window X).
+        let close_item = tray_icon::menu::MenuItem::with_id("close", "Close Window", true, None);
+        let quit_item = tray_icon::menu::MenuItem::with_id("quit", "Quit SaveCoins", true, None);
+        menu.append_items(&[&show_item, &settings_item, &close_item])?;
+        menu.append(&tray_icon::menu::PredefinedMenuItem::separator())?;
+        menu.append(&quit_item)?;
+        let tray = tray_icon::TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_tooltip("SaveCoins")
+            .with_menu(Box::new(menu))
+            // Windows: left click raises the window, right click opens the
+            // menu. Linux AppIndicator ignores this flag and presents the
+            // menu directly from the indicator.
+            .with_menu_on_left_click(false)
+            .build()?;
+        Ok(tray)
+    };
+    match build() {
+        Ok(tray) => Some(tray),
+        Err(error) => {
+            eprintln!("SaveCoins tray icon unavailable: {error}");
+            None
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let mut args = GuiArgs::parse();
     let node_bin =
@@ -3025,17 +4285,30 @@ fn main() -> eframe::Result<()> {
         }
     };
     args.node_bin = Some(node_bin);
-    let app = App::new(args, token, child);
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../icon.png"))
-        .expect("bundled SaveCoins icon.png");
+    // Decode the bundled icon once; the window and tray share these RGBA bytes.
+    let icon_rgba = load_app_icon_rgba();
+    let window_icon = icon_rgba
+        .as_ref()
+        .map(|(width, height, rgba)| egui::IconData {
+            width: *width,
+            height: *height,
+            rgba: rgba.clone(),
+        });
+    let mut app = App::new(args, token, child);
+    // The tray is best-effort: a missing D-Bus/SNI host or platform limitation
+    // must never stop the GUI from launching.
+    app.tray = build_tray_icon(icon_rgba);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("SaveCoins")
+        // Stable WM_CLASS so Cinnamon taskbar pinning groups with
+        // StartupWMClass=SaveCoins in savecoins.desktop.
+        .with_app_id("SaveCoins")
+        .with_inner_size([1100.0, 780.0]);
+    if let Some(icon) = window_icon {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("SaveCoins")
-            // Stable WM_CLASS so Cinnamon taskbar pinning groups with
-            // StartupWMClass=SaveCoins in savecoins.desktop.
-            .with_app_id("SaveCoins")
-            .with_icon(icon)
-            .with_inner_size([1100.0, 780.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native("SaveCoins", options, Box::new(move |_| Ok(Box::new(app))))
@@ -3043,6 +4316,7 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::net::{TcpListener, TcpStream};
 
     use super::*;
@@ -3237,5 +4511,276 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&signed).unwrap()).unwrap();
         assert!(transaction.get("type").is_none());
         assert!(transaction.get("signature").is_some());
+    }
+
+    #[test]
+    fn downscale_rgba_averages_box_pixels() {
+        // 2×2 image -> 1×1: average of the four pixels.
+        let src = vec![
+            0, 0, 0, 255, //
+            100, 100, 100, 255, //
+            200, 200, 200, 255, //
+            255, 255, 255, 255,
+        ];
+        let out = downscale_rgba(&src, 2, 2, 1, 1);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out, vec![139, 139, 139, 255]);
+
+        // Solid colour stays solid under box filtering.
+        let solid = [10u8, 20, 30, 255].repeat(16);
+        assert_eq!(
+            downscale_rgba(&solid, 4, 4, 2, 2),
+            [10u8, 20, 30, 255].repeat(4)
+        );
+
+        // Degenerate inputs return an empty buffer instead of panicking.
+        assert!(downscale_rgba(&[], 0, 0, 128, 128).is_empty());
+        assert!(downscale_rgba(&src, 2, 2, 0, 1).is_empty());
+    }
+
+    #[test]
+    fn bundled_icon_decodes_and_downscales_for_tray() {
+        let (width, height, rgba) = load_app_icon_rgba().expect("bundled icon.png decodes");
+        assert_eq!((width, height), (1254, 1254));
+        assert_eq!(rgba.len(), (width * height * 4) as usize);
+        let tray = downscale_rgba(&rgba, width, height, TRAY_ICON_SIZE, TRAY_ICON_SIZE);
+        assert_eq!(tray.len(), (TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4) as usize);
+        assert!(tray_icon::Icon::from_rgba(tray, TRAY_ICON_SIZE, TRAY_ICON_SIZE).is_ok());
+    }
+
+    fn test_gui_app(root: &Path) -> App {
+        let wallet_dir = root.join("wallets");
+        let data_dir = root.join("data");
+        let args = GuiArgs::parse_from([
+            "svc-gui",
+            "--no-auto-node",
+            "--no-auto-mine",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--wallet-dir",
+            wallet_dir.to_str().unwrap(),
+        ]);
+        App::new(args, "test-token".to_string(), None)
+    }
+
+    fn on_disk_is_plain(wallet_dir: &Path, name: &str) -> bool {
+        let raw = fs::read_to_string(wallet_dir.join(format!("{name}.json"))).unwrap();
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        value.get("secret").is_some() && value.get("encrypted").is_none()
+    }
+
+    #[test]
+    fn plain_wallet_unlock_always_requires_encryption_wizard() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_dir = dir.path().join("wallets");
+        let legacy = Wallet::create(&wallet_dir, "legacy", None).unwrap();
+        let address = legacy.address().to_string();
+        let secret = legacy.secret().to_string();
+
+        let mut app = test_gui_app(dir.path());
+        assert_eq!(app.selected.as_deref(), Some("legacy"));
+        assert!(!app.startup_complete && !app.migrate_open);
+
+        // Startup picker path opens the wizard and marks startup complete.
+        app.picker_unlock();
+        assert!(app.migrate_open && app.startup_complete);
+        assert!(on_disk_is_plain(&app.wallet_dir, "legacy"));
+
+        // Empty password and mismatched confirmation cannot dismiss it.
+        app.manage_password.clear();
+        app.manage_password_confirm.clear();
+        app.confirm_migration();
+        assert!(app.migrate_open && on_disk_is_plain(&app.wallet_dir, "legacy"));
+        app.manage_password = "correct-horse-battery".to_string();
+        app.manage_password_confirm = "staple".to_string();
+        app.confirm_migration();
+        assert!(app.migrate_open && on_disk_is_plain(&app.wallet_dir, "legacy"));
+        assert!(app.notice.lock().unwrap().contains("do not match"));
+
+        // Valid confirmation encrypts the file on disk and keeps the key.
+        app.manage_password = "correct-horse-battery".to_string();
+        app.manage_password_confirm = "correct-horse-battery".to_string();
+        app.confirm_migration();
+        assert!(!app.migrate_open && app.startup_complete);
+        assert!(app.manage_password.is_empty() && app.manage_password_confirm.is_empty());
+        assert!(!on_disk_is_plain(&app.wallet_dir, "legacy"));
+        assert!(Wallet::load(&app.wallet_dir, "legacy", None).is_err());
+        let reloaded =
+            Wallet::load(&app.wallet_dir, "legacy", Some("correct-horse-battery")).unwrap();
+        assert!(reloaded.is_encrypted());
+        assert_eq!(reloaded.address(), address);
+        assert_eq!(reloaded.secret(), secret);
+        assert_eq!(app.settings.default_wallet.as_deref(), Some("legacy"));
+
+        // Once encrypted, re-locking and unlocking no longer opens the wizard.
+        app.lock_wallet();
+        app.password = "correct-horse-battery".to_string();
+        app.unlock_wallet();
+        assert!(!app.migrate_open && app.unlocked.is_some());
+
+        // Non-picker unlock path (Send tab / direct unlock_wallet after startup):
+        // another plain wallet must open the wizard even with startup_complete set.
+        Wallet::create(&app.wallet_dir, "legacy2", None).unwrap();
+        app.select_wallet("legacy2".to_string());
+        app.startup_complete = true;
+        app.migrate_open = false;
+        app.manage_password = "stale".to_string();
+        app.manage_password_confirm = "stale".to_string();
+        app.unlock_wallet();
+        assert!(app.migrate_open && app.startup_complete);
+        assert!(app.manage_password.is_empty() && app.manage_password_confirm.is_empty());
+
+        // Signing entry points cannot bypass the wizard either.
+        app.migrate_open = false;
+        app.send();
+        assert!(
+            app.migrate_open,
+            "send() on a plain wallet must reopen migration"
+        );
+    }
+
+    #[test]
+    fn import_plain_wallet_opens_wizard_but_encrypted_import_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let usb_dir = dir.path().join("usb");
+        let legacy = Wallet::create(&usb_dir, "usb-plain", None).unwrap();
+        Wallet::create(&usb_dir, "usb-enc", Some("already-pass")).unwrap();
+
+        let mut app = test_gui_app(dir.path());
+        app.startup_complete = true;
+        app.show_settings = true;
+        app.import_path = usb_dir
+            .join("usb-plain.json")
+            .to_string_lossy()
+            .into_owned();
+        app.import_wallet();
+
+        assert!(app.migrate_open && app.startup_complete);
+        assert!(!app.show_settings, "Settings must close behind the wizard");
+        assert_eq!(app.selected.as_deref(), Some("usb-plain"));
+        assert!(app.import_path.is_empty());
+        assert!(on_disk_is_plain(&app.wallet_dir, "usb-plain"));
+
+        app.manage_password = "brand-new-pw".to_string();
+        app.manage_password_confirm = "brand-new-pw".to_string();
+        app.confirm_migration();
+        assert!(!app.migrate_open);
+
+        let imported = Wallet::load(&app.wallet_dir, "usb-plain", Some("brand-new-pw")).unwrap();
+        assert!(imported.is_encrypted());
+        assert_eq!(imported.address(), legacy.address());
+        assert_eq!(imported.secret(), legacy.secret());
+        // Import copies the backup; the external USB backup stays untouched.
+        assert!(
+            !Wallet::load(&usb_dir, "usb-plain", None)
+                .unwrap()
+                .is_encrypted()
+        );
+
+        // Importing an already-encrypted wallet keeps prior behavior (no wizard).
+        app.show_settings = true;
+        app.import_path = usb_dir.join("usb-enc.json").to_string_lossy().into_owned();
+        app.import_wallet();
+        assert!(!app.migrate_open);
+        assert!(app.show_settings);
+        assert_eq!(app.selected.as_deref(), Some("usb-enc"));
+        assert!(
+            Wallet::load(&app.wallet_dir, "usb-enc", Some("already-pass"))
+                .unwrap()
+                .is_encrypted()
+        );
+    }
+
+    #[test]
+    fn plain_wallet_reencrypt_after_passwordless_unlock_never_needs_old_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_dir = dir.path().join("wallets");
+        let legacy = Wallet::create(&wallet_dir, "legacy", None).unwrap();
+        let address = legacy.address().to_string();
+        let secret = legacy.secret().to_string();
+
+        let mut app = test_gui_app(dir.path());
+        // Unlock legacy wallet with NO password at all.
+        app.password.clear();
+        app.picker_unlock();
+        assert!(
+            app.unlocked.is_some(),
+            "plain wallet unlocks without password"
+        );
+        assert!(app.migrate_open, "migration wizard opens after unlock");
+
+        // Render the actual egui migration window headlessly to verify UI layout.
+        let ctx = egui::Context::default();
+        let mut full = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            app.migration_window(ctx);
+        });
+        full.textures_delta.clear();
+
+        // Even if the in-memory unlocked entry is gone and stale password text
+        // is present, confirm_migration reloads the plain wallet with no password.
+        app.unlocked = None;
+        app.password = "stale-wrong-password".to_string();
+        app.manage_password = "fresh-pass-123".to_string();
+        app.manage_password_confirm = "fresh-pass-123".to_string();
+        app.confirm_migration();
+        assert!(
+            !app.migrate_open,
+            "migration completed without old password"
+        );
+        let encrypted = Wallet::load(&app.wallet_dir, "legacy", Some("fresh-pass-123")).unwrap();
+        assert!(encrypted.is_encrypted());
+        assert_eq!(encrypted.address(), address);
+        assert_eq!(encrypted.secret(), secret);
+        assert_eq!(
+            app.unlocked.as_ref().map(|(_, w)| w.address()),
+            Some(address.as_str())
+        );
+
+        // Now exercise the post-unlock Settings "Encrypt wallet" path on a
+        // separate legacy plain wallet, also with stale password text present.
+        let legacy_b = Wallet::create(&app.wallet_dir, "legacy-b", None).unwrap();
+        let addr_b = legacy_b.address().to_string();
+        let secret_b = legacy_b.secret().to_string();
+        app.select_wallet("legacy-b".to_string());
+        app.lock_wallet();
+        app.password.clear();
+        app.unlock_wallet(); // passwordless unlock -> wizard opens
+        assert!(app.migrate_open && app.unlocked.is_some());
+
+        // Simulate using Settings post-unlock instead of the modal: close modal
+        // in test state, set stale password field, encrypt via set_wallet_password.
+        app.migrate_open = false;
+        app.show_settings = true;
+        app.password = "some-old-text-that-should-be-ignored".to_string();
+        app.manage_password = "settings-pass-456".to_string();
+        app.manage_password_confirm = "settings-pass-456".to_string();
+
+        // Render Settings window headlessly with plain wallet selected.
+        let mut full = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            app.settings_window(ctx);
+        });
+        full.textures_delta.clear();
+
+        app.set_wallet_password("settings-pass-456");
+        assert!(!app.migrate_open);
+        assert!(app.password.is_empty());
+        assert!(!on_disk_is_plain(&app.wallet_dir, "legacy-b"));
+        let disk_b = Wallet::load(&app.wallet_dir, "legacy-b", Some("settings-pass-456")).unwrap();
+        assert!(disk_b.is_encrypted());
+        assert_eq!(disk_b.address(), addr_b);
+        assert_eq!(disk_b.secret(), secret_b);
+
+        // Render Settings window again (now shows encrypted label branch).
+        let mut full = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            app.settings_window(ctx);
+        });
+        full.textures_delta.clear();
+
+        // Re-lock: now the NEW password unlocks it, with no migration wizard.
+        app.lock_wallet();
+        assert!(app.unlocked.is_none());
+        app.password = "settings-pass-456".to_string();
+        app.unlock_wallet();
+        assert!(app.unlocked.is_some() && !app.migrate_open);
     }
 }

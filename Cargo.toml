@@ -1,6 +1,6 @@
 [package]
 name = "savecoins"
-version = "0.7.6"
+version = "0.8.0"
 edition = "2024"
 description = "SaveCoins (SVC): a P-521/SHA-512 early-beta blockchain with Arti peer-to-peer sync"
 license = "MIT OR Apache-2.0"
@@ -73,6 +73,15 @@ ureq = "2.12"
 eframe = "0.37"
 # QR rendering for address sharing; modules are drawn directly with egui.
 qrcode = { version = "0.14", default-features = false }
+# System tray icon with a Show/Settings/Close/Quit menu. Default features use
+# AppIndicator3 (libayatana-appindicator) + GTK3 on Linux, which Cinnamon and
+# other X11 trays support natively; Windows/macOS use their native backends.
+tray-icon = "0.29"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Direct handle to the same GTK 0.19 crate tray-icon/muda already use on Linux,
+# for gtk::init() and non-blocking GLib main-context pumping of tray menus.
+gtk = "0.19"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
