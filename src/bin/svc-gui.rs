@@ -4147,12 +4147,21 @@ impl App {
             }
         }
         while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
-            if matches!(
-                event,
-                tray_icon::TrayIconEvent::Click { .. }
-                    | tray_icon::TrayIconEvent::DoubleClick { .. }
-            ) {
-                self.show_main_window(ctx);
+            match event {
+                // Only left-click raises the window. Right-click must pass
+                // through to the tray library's context menu (Windows shows it
+                // on right-click when menu_on_left_click is false); handling it
+                // here would steal focus and dismiss the menu immediately.
+                tray_icon::TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                }
+                | tray_icon::TrayIconEvent::DoubleClick {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                } => self.show_main_window(ctx),
+                _ => {}
             }
         }
 
