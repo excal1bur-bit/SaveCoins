@@ -2,7 +2,7 @@
 
 Last updated: 2026-12-23. This is a planning document, not a promise.
 
-SaveCoins is currently a **P-521/SHA-512 early beta** (`svc-v2`), with a fresh genesis,
+SaveCoins is currently a **P-521/SHA-512 beta** (`svc-v2`), with a fresh genesis,
 no premine, GUI auto-mining to a default local wallet, and token-authenticated
 local RPC. Publishing the
 protocol means making the wire format, consensus rules and reference
@@ -160,7 +160,7 @@ been an independent audit. There is nothing to speculate on yet.
 
 - Contributor/license policy, security disclosure process, frozen launch
   parameters, and a legal review of operating a coin-like network.
-- Explicit communication that early-beta coins have no value and that no launch
+- Explicit communication that beta coins have no value and that no launch
   should claim otherwise before audit.
 
 ## Release artifact verification

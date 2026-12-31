@@ -1,7 +1,7 @@
 # SaveCoins: A Tor-Native and Clearnet Experimental Cash System
 
 **Version 0.5 — 23 December 2026**<br>
-**Network:** `svc-v2` · **Protocol:** 5.0.0 (frozen, [`SPEC-v5.md`](SPEC-v5.md)) · **Status:** experimental public early-beta network
+**Network:** `svc-v2` · **Protocol:** 5.0.0 (frozen, [`SPEC-v5.md`](SPEC-v5.md)) · **Status:** experimental public beta network
 
 ## Abstract
 
@@ -601,7 +601,7 @@ quotas, bounded queues and per-connection message rate limits. These mitigate
 timestamp manipulation, record flooding and casual Sybil/Eclipse attempts, but
 peer identities are still cheap to generate: an attacker with a majority of hash
 power can reorganize recent blocks, and a well-resourced network attacker can
-still partition a small early-beta swarm. Independent adversarial review remains
+still partition a small beta swarm. Independent adversarial review remains
 a blocking requirement before real-value use.
 
 ### Economic centralization

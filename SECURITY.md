@@ -2,10 +2,10 @@
 
 ## Status
 
-SaveCoins `svc-v2` protocol 5.0.0 is an **experimental early-beta research
+SaveCoins `svc-v2` protocol 5.0.0 is an **experimental beta research
 network**. It has not had an independent cryptographic or consensus audit. Do
 not use it to store, send, or receive money you cannot afford to lose, and do
-not treat early-beta SVC as having monetary value.
+not treat beta SVC as having monetary value.
 
 ## Supported versions
 
@@ -51,7 +51,7 @@ are documented in [`docs/INCIDENT.md`](docs/INCIDENT.md).
   Keystore sealing, release artifact integrity.
 - **Out of scope at this stage:** majority-hashpower attacks, legal/regulatory
   risk, third-party Tor/Arti vulnerabilities, social engineering and device
-  compromise, and economic attacks on an unsupervised early-beta network.
+  compromise, and economic attacks on an unsupervised beta network.
 
 ## Known limitations before real-value use
 

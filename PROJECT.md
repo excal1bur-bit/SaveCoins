@@ -1,18 +1,18 @@
 # SaveCoins (SVC) — project description
 
-**Status:** P-521/SHA-512 early beta (`svc-v2`). Coins have no market value or
+**Status:** P-521/SHA-512 beta (`svc-v2`). Coins have no market value or
 backing; consensus and cryptography are unaudited. This is not a production
 launch or a Bitcoin-grade money system. Do not store real value.
 
-SaveCoins is a Rust rewrite of an old C# cryptocurrency prototype. It is a
-small, self-contained blockchain. Peers communicate over embedded Arti v3 onion
-services and a public clearnet TCP listener on `0.0.0.0:9411` (use
-`--no-clearnet` for onion-only operation). There is no external Tor process, no
-SOCKS proxy, no central tracker. A new node starts with an empty, editable
-I2P-style seed roster (`seeds.default.txt`) and needs one peer invitation via
-that file or `--bootstrap`; those hints have no authority and can be disabled.
-Nodes find each other through a signed distributed peer directory and
-gossip, then download blocks torrent-style, one block per piece.
+SaveCoins (SVC) is a small, self-contained blockchain. Peers find each
+other through a signed distributed peer directory and gossip, then download
+blocks torrent-style (one block per piece) over embedded Arti v3 onion
+services and an optional public cleartet TCP listener on `0.0.0.0:9411`
+(`--no-clearnet` for onion-only operation). There is no external Tor
+process, no SOCKS proxy, and no central tracker. A new node starts with the
+default first-contact roster in `seeds.default.txt` (the public cleartet
+endpoint plus the public Tor onion). Any seed is a hint only and has no
+authority.
 
 The whitepaper in [`docs/WHITEPAPER.md`](docs/WHITEPAPER.md) describes the
 current `svc-v2` protocol 5 network. It is published as HTML at
@@ -108,7 +108,7 @@ and backup flow is in [`docs/ANDROID.md`](docs/ANDROID.md).
 
 ## Not yet solved
 
-Early-beta consensus has no Sybil/Eclipse defense and no audited
+Beta consensus has no Sybil/Eclipse defense and no audited
 cryptography. Wallet encryption, signature
 canonicalization and token auth are local hardening, not a security audit. A
 joining node needs one peer invitation out of band.

@@ -6,12 +6,12 @@ body:
     attributes:
       value: |
         **Do not report security vulnerabilities here.** Use the private
-        advisory process in `SECURITY.md` instead. Early-beta coins have no value.
+        advisory process in `SECURITY.md` instead. Beta coins have no value.
   - type: input
     id: version
     attributes:
       label: Version / commit
-      placeholder: "0.8.1 (abc1234)"
+      placeholder: "0.8.2 (abc1234)"
     validations:
       required: true
   - type: dropdown

@@ -1,8 +1,8 @@
-# Incident response (early beta)
+# Incident response (beta)
 
 This procedure applies to the public `svc-v2` protocol 5.0.0 node
 (`node.savecoin.eu`), the project site (`www.savecoin.eu`), and released
-wallet binaries. It is an early-beta runbook, not a production SLA.
+wallet binaries. It is an beta runbook, not a production SLA.
 
 ## Roles and contacts
 

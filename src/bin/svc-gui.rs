@@ -2556,7 +2556,7 @@ impl App {
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("SaveCoins");
-            ui.label("svc-v2 · P-521/SHA-512 early beta");
+            ui.label("svc-v2 · P-521/SHA-512 beta");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if gear_button(ui) {
                     self.show_settings = true;

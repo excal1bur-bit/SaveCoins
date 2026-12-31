@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::tx::{COIN, MAX_SUPPLY, is_valid_address};
 
-/// Conservative early-beta confirmation thresholds by transferred amount.
+/// Conservative beta confirmation thresholds by transferred amount.
 /// These are defaults, not a guarantee: a merchant may require more.
 pub const SMALL_PAYMENT_UNITS: u64 = 100 * COIN;
 pub const MEDIUM_PAYMENT_UNITS: u64 = 1_000 * COIN;

@@ -5,9 +5,9 @@
 **Network identifier:** `svc-v2` (SHA-512 / P-521, no premine)
 **Reference implementation:** Rust `savecoins` 0.7.1 (`cargo test --all-targets`, `cargo run --example gen_vectors`)
 **Canonical vectors:** [`docs/v5-vectors.json`](v5-vectors.json)
-**Status:** Frozen for review and early-beta operation. Consensus-affecting changes require a new major protocol version and a new genesis; this document is immutable for v5.
+**Status:** Frozen for review and beta operation. Consensus-affecting changes require a new major protocol version and a new genesis; this document is immutable for v5.
 
-> **Value notice:** Protocol v5 has not received an independent cryptographic or consensus audit. Do not treat early-beta coins as having monetary value until the review and pilot gates in [`docs/PUBLISH.md`](PUBLISH.md) are complete.
+> **Value notice:** Protocol v5 has not received an independent cryptographic or consensus audit. Do not treat beta coins as having monetary value until the review and pilot gates in [`docs/PUBLISH.md`](PUBLISH.md) are complete.
 
 ## 1. Changelog from the retired testnet
 

@@ -1,6 +1,6 @@
-# SaveCoins (SVC) — P-521/SHA-512 early beta
+# SaveCoins (SVC) — P-521/SHA-512 beta
 
-> **Early beta, not a production launch.** Consensus and cryptography are
+> **Beta, not a production launch.** Consensus and cryptography are
 > unaudited. Coins have no value. Do not store real value.
 
 This is a complete Rust rewrite. The legacy C# sources, binaries and chain data
@@ -292,7 +292,7 @@ with `--address`.
 
 ## Known limits
 
-- Early-beta consensus: no Sybil/Eclipse protection, and an attacker with majority hash power can reorganize the chain.
+- Beta consensus: no Sybil/Eclipse protection, and an attacker with majority hash power can reorganize the chain.
 - DHT records are signed by their own node key, but identity is still only as
   strong as the onion address; record spam is bounded by store size and hop limit.
 - The bundled seed roster is only a first-contact hint. Add independent peers

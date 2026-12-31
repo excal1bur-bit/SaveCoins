@@ -56,7 +56,7 @@ TEMPLATE = """<!doctype html>
   </main>
 
   <footer class="site-footer">
-    <div class="wrap">SaveCoins · experimental public early-beta network · no value, no warranty</div>
+    <div class="wrap">SaveCoins · experimental public beta network · no value, no warranty</div>
   </footer>
 </body>
 </html>
