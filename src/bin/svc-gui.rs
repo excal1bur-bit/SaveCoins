@@ -1046,20 +1046,6 @@ impl App {
         self.next_poll = Instant::now();
     }
 
-    /// Destructive admin call: remove peers and seeds entirely.
-    fn wipe_peers(&mut self) {
-        match self.ui_call("POST", "/api/peers/wipe", None) {
-            Ok(result) => self.notify(format!(
-                "Removed {} peers and cleared seeds; P2P sync paused",
-                result.get("removed").and_then(Value::as_u64).unwrap_or(0)
-            )),
-            Err(error) => self.notify(format!(
-                "Could not wipe peers (admin token required): {error}"
-            )),
-        }
-        self.next_poll = Instant::now();
-    }
-
     fn resume_peers(&mut self) {
         match self.ui_call("POST", "/api/peers/resume", None) {
             Ok(_) => self.notify("P2P sync resumed"),

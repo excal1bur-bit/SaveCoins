@@ -553,8 +553,7 @@ fn route(
                 .unwrap_or(0),
             "paused": context.peers_paused.load(Ordering::Relaxed),
         })),
-        ("POST", "/api/peers/clear") => pause_peers(context, false),
-        ("POST", "/api/peers/wipe") => pause_peers(context, true),
+        ("POST", "/api/peers/clear") => pause_peers(context),
         ("POST", "/api/peers/resume") => resume_peers(context),
         ("GET", "/api/identity") => identity_json(context),
 
@@ -1023,41 +1022,23 @@ fn add_peer(context: &RpcContext, body: &[u8]) -> Result<Value> {
 }
 
 /// Pause P2P sync without destroying the peer roster or seeds, so `resume`
-/// immediately reconnects and catches up. With `wipe = true` (the separate
-/// token-only `POST /api/peers/wipe`), also removes peers and seed files.
-/// Token-only even when `--public-api` is enabled.
-fn pause_peers(context: &RpcContext, wipe: bool) -> Result<Value> {
-    // Persist the pause marker first: an I/O failure can leave the node
-    // paused, never wiped-and-still-synced.
+/// immediately reconnects and catches up. The peer roster can no longer be
+/// wiped over RPC: destructive resets require filesystem access to the data
+/// directory. Token-only even when `--public-api` is enabled.
+fn pause_peers(context: &RpcContext) -> Result<Value> {
+    // Persist the pause marker first so a restart keeps the paused state.
     if let Some(path) = &context.peers_paused_path {
         let temporary = path.with_extension("paused.tmp");
         fs::write(&temporary, "paused\n")?;
         fs::rename(&temporary, path)?;
     }
     context.peers_paused.store(true, Ordering::Relaxed);
-    let removed = if wipe {
-        let removed = context.peers.lock().unwrap().clear();
-        for path in [&context.seeds_path, &context.default_seeds_path]
-            .into_iter()
-            .flatten()
-        {
-            fs::write(path, "# Peer list cleared; P2P sync paused by admin.\n")?;
-        }
-        removed
-    } else {
-        0
-    };
     let peers = context.peers.lock().unwrap().len();
     Ok(json!({
         "ok": true,
-        "removed": removed,
         "peers": peers,
         "paused": true,
-        "message": if wipe {
-            "all peers removed; P2P sync paused (use POST /api/peers/resume to re-enable)"
-        } else {
-            "P2P sync paused; peer roster and seeds preserved (use POST /api/peers/resume to reconnect)"
-        }
+        "message": "P2P sync paused; peer roster and seeds preserved (use POST /api/peers/resume to reconnect)"
     }))
 }
 
@@ -1116,8 +1097,7 @@ fn help_json() -> Value {
             "GET /api/activity?address=svc1…,svc1…",
             "POST /api/fee (transaction fields; returns the automatic size-based fee)",
             "POST /api/tx", "POST /api/block", "POST /api/peers {\"endpoint\":\"onion:80 | host:port\"}",
-            "POST /api/peers/clear (non-destructive P2P pause)", "POST /api/peers/resume",
-            "POST /api/peers/wipe (destructive peer/seed removal)"
+            "POST /api/peers/clear (non-destructive P2P pause)", "POST /api/peers/resume"
         ],
         "public_api": "SPV header/proof/checkpoint reads are always public. With --public-api: GET manifest/block/balance/activity/help/template and POST fee/tx/block work without a token; node-control endpoints still require it."
     })
