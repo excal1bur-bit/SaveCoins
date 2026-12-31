@@ -9,9 +9,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -128,8 +127,7 @@ struct App {
     clearnet_bind: Option<String>,
     clearnet_port: u16,
     no_clearnet: bool,
-    node_child: Option<Child>,
-    node_pid: Option<u32>,
+    node_child: Option<EmbeddedNode>,
     auto_node: bool,
     next_start: Instant,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -452,16 +450,67 @@ fn gui_clearnet_disabled(
     no_clearnet || (clearnet.is_none() && clearnet_bind.is_none())
 }
 
-/// Copy an auto-started node's output to both its log file and the GUI's own
-/// terminal, so `./svc-gui` shows the same startup lines as `./svc-node`.
-fn mirror_node_output<R: Read + Send + 'static>(stream: R, log: Arc<Mutex<File>>, is_stderr: bool) {
-    for line in BufReader::new(stream).lines().map_while(Result::ok) {
-        let _ = writeln!(log.lock().unwrap(), "{line}");
-        if is_stderr {
-            eprintln!("{line}");
+/// Handle to the node running **in-process** inside the GUI (the same native
+/// `service::run_with_shutdown` core used by the Android library), replacing
+/// the old external `svc-node[.exe]` child on Windows and Linux.
+struct EmbeddedNode {
+    runtime: Option<tokio::runtime::Runtime>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    exited: Arc<AtomicBool>,
+    error: Arc<Mutex<Option<String>>>,
+}
+
+impl EmbeddedNode {
+    /// If the node task ended, return its error message.
+    fn poll_exit(&self) -> Option<String> {
+        if self.exited.load(Ordering::Relaxed) {
+            Some(
+                self.error
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| "node stopped".to_string()),
+            )
         } else {
-            println!("{line}");
+            None
         }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_secs(3));
+        }
+    }
+}
+
+impl Drop for EmbeddedNode {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Route in-process node/GUI tracing events into the same `gui-node.log` the
+/// in-app log viewer tails. Best effort: a subscriber may already be set.
+fn init_node_file_logging(log_path: &Path) {
+    if let Ok(file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
+        use tracing_subscriber::prelude::*;
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("savecoins=info"));
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(file),
+            )
+            .try_init();
     }
 }
 
@@ -512,92 +561,89 @@ fn ensure_node(
     token: &str,
     bootstrap: &str,
     data_dir: &PathBuf,
-    node_bin: &PathBuf,
+    _node_bin: &PathBuf,
     clearnet: &ClearnetLaunch<'_>,
-) -> Result<Option<Child>> {
+) -> Result<Option<EmbeddedNode>> {
     if compatible_local_node(rpc, token) {
         return Ok(None);
     }
     let bind = local_rpc_bind(rpc)?;
     fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
     let log_path = data_dir.join("gui-node.log");
-    let log = Arc::new(Mutex::new(
-        File::create(&log_path).with_context(|| format!("creating {}", log_path.display()))?,
-    ));
-    let mut command = Command::new(node_bin);
-    command
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("--rpc")
-        .arg(&bind)
-        .arg("--rpc-token")
-        .arg(token);
-    for endpoint in bootstrap.split(|c: char| c == ',' || c.is_whitespace()) {
-        let endpoint = endpoint.trim();
-        if !endpoint.is_empty() {
-            command.arg("--bootstrap").arg(endpoint);
-        }
-    }
-    if let Some(endpoint) = clearnet.endpoint {
-        command.arg("--clearnet").arg(endpoint);
-    }
-    if let Some(bind) = clearnet.bind {
-        command.arg("--clearnet-bind").arg(bind);
-    }
-    command
-        .arg("--clearnet-port")
-        .arg(clearnet.port.to_string());
-    if clearnet.disabled {
-        command.arg("--no-clearnet");
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // Prevent the embedded `svc-node` child from allocating a visible
-    // conhost console window on Windows.
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = command.spawn().with_context(|| {
-        format!(
-            "starting {} (see {})",
-            node_bin.display(),
-            log_path.display()
-        )
-    })?;
-    if let Some(stdout) = child.stdout.take() {
-        let log = log.clone();
-        thread::spawn(move || mirror_node_output(stdout, log, false));
-    }
-    if let Some(stderr) = child.stderr.take() {
-        let log = log.clone();
-        thread::spawn(move || mirror_node_output(stderr, log, true));
-    }
+    init_node_file_logging(&log_path);
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let bootstrap_endpoints: Vec<String> = bootstrap
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let config = savecoins::node::service::NodeConfig {
+        data_dir: data_dir.clone(),
+        rpc: bind,
+        onion_port: 80,
+        rpc_token: Some(token.to_string()),
+        clearnet: clearnet.endpoint.map(str::to_string),
+        clearnet_bind: clearnet.bind.map(str::to_string),
+        clearnet_port: clearnet.port,
+        no_clearnet: clearnet.disabled,
+        nickname: "savecoins".to_string(),
+        bootstrap: bootstrap_endpoints,
+        no_default_seeds: false,
+        max_peers: 24,
+        miner_address: None,
+        no_tor: false,
+        public_api: false,
+    };
+
+    // Run the node natively in this GUI process (no external binary, no
+    // console window on Windows). The runtime owns all node tasks.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("svc-node")
+        .build()
+        .context("creating in-process node runtime")?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let exited = Arc::new(AtomicBool::new(false));
+    let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let task_exited = exited.clone();
+    let task_error = error.clone();
+    runtime.spawn(async move {
+        let result = savecoins::node::service::run_with_shutdown(config, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+        if let Err(e) = result {
+            *task_error.lock().unwrap() = Some(format!("{e:#}"));
+        }
+        task_exited.store(true, Ordering::Relaxed);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if compatible_local_node(rpc, token) {
-            return Ok(Some(child));
+            return Ok(Some(EmbeddedNode {
+                runtime: Some(runtime),
+                shutdown: Some(shutdown_tx),
+                exited,
+                error,
+            }));
         }
-        if let Some(status) = child.try_wait()? {
-            bail!("node exited with {status}; see {}", log_path.display());
+        if exited.load(Ordering::Relaxed) {
+            let message = error.lock().unwrap().clone().unwrap_or_default();
+            bail!("in-process node exited: {message}");
         }
         thread::sleep(Duration::from_millis(250));
     }
-    let _ = child.kill();
-    let _ = child.wait();
     bail!(
-        "node did not open RPC at {rpc} within 30s; see {}",
+        "in-process node did not open RPC at {rpc} within 60s; see {}",
         log_path.display()
     );
 }
 
 impl App {
-    fn new(args: GuiArgs, token: String, node_child: Option<Child>) -> Self {
+    fn new(args: GuiArgs, token: String, node_child: Option<EmbeddedNode>) -> Self {
         let local_node = is_local_node(&args.node);
         let auto_node = !args.no_auto_node && local_node;
         // Auto-mining is only enabled for local nodes by default. Mining a
@@ -624,11 +670,12 @@ impl App {
         } else {
             wallets.first().cloned()
         };
-        let pid = node_child.as_ref().map(|child| child.id());
-        let mut notice = match pid {
-            Some(pid) => format!("Started local node (pid {pid}); connecting to {rpc}"),
-            None if local_node => format!("Connecting to running node at {rpc}"),
-            None => format!("Connecting to remote node at {rpc} (local node not started)"),
+        let mut notice = if node_child.is_some() {
+            format!("Started in-process local node; connecting to {rpc}")
+        } else if local_node {
+            format!("Connecting to running node at {rpc}")
+        } else {
+            format!("Connecting to remote node at {rpc} (local node not started)")
         };
         if let Some(wallet) = &created_wallet {
             notice = format!(
@@ -652,7 +699,6 @@ impl App {
             clearnet_port,
             no_clearnet,
             node_child,
-            node_pid: pid,
             auto_node,
             next_start: Instant::now() + Duration::from_secs(10),
             snapshot: Arc::new(Mutex::new(Snapshot::default())),
@@ -729,9 +775,8 @@ impl App {
             &self.node_bin,
             &launch,
         ) {
-            Ok(child) => {
-                self.node_pid = child.as_ref().map(|child| child.id());
-                self.node_child = child;
+            Ok(node) => {
+                self.node_child = node;
                 self.notify(format!("Local node started and connected to {}", self.rpc));
             }
             Err(error) => self.notify(format!("Could not start node: {error}")),
@@ -1962,10 +2007,9 @@ fn short(value: &str, length: usize) -> String {
 
 impl Drop for App {
     fn drop(&mut self) {
-        if let Some(mut child) = self.node_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-            self.node_pid = None;
+        // Gracefully signal the in-process node and stop its runtime.
+        if let Some(mut node) = self.node_child.take() {
+            node.shutdown();
         }
     }
 }
@@ -2018,13 +2062,12 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_theme(ctx);
         self.poll();
-        // Reap an exited child so auto-restart can replace it cleanly.
-        if let Some(child) = self.node_child.as_mut()
-            && let Some(status) = child.try_wait().ok().flatten()
+        // Detect an in-process node task that ended so auto-restart can replace it.
+        if let Some(node) = self.node_child.as_mut()
+            && let Some(error) = node.poll_exit()
         {
-            tracing::warn!("auto-started node exited ({status})");
+            tracing::warn!("in-process node exited: {error}");
             self.node_child = None;
-            self.node_pid = None;
             self.next_start = Instant::now() + Duration::from_secs(5);
         }
         if self.auto_node
@@ -2165,8 +2208,8 @@ impl App {
         });
         ui.separator();
         ui.heading("Node endpoints / log");
-        if let Some(pid) = self.node_pid {
-            ui.label(format!("Local node running as pid {pid}"));
+        if self.node_child.is_some() {
+            ui.label("Local node running in-process (native Rust)");
         }
         if let Some(identity) = &snapshot.identity {
             let onion = field(identity, "endpoint");
@@ -2218,9 +2261,9 @@ impl App {
             ui.label("Identity unavailable");
         }
         ui.separator();
-        if self.node_pid.is_some() {
+        if self.node_child.is_some() {
             ui.horizontal(|ui| {
-                ui.strong("Auto-started node log");
+                ui.strong("In-process node log");
                 if ui.button("Copy tail").clicked() {
                     ui.ctx().copy_text(snapshot.log.clone().unwrap_or_default());
                 }
