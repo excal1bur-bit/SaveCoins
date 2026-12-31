@@ -132,3 +132,30 @@ document.addEventListener('click', async (event) => {
     button.classList.remove('copied');
   }, 2200);
 });
+
+// Resolve the three platform download cards to the newest published release
+// (the project ships prereleases, so /releases/latest is not reliable).
+(function setupDownloads() {
+  const cards = Array.from(document.querySelectorAll('[data-asset]'));
+  if (!cards.length) return;
+  const versionEl = document.getElementById('download-version');
+  const ASSET_MATCH = {
+    linux: (n) => n.startsWith('savecoins-linux') && n.endsWith('.tar.gz'),
+    windows: (n) => n.startsWith('savecoins-windows') && n.endsWith('.zip'),
+    android: (n) => n === 'app-release.apk',
+  };
+  fetch('https://api.github.com/repos/excal1bur-bit/SaveCoins/releases?per_page=10',
+        { headers: { Accept: 'application/vnd.github+json' } })
+    .then((r) => (r.ok ? r.json() : Promise.reject(new Error('release lookup failed'))))
+    .then((releases) => {
+      const release = (releases || []).find((r) => !r.draft);
+      if (!release) return;
+      if (versionEl) versionEl.textContent = release.tag_name;
+      for (const card of cards) {
+        const match = ASSET_MATCH[card.dataset.asset];
+        const asset = (release.assets || []).find((a) => match(a.name));
+        if (asset) card.href = asset.browser_download_url;
+      }
+    })
+    .catch(() => { /* keep the releases-page fallback hrefs */ });
+})();

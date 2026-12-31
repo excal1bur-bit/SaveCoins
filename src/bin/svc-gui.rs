@@ -1973,9 +1973,7 @@ impl Drop for App {
 /// Gold-on-black theme matching the SaveCoins coin icon, applied to every
 /// egui window so the desktop GUI looks like the Android app and website.
 fn apply_theme(ctx: &egui::Context) {
-    const GOLD: egui::Color32 = egui::Color32::from_rgb(245, 197, 66);
     const GOLD_HI: egui::Color32 = egui::Color32::from_rgb(255, 220, 120);
-    const INK: egui::Color32 = egui::Color32::from_rgb(24, 17, 5);
     const CREAM: egui::Color32 = egui::Color32::from_rgb(246, 240, 226);
     const DIM: egui::Color32 = egui::Color32::from_rgb(183, 167, 138);
 
@@ -1988,7 +1986,7 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.faint_bg_color = egui::Color32::from_rgb(28, 23, 14);
     visuals.code_bg_color = egui::Color32::from_rgb(16, 13, 7);
     visuals.override_text_color = Some(CREAM);
-    visuals.hyperlink_color = GOLD;
+    visuals.hyperlink_color = GOLD_HI;
     visuals.selection.bg_fill = egui::Color32::from_rgb(110, 82, 21);
     visuals.selection.stroke.color = GOLD_HI;
     visuals.widgets.noninteractive.bg_fill = visuals.panel_fill;
@@ -2000,9 +1998,13 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(61, 47, 20);
     visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
     visuals.widgets.hovered.fg_stroke.color = GOLD_HI;
-    visuals.widgets.active.bg_fill = GOLD;
-    visuals.widgets.active.weak_bg_fill = GOLD;
-    visuals.widgets.active.fg_stroke.color = INK;
+    // Keep active surfaces dark-gold so the bright active/strong text has
+    // contrast. egui derives ALL `strong()` label colors from
+    // `widgets.active.fg_stroke`, so this must stay light (the old ink color
+    // made every bold chain value invisible on the dark panels).
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(94, 70, 18);
+    visuals.widgets.active.weak_bg_fill = visuals.widgets.active.bg_fill;
+    visuals.widgets.active.fg_stroke.color = GOLD_HI;
     visuals.widgets.noninteractive.corner_radius = 8.0.into();
     visuals.widgets.inactive.corner_radius = 8.0.into();
     visuals.widgets.hovered.corner_radius = 8.0.into();
@@ -2050,7 +2052,20 @@ impl eframe::App for App {
                 ui.label("svc-v2 · P-521/SHA-512 early beta");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     for (index, tab) in TABS.iter().enumerate() {
-                        if ui.selectable_label(self.tab == index, *tab).clicked() {
+                        let selected = self.tab == index;
+                        let label = egui::RichText::new(*tab).color(if selected {
+                            egui::Color32::from_rgb(24, 17, 5)
+                        } else {
+                            egui::Color32::from_rgb(246, 240, 226)
+                        });
+                        let tab_button = egui::Button::new(label)
+                            .fill(if selected {
+                                egui::Color32::from_rgb(245, 197, 66)
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .stroke(egui::Stroke::new(0.0, egui::Color32::TRANSPARENT));
+                        if ui.add(tab_button).clicked() {
                             self.tab = index;
                         }
                     }

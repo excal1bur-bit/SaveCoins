@@ -5267,7 +5267,7 @@ dependencies = [
 
 [[package]]
 name = "savecoins"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "aes-gcm",
  "anyhow",
