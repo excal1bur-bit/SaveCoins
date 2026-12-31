@@ -72,6 +72,9 @@ public final class MainActivity extends FragmentActivity {
     private String nodeToken = "";
     private long balanceUnits = 0;
     private long nextNonce = 0;
+    private static final long LOCK_AFTER_MS = 5 * 60_000L;
+    private long backgroundedAtMs = 0L;
+    private final Runnable autoLockRunnable = this::lockWallet;
     private boolean balanceLoaded = false;
     private String watchAddress = "";
     private String watchPublicKey = "";
@@ -182,11 +185,61 @@ public final class MainActivity extends FragmentActivity {
         nextNonce = 0;
         updateWalletUi();
         refreshAll();
+        armAutoLock();
+    }
+
+    /** Lock the signing wallet while leaving the embedded node/service running. */
+    private void lockWallet() {
+        if (wallet == null) {
+            return;
+        }
+        wallet = null;
+        balanceLoaded = false;
+        balanceUnits = 0;
+        main.removeCallbacks(autoLockRunnable);
+        updateWalletUi();
+        toast("Wallet locked");
+        promptUnlock();
+    }
+
+    private void armAutoLock() {
+        main.removeCallbacks(autoLockRunnable);
+        main.postDelayed(autoLockRunnable, LOCK_AFTER_MS);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent event) {
+        // Any interaction while unlocked restarts the 5-minute idle lock timer.
+        if (wallet != null) {
+            armAutoLock();
+        }
+        return super.dispatchTouchEvent(event);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (wallet != null) {
+            if (backgroundedAtMs > 0
+                    && System.currentTimeMillis() - backgroundedAtMs >= LOCK_AFTER_MS) {
+                lockWallet();
+            } else {
+                armAutoLock();
+            }
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        backgroundedAtMs = System.currentTimeMillis();
+        main.removeCallbacks(autoLockRunnable);
     }
 
     @Override
     protected void onDestroy() {
         main.removeCallbacks(autoRefresh);
+        main.removeCallbacks(autoLockRunnable);
         // Do NOT stop MiningEngine here: the foreground node service keeps the
         // process alive and background mining continues after the UI closes.
         MiningEngine.get().setListener(null);
@@ -202,6 +255,17 @@ public final class MainActivity extends FragmentActivity {
         walletName = findViewById(R.id.walletName);
         walletAddress = findViewById(R.id.walletAddress);
         walletBalance = findViewById(R.id.walletBalance);
+        walletBalance.setOnClickListener(v -> {
+            if (wallet == null && store.isV2Encrypted()) {
+                promptUnlock();
+                return;
+            }
+            String amount = balanceLoaded
+                    ? SvcWallet.formatUnits(balanceUnits) + " SVC"
+                    : walletBalance.getText().toString();
+            copyText("SVC balance", amount);
+            toast("Balance copied");
+        });
         walletNonce = findViewById(R.id.walletNonce);
         activityText = findViewById(R.id.activityText);
         logText = findViewById(R.id.logText);
@@ -542,16 +606,33 @@ public final class MainActivity extends FragmentActivity {
                 .show();
     }
 
-    /** Launch gate for a password/biometric encrypted wallet. */
+    // Biometric-first unlock; the app password is only offered as a fallback
+    // after repeated failed biometric attempts (or when biometrics are unusable).
+    private int biometricFailures = 0;
+    private static final int PASSWORD_AFTER_FAILURES = 3;
+
+    /** Launch gate for an encrypted wallet: biometrics by default. */
     private void promptUnlock() {
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Unlock wallet")
-                .setMessage("Authenticate with fingerprint / device credential, or enter your password.")
+        biometricFailures = 0;
+        startBiometricUnlock();
+    }
+
+    /** Shown when the biometric prompt is dismissed without success. */
+    private void showUnlockRetryDialog() {
+        boolean allowPassword = biometricFailures >= PASSWORD_AFTER_FAILURES;
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("Wallet locked")
+                .setMessage(allowPassword
+                        ? "Biometric verification failed repeatedly. You can retry or use your password."
+                        : "Verify your fingerprint to continue.")
                 .setCancelable(false)
-                .setPositiveButton("Password", (d, w) -> showPasswordUnlockDialog())
-                .setNegativeButton("Biometrics", (d, w) -> startBiometricUnlock())
-                .create();
-        dialog.show();
+                .setPositiveButton("Try fingerprint", (d, w) -> startBiometricUnlock());
+        if (allowPassword) {
+            builder.setNegativeButton("Use password", (d, w) -> showPasswordUnlockDialog());
+        } else {
+            builder.setNegativeButton("Cancel", null);
+        }
+        builder.show();
     }
 
     private void showPasswordUnlockDialog() {
@@ -585,14 +666,18 @@ public final class MainActivity extends FragmentActivity {
 
     private void startBiometricUnlock() {
         try {
-            int authenticators = androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG;
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                authenticators |= androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL;
-            }
+            // App-level biometric gate. The Keystore DEK key itself does not
+            // require per-use auth, so a plain BIOMETRIC_STRONG prompt is enough
+            // and works consistently across API 26-35. The app password is the
+            // explicit fallback after repeated failures.
+            int authenticators =
+                    androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG;
             androidx.biometric.BiometricManager manager =
                     androidx.biometric.BiometricManager.from(this);
             if (manager.canAuthenticate(authenticators)
                     != androidx.biometric.BiometricManager.BIOMETRIC_SUCCESS) {
+                // No enrolled biometric / hardware unavailable: password is the
+                // only usable factor on this device.
                 showPasswordUnlockDialog();
                 return;
             }
@@ -607,6 +692,7 @@ public final class MainActivity extends FragmentActivity {
                                 try {
                                     SvcWallet unlocked = store.unlockWithBiometric();
                                     main.post(() -> {
+                                        biometricFailures = 0;
                                         onWalletUnlocked(unlocked);
                                         toast("Wallet unlocked.");
                                     });
@@ -621,20 +707,40 @@ public final class MainActivity extends FragmentActivity {
                         }
 
                         @Override
+                        public void onAuthenticationFailed() {
+                            biometricFailures++;
+                            if (biometricFailures == PASSWORD_AFTER_FAILURES) {
+                                toast("Too many attempts — password unlock is now available");
+                            }
+                        }
+
+                        @Override
                         public void onAuthenticationError(int errorCode, CharSequence errString) {
-                            if (errorCode != androidx.biometric.BiometricPrompt.ERROR_USER_CANCELED
-                                    && errorCode != androidx.biometric.BiometricPrompt.ERROR_NEGATIVE_BUTTON
-                                    && errorCode != androidx.biometric.BiometricPrompt.ERROR_CANCELED) {
+                            boolean lockout =
+                                    errorCode == androidx.biometric.BiometricPrompt.ERROR_LOCKOUT
+                                    || errorCode == androidx.biometric.BiometricPrompt.ERROR_LOCKOUT_PERMANENT;
+                            boolean dismissed =
+                                    errorCode == androidx.biometric.BiometricPrompt.ERROR_USER_CANCELED
+                                    || errorCode == androidx.biometric.BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                                    || errorCode == androidx.biometric.BiometricPrompt.ERROR_CANCELED;
+                            if (lockout || biometricFailures >= PASSWORD_AFTER_FAILURES) {
+                                showPasswordUnlockDialog();
+                            } else if (dismissed) {
+                                showUnlockRetryDialog();
+                            } else {
                                 toast(String.valueOf(errString));
+                                showUnlockRetryDialog();
                             }
                         }
                     });
-            androidx.biometric.BiometricPrompt.PromptInfo.Builder info =
+            androidx.biometric.BiometricPrompt.PromptInfo info =
                     new androidx.biometric.BiometricPrompt.PromptInfo.Builder()
                             .setTitle("Unlock SaveCoins")
-                            .setSubtitle("Confirm with fingerprint or device credential")
-                            .setAllowedAuthenticators(authenticators);
-            prompt.authenticate(info.build());
+                            .setSubtitle("Verify your fingerprint")
+                            .setNegativeButtonText("Cancel")
+                            .setAllowedAuthenticators(authenticators)
+                            .build();
+            prompt.authenticate(info);
         } catch (Exception error) {
             log("biometric setup: " + error.getMessage());
             showPasswordUnlockDialog();

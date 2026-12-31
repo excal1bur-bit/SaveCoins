@@ -1718,9 +1718,20 @@ impl App {
                             *notice.lock().unwrap() =
                                 "Auto-mine: tip advanced, retrying…".to_string();
                             failure_sleep = Duration::from_secs(1);
+                        } else if text.contains("all RPC endpoints failed")
+                            || text.contains("cannot reach node")
+                            || text.contains("timed out")
+                            || text.contains("connection")
+                        {
+                            // The in-process node is briefly busy or still
+                            // starting; keep a steady short retry instead of
+                            // surfacing a scary permanent pause.
+                            *notice.lock().unwrap() =
+                                "Auto-mine waiting for local node…".to_string();
+                            failure_sleep = Duration::from_secs(5);
                         } else {
                             *notice.lock().unwrap() = format!("Auto-mine paused: {error}");
-                            failure_sleep = (failure_sleep * 2).min(Duration::from_secs(60));
+                            failure_sleep = (failure_sleep * 2).min(Duration::from_secs(15));
                         }
                     }
                 }
