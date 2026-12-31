@@ -2529,11 +2529,14 @@ impl eframe::App for App {
             self.start_node();
         }
         // 0.8.0: never auto-mine before the user has unlocked/created a wallet,
-        // even if the persisted opt-in is on.
+        // even if the persisted opt-in is on. Gate on node reachability
+        // (status present) rather than error.is_none(): transient balance/
+        // activity/explore sync errors are reported but must not block mining.
+        let node_reachable = self.snapshot.lock().unwrap().status.is_some();
         if self.auto_mine
             && self.startup_complete
             && self.unlocked.is_some()
-            && self.snapshot.lock().unwrap().error.is_none()
+            && node_reachable
             && !self.auto_mine_started.load(Ordering::Relaxed)
             && Instant::now() >= self.next_auto_mine
         {
