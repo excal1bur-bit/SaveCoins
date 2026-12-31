@@ -603,21 +603,21 @@ public final class MainActivity extends FragmentActivity {
                         @Override
                         public void onAuthenticationSucceeded(
                                 androidx.biometric.BiometricPrompt.AuthenticationResult result) {
-                            try {
-                                androidx.biometric.BiometricPrompt.CryptoObject crypto =
-                                        result.getCryptoObject();
-                                if (crypto == null || crypto.getCipher() == null) {
-                                    throw new IllegalStateException("missing crypto object");
+                            executor.execute(() -> {
+                                try {
+                                    SvcWallet unlocked = store.unlockWithBiometric();
+                                    main.post(() -> {
+                                        onWalletUnlocked(unlocked);
+                                        toast("Wallet unlocked.");
+                                    });
+                                } catch (Exception error) {
+                                    main.post(() -> {
+                                        toast("Could not unlock with biometrics");
+                                        log("biometric unlock: " + error.getMessage());
+                                        showPasswordUnlockDialog();
+                                    });
                                 }
-                                SvcWallet unlocked =
-                                        store.unlockWithBiometricCipher(crypto.getCipher());
-                                onWalletUnlocked(unlocked);
-                                toast("Wallet unlocked.");
-                            } catch (Exception error) {
-                                toast("Could not unlock with biometrics");
-                                log("biometric unlock: " + error.getMessage());
-                                showPasswordUnlockDialog();
-                            }
+                            });
                         }
 
                         @Override
@@ -634,9 +634,7 @@ public final class MainActivity extends FragmentActivity {
                             .setTitle("Unlock SaveCoins")
                             .setSubtitle("Confirm with fingerprint or device credential")
                             .setAllowedAuthenticators(authenticators);
-            prompt.authenticate(info.build(),
-                    new androidx.biometric.BiometricPrompt.CryptoObject(
-                            store.biometricDecryptCipher()));
+            prompt.authenticate(info.build());
         } catch (Exception error) {
             log("biometric setup: " + error.getMessage());
             showPasswordUnlockDialog();

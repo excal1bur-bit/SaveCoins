@@ -158,19 +158,17 @@ public final class WalletStore {
         return loadWithDek(dek);
     }
 
-    /** Cipher that must be passed to a BiometricPrompt CryptoObject. */
-    public Cipher biometricDecryptCipher() throws Exception {
-        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.DECRYPT_MODE, biometricKey(),
-                new GCMParameterSpec(128, Base64.decode(
-                        prefs.getString(KEY_DEK_BIO_IV, ""), Base64.NO_WRAP)));
-        return cipher;
-    }
-
-    /** Complete biometric unlock after the prompt authenticates the cipher. */
-    public SvcWallet unlockWithBiometricCipher(Cipher authenticatedCipher) throws Exception {
-        byte[] dek = authenticatedCipher.doFinal(
-                Base64.decode(prefs.getString(KEY_DEK_BIO, ""), Base64.NO_WRAP));
+    /**
+     * Unlock after the app-level BiometricPrompt succeeds. The Keystore key is
+     * hardware-backed and non-exportable; the prompt itself is the user-auth
+     * gate, which keeps DEK wrapping usable at wallet-creation time (an
+     * auth-required key would reject the unauthenticated ENCRYPT operation).
+     */
+    public SvcWallet unlockWithBiometric() throws Exception {
+        byte[] dek = aesGcmDecrypt(
+                biometricKey(),
+                prefs.getString(KEY_DEK_BIO, ""),
+                prefs.getString(KEY_DEK_BIO_IV, ""));
         return loadWithDek(dek);
     }
 
@@ -464,28 +462,24 @@ public final class WalletStore {
     }
 
     private SecretKey biometricKey() throws Exception {
+        // Hardware-backed, non-exportable AES key. User authentication is enforced
+        // by the app's BiometricPrompt before this key unwraps the DEK; requiring
+        // Keystore-level per-use auth here would also gate the ENCRYPT wrap at
+        // wallet-creation time (when no authenticated Cipher exists) and break
+        // create/import/migration.
         KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
         keyStore.load(null);
         if (!keyStore.containsAlias(KEY_BIO_ALIAS)) {
             KeyGenerator generator = KeyGenerator.getInstance(
                     KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-            KeyGenParameterSpec.Builder builder = new KeyGenParameterSpec.Builder(
+            generator.init(new KeyGenParameterSpec.Builder(
                     KEY_BIO_ALIAS,
                     KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
                     .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                     .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                     .setKeySize(256)
                     .setRandomizedEncryptionRequired(true)
-                    .setUserAuthenticationRequired(true);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                builder.setUserAuthenticationParameters(0,
-                        KeyProperties.AUTH_BIOMETRIC_STRONG
-                                | KeyProperties.AUTH_DEVICE_CREDENTIAL);
-            } else {
-                // Per-use authentication via BiometricPrompt CryptoObject on API 26-29.
-                builder.setUserAuthenticationValidityDurationSeconds(-1);
-            }
-            generator.init(builder.build());
+                    .build());
             generator.generateKey();
         }
         KeyStore.SecretKeyEntry entry =
