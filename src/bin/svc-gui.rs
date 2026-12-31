@@ -5,6 +5,9 @@
 //! JSON. Password-encrypted wallets are decrypted only in memory for the current
 //! session. Mining can be started and stopped without leaving the window.
 
+// Launch as a GUI application on Windows: no conhost console window behind it.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -551,6 +554,14 @@ fn ensure_node(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Prevent the embedded `svc-node` child from allocating a visible
+    // conhost console window on Windows.
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = command.spawn().with_context(|| {
         format!(
             "starting {} (see {})",
@@ -1959,8 +1970,51 @@ impl Drop for App {
     }
 }
 
+/// Gold-on-black theme matching the SaveCoins coin icon, applied to every
+/// egui window so the desktop GUI looks like the Android app and website.
+fn apply_theme(ctx: &egui::Context) {
+    const GOLD: egui::Color32 = egui::Color32::from_rgb(245, 197, 66);
+    const GOLD_HI: egui::Color32 = egui::Color32::from_rgb(255, 220, 120);
+    const INK: egui::Color32 = egui::Color32::from_rgb(24, 17, 5);
+    const CREAM: egui::Color32 = egui::Color32::from_rgb(246, 240, 226);
+    const DIM: egui::Color32 = egui::Color32::from_rgb(183, 167, 138);
+
+    let theme = ctx.theme();
+    let mut style = (*ctx.style_of(theme)).clone();
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = egui::Color32::from_rgb(20, 17, 11);
+    visuals.window_fill = egui::Color32::from_rgb(10, 8, 6);
+    visuals.extreme_bg_color = egui::Color32::from_rgb(8, 6, 4);
+    visuals.faint_bg_color = egui::Color32::from_rgb(28, 23, 14);
+    visuals.code_bg_color = egui::Color32::from_rgb(16, 13, 7);
+    visuals.override_text_color = Some(CREAM);
+    visuals.hyperlink_color = GOLD;
+    visuals.selection.bg_fill = egui::Color32::from_rgb(110, 82, 21);
+    visuals.selection.stroke.color = GOLD_HI;
+    visuals.widgets.noninteractive.bg_fill = visuals.panel_fill;
+    visuals.widgets.noninteractive.weak_bg_fill = visuals.panel_fill;
+    visuals.widgets.noninteractive.fg_stroke.color = DIM;
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(38, 30, 16);
+    visuals.widgets.inactive.weak_bg_fill = visuals.widgets.inactive.bg_fill;
+    visuals.widgets.inactive.fg_stroke.color = CREAM;
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(61, 47, 20);
+    visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
+    visuals.widgets.hovered.fg_stroke.color = GOLD_HI;
+    visuals.widgets.active.bg_fill = GOLD;
+    visuals.widgets.active.weak_bg_fill = GOLD;
+    visuals.widgets.active.fg_stroke.color = INK;
+    visuals.widgets.noninteractive.corner_radius = 8.0.into();
+    visuals.widgets.inactive.corner_radius = 8.0.into();
+    visuals.widgets.hovered.corner_radius = 8.0.into();
+    visuals.widgets.active.corner_radius = 8.0.into();
+    style.visuals = visuals;
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    ctx.set_style_of(theme, style);
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        apply_theme(ctx);
         self.poll();
         // Reap an exited child so auto-restart can replace it cleanly.
         if let Some(child) = self.node_child.as_mut()
@@ -2012,7 +2066,7 @@ impl eframe::App for App {
             });
             let notice = self.notice.lock().unwrap().clone();
             if !notice.is_empty() {
-                ui.colored_label(egui::Color32::from_rgb(120, 220, 150), notice);
+                ui.colored_label(egui::Color32::from_rgb(245, 197, 66), notice);
             }
 
             let snapshot = self.snapshot.lock().unwrap().clone();
@@ -2025,7 +2079,7 @@ impl eframe::App for App {
                     format!("SPV {status} · header {height}")
                 };
                 let color = if status == "verified" {
-                    egui::Color32::from_rgb(120, 220, 150)
+                    egui::Color32::from_rgb(245, 197, 66)
                 } else {
                     egui::Color32::YELLOW
                 };
@@ -2384,14 +2438,17 @@ impl App {
                 "unencrypted"
             });
             if unlocked.is_some() {
-                ui.colored_label(egui::Color32::GREEN, "unlocked for this session");
+                ui.colored_label(
+                    egui::Color32::from_rgb(245, 197, 66),
+                    "unlocked for this session",
+                );
                 if ui.button("Lock").clicked() {
                     self.lock_wallet();
                 }
             } else if encrypted {
                 ui.colored_label(egui::Color32::YELLOW, "locked");
             } else {
-                ui.colored_label(egui::Color32::GREEN, "ready to sign");
+                ui.colored_label(egui::Color32::from_rgb(245, 197, 66), "ready to sign");
             }
         });
         if encrypted && unlocked.is_none() {
@@ -2762,7 +2819,7 @@ impl App {
         }
         ui.horizontal(|ui| {
             if auto_running {
-                ui.colored_label(egui::Color32::GREEN, "auto-mining");
+                ui.colored_label(egui::Color32::from_rgb(245, 197, 66), "auto-mining");
                 if ui.button("Stop auto-mine").clicked() {
                     self.auto_mine = false;
                     self.stop_auto_mine();
@@ -2900,9 +2957,15 @@ fn main() -> eframe::Result<()> {
     };
     args.node_bin = Some(node_bin);
     let app = App::new(args, token, child);
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../icon.png"))
+        .expect("bundled SaveCoins icon.png");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SaveCoins")
+            // Stable WM_CLASS so Cinnamon taskbar pinning groups with
+            // StartupWMClass=SaveCoins in savecoins.desktop.
+            .with_app_id("SaveCoins")
+            .with_icon(icon)
             .with_inner_size([1100.0, 780.0]),
         ..Default::default()
     };

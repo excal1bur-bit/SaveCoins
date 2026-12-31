@@ -15,8 +15,8 @@ android {
         applicationId "eu.savecoin.wallet"
         minSdk 26
         targetSdk 35
-        versionCode 7
-        versionName "0.7.1"
+        versionCode 8
+        versionName "0.7.2"
         ndk {
             // Embedded Rust svc-node (libsavecoins.so) is packaged in jniLibs.
             abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
@@ -75,4 +75,5 @@ dependencies {
     // the scanner crashes with NoClassDefFoundError as soon as it opens.
     implementation 'androidx.core:core:1.15.0'
     implementation 'androidx.annotation:annotation:1.9.1'
+    implementation 'androidx.biometric:biometric:1.2.0-alpha05'
 }

@@ -62,6 +62,11 @@ jobs:
           for b in ${{ matrix.bins }}; do
             cp "target/${{ matrix.target }}/release/${b}${ext}" "dist/${b}-${{ matrix.pkg }}${ext}"
           done
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp icon.png icon.ico dist/
+          else
+            cp icon.png savecoins.desktop install-linux.sh dist/
+          fi
           cd dist
           if [ "${{ runner.os }}" = "Windows" ]; then
             7z a "../savecoins-${{ matrix.pkg }}.zip" *

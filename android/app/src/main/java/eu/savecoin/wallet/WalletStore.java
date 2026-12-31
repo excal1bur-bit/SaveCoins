@@ -2,6 +2,7 @@ package eu.savecoin.wallet;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Build;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
@@ -12,6 +13,7 @@ import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -19,7 +21,10 @@ import java.util.Locale;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
+import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.PBEKeySpec;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Stores the wallet in SharedPreferences. The P-521 private scalar is sealed
@@ -30,6 +35,15 @@ import javax.crypto.spec.GCMParameterSpec;
 public final class WalletStore {
     private static final String PREFS = "svc_wallet";
     private static final String KEY_ALIAS = "svc-wallet-key";
+    private static final String KEY_BIO_ALIAS = "svc-wallet-biometric-key";
+    private static final String KEY_V2 = "wallet_v2";
+    private static final String KEY_DEK_BIO = "dek_bio";
+    private static final String KEY_DEK_BIO_IV = "dek_bio_iv";
+    private static final String KEY_DEK_PW = "dek_pw";
+    private static final String KEY_DEK_PW_IV = "dek_pw_iv";
+    private static final String KEY_PW_SALT = "pw_salt";
+    private static final int PBKDF2_ITERATIONS = 150_000;
+    private static final int DEK_BYTES = 32;
     private static final String KEY_SECRET = "secret_ct";
     private static final String KEY_IV = "secret_iv";
     private static final String KEY_NAME = "name";
@@ -71,21 +85,49 @@ public final class WalletStore {
         return prefs.contains(KEY_SECRET) && prefs.contains(KEY_IV);
     }
 
+    /** 0.7.2+ wallets wrap their DEK with biometric + password factors. */
+    public boolean isV2Encrypted() {
+        return prefs.getBoolean(KEY_V2, false)
+                && prefs.contains(KEY_DEK_BIO)
+                && prefs.contains(KEY_DEK_PW);
+    }
+
+    /** A pre-0.7.2 wallet sealed only by the non-interactive Keystore key. */
+    public boolean needsLegacyMigration() {
+        return hasWallet() && !isV2Encrypted();
+    }
+
+    /**
+     * Legacy direct load (old Keystore key). Used only by the migration flow;
+     * normal launches must unlock via password/biometrics.
+     */
+    public SvcWallet loadLegacy() throws Exception {
+        String secret = decrypt(prefs.getString(KEY_SECRET, ""), prefs.getString(KEY_IV, ""));
+        return verifyAndBuild(secret, prefs.getString(KEY_NAME, "android"));
+    }
+
+    /** Backwards-compatible direct load for tests / non-interactive callers. */
     public SvcWallet load() throws Exception {
         if (!hasWallet()) {
             return null;
         }
-        String secret = decrypt(prefs.getString(KEY_SECRET, ""), prefs.getString(KEY_IV, ""));
-        SvcWallet wallet = SvcWallet.fromSecret(secret, prefs.getString(KEY_NAME, "android"));
-        String address = prefs.getString(KEY_ADDRESS, "");
-        if (!address.isEmpty() && !address.equals(wallet.getAddress())) {
-            throw new IllegalStateException("stored wallet address does not match its key");
+        if (isV2Encrypted()) {
+            throw new IllegalStateException("wallet is locked; unlock with password or biometrics");
         }
-        return wallet;
+        return loadLegacy();
     }
 
-    public void save(SvcWallet wallet) throws Exception {
-        String[] sealed = encrypt(wallet.getSecret());
+    /** Create a fresh v2 wallet sealed by both a password and biometrics. */
+    public void createEncrypted(SvcWallet wallet, String password) throws Exception {
+        byte[] dek = randomBytes(DEK_BYTES);
+        String[] sealed = aesGcmEncrypt(
+                new SecretKeySpec(dek, "AES"),
+                wallet.getSecret().getBytes(StandardCharsets.UTF_8));
+        String[] bioWrap = aesGcmEncrypt(biometricKey(), dek);
+        byte[] salt = randomBytes(16);
+        SecretKey passwordKey = passwordKey(password, salt);
+        String[] pwWrap = aesGcmEncrypt(passwordKey, dek);
+
         prefs.edit()
                 .putString(KEY_SECRET, sealed[0])
                 .putString(KEY_IV, sealed[1])
@@ -93,9 +135,85 @@ public final class WalletStore {
                 .putString(KEY_ADDRESS, wallet.getAddress())
                 .putString(KEY_PUBLIC, wallet.getPublicKey())
                 .putLong(KEY_CREATED, wallet.getCreated())
+                .putBoolean(KEY_V2, true)
+                .putString(KEY_DEK_BIO, bioWrap[0])
+                .putString(KEY_DEK_BIO_IV, bioWrap[1])
+                .putString(KEY_PW_SALT, Base64.encodeToString(salt, Base64.NO_WRAP))
+                .putString(KEY_DEK_PW, pwWrap[0])
+                .putString(KEY_DEK_PW_IV, pwWrap[1])
                 .remove(KEY_WATCH_ADDRESS)
                 .remove(KEY_WATCH_PUBLIC)
                 .apply();
+        deleteLegacyKey();
+    }
+
+    /** Unlock the wallet with the user's password. */
+    public SvcWallet unlockWithPassword(String password) throws Exception {
+        byte[] salt = Base64.decode(prefs.getString(KEY_PW_SALT, ""), Base64.NO_WRAP);
+        SecretKey passwordKey = passwordKey(password, salt);
+        byte[] dek = aesGcmDecrypt(
+                passwordKey,
+                prefs.getString(KEY_DEK_PW, ""),
+                prefs.getString(KEY_DEK_PW_IV, ""));
+        return loadWithDek(dek);
+    }
+
+    /** Cipher that must be passed to a BiometricPrompt CryptoObject. */
+    public Cipher biometricDecryptCipher() throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, biometricKey(),
+                new GCMParameterSpec(128, Base64.decode(
+                        prefs.getString(KEY_DEK_BIO_IV, ""), Base64.NO_WRAP)));
+        return cipher;
+    }
+
+    /** Complete biometric unlock after the prompt authenticates the cipher. */
+    public SvcWallet unlockWithBiometricCipher(Cipher authenticatedCipher) throws Exception {
+        byte[] dek = authenticatedCipher.doFinal(
+                Base64.decode(prefs.getString(KEY_DEK_BIO, ""), Base64.NO_WRAP));
+        return loadWithDek(dek);
+    }
+
+    private SvcWallet loadWithDek(byte[] dek) throws Exception {
+        String secret = new String(
+                aesGcmDecrypt(new SecretKeySpec(dek, "AES"),
+                        prefs.getString(KEY_SECRET, ""),
+                        prefs.getString(KEY_IV, "")),
+                StandardCharsets.UTF_8);
+        return verifyAndBuild(secret, prefs.getString(KEY_NAME, "android"));
+    }
+
+    private SvcWallet verifyAndBuild(String secret, String name) throws Exception {
+        SvcWallet wallet = SvcWallet.fromSecret(secret, name);
+        String address = prefs.getString(KEY_ADDRESS, "");
+        if (!address.isEmpty() && !address.equals(wallet.getAddress())) {
+            throw new IllegalStateException("stored wallet address does not match its key");
+        }
+        return wallet;
+    }
+
+    /**
+     * Migrate a pre-0.7.2 wallet. If {@code existingSecretHex} is supplied it is
+     * validated against the stored address; otherwise the old non-interactive
+     * Keystore key decrypts the stored ciphertext. The result is re-sealed as v2.
+     */
+    public SvcWallet migrateLegacy(String existingSecretHex, String newName, String newPassword)
+            throws Exception {
+        String secret;
+        if (existingSecretHex != null && !existingSecretHex.trim().isEmpty()) {
+            SvcWallet candidate = SvcWallet.fromSecret(existingSecretHex.trim(), newName);
+            String address = prefs.getString(KEY_ADDRESS, "");
+            if (!address.isEmpty() && !address.equals(candidate.getAddress())) {
+                throw new IllegalArgumentException("key does not match the existing wallet address");
+            }
+            secret = candidate.getSecret();
+        } else {
+            secret = loadLegacy().getSecret();
+        }
+        SvcWallet wallet = SvcWallet.fromSecret(secret,
+                newName == null || newName.trim().isEmpty() ? "android" : newName.trim());
+        createEncrypted(wallet, newPassword);
+        return wallet;
     }
 
     /**
@@ -110,7 +228,13 @@ public final class WalletStore {
                 .remove(KEY_SECRET)
                 .remove(KEY_IV)
                 .remove(KEY_NAME)
-                .remove(KEY_CREATED);
+                .remove(KEY_CREATED)
+                .remove(KEY_V2)
+                .remove(KEY_DEK_BIO)
+                .remove(KEY_DEK_BIO_IV)
+                .remove(KEY_DEK_PW)
+                .remove(KEY_DEK_PW_IV)
+                .remove(KEY_PW_SALT);
         if (SvcWallet.isValidAddress(address) && publicKey.length() == 134) {
             editor.putString(KEY_WATCH_ADDRESS, address);
             editor.putString(KEY_WATCH_PUBLIC, publicKey);
@@ -128,9 +252,29 @@ public final class WalletStore {
                 .remove(KEY_ADDRESS)
                 .remove(KEY_PUBLIC)
                 .remove(KEY_CREATED)
+                .remove(KEY_V2)
+                .remove(KEY_DEK_BIO)
+                .remove(KEY_DEK_BIO_IV)
+                .remove(KEY_DEK_PW)
+                .remove(KEY_DEK_PW_IV)
+                .remove(KEY_PW_SALT)
                 .remove(KEY_WATCH_ADDRESS)
                 .remove(KEY_WATCH_PUBLIC)
                 .apply();
+        deleteLegacyKey();
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(KEY_BIO_ALIAS)) {
+                ks.deleteEntry(KEY_BIO_ALIAS);
+            }
+        } catch (Exception ignored) {
+            // Best-effort keystore cleanup.
+        }
+    }
+
+    public String getStoredName() {
+        return prefs.getString(KEY_NAME, "");
     }
 
     public String getNodeUrl() {
@@ -307,14 +451,77 @@ public final class WalletStore {
         return entry.getSecretKey();
     }
 
-    private String[] encrypt(String plaintext) throws Exception {
+    private void deleteLegacyKey() {
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(KEY_ALIAS)) {
+                ks.deleteEntry(KEY_ALIAS);
+            }
+        } catch (Exception ignored) {
+            // Best-effort cleanup of the pre-0.7.2 non-interactive key.
+        }
+    }
+
+    private SecretKey biometricKey() throws Exception {
+        KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
+        keyStore.load(null);
+        if (!keyStore.containsAlias(KEY_BIO_ALIAS)) {
+            KeyGenerator generator = KeyGenerator.getInstance(
+                    KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            KeyGenParameterSpec.Builder builder = new KeyGenParameterSpec.Builder(
+                    KEY_BIO_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .setRandomizedEncryptionRequired(true)
+                    .setUserAuthenticationRequired(true);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                builder.setUserAuthenticationParameters(0,
+                        KeyProperties.AUTH_BIOMETRIC_STRONG
+                                | KeyProperties.AUTH_DEVICE_CREDENTIAL);
+            } else {
+                // Per-use authentication via BiometricPrompt CryptoObject on API 26-29.
+                builder.setUserAuthenticationValidityDurationSeconds(-1);
+            }
+            generator.init(builder.build());
+            generator.generateKey();
+        }
+        KeyStore.SecretKeyEntry entry =
+                (KeyStore.SecretKeyEntry) keyStore.getEntry(KEY_BIO_ALIAS, null);
+        return entry.getSecretKey();
+    }
+
+    private static SecretKey passwordKey(String password, byte[] salt) throws Exception {
+        PBEKeySpec spec = new PBEKeySpec(
+                password.toCharArray(), salt, PBKDF2_ITERATIONS, 256);
+        SecretKeyFactory factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
+        return new SecretKeySpec(factory.generateSecret(spec).getEncoded(), "AES");
+    }
+
+    private static byte[] randomBytes(int length) {
+        byte[] bytes = new byte[length];
+        new SecureRandom().nextBytes(bytes);
+        return bytes;
+    }
+
+    private static String[] aesGcmEncrypt(SecretKey key, byte[] plaintext) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, key());
-        byte[] ciphertext = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
+        cipher.init(Cipher.ENCRYPT_MODE, key);
+        byte[] ciphertext = cipher.doFinal(plaintext);
         return new String[]{
                 Base64.encodeToString(ciphertext, Base64.NO_WRAP),
                 Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP)
         };
+    }
+
+    private static byte[] aesGcmDecrypt(SecretKey key, String ciphertextB64, String ivB64)
+            throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, key,
+                new GCMParameterSpec(128, Base64.decode(ivB64, Base64.NO_WRAP)));
+        return cipher.doFinal(Base64.decode(ciphertextB64, Base64.NO_WRAP));
     }
 
     private String decrypt(String ciphertext, String iv) throws Exception {

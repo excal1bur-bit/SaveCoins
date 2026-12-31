@@ -5,13 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SaveCoins (SVC) — P-521/SHA-512 cash network</title>
   <meta name="description" content="SaveCoins is an experimental public early-beta blockchain: SHA-512 proof of work, P-521 signatures, five-minute blocks, onion and clearnet peers, and a 42,000,000 SVC cap.">
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/icon.png" type="image/png">
+  <link rel="apple-touch-icon" href="/icon.png">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <header class="site-header">
     <div class="wrap bar">
-      <a class="brand" href="/">SaveCoins <span>SVC</span></a>
+      <a class="brand" href="/"><img src="/icon.png" alt="" class="brand-icon">SaveCoins <span>SVC</span></a>
       <nav>
         <a class="active" href="/">Overview</a>
         <a href="/whitepaper/">Whitepaper</a>
@@ -35,11 +36,12 @@
         </p>
         <div class="actions">
           <a class="button primary" href="/whitepaper/">Read the whitepaper</a>
-          <a class="button" href="https://github.com/excal1bur-bit/SaveCoins/releases/tag/v0.7.1">Download v0.7.1</a>
+          <a class="button" href="https://github.com/excal1bur-bit/SaveCoins/releases/tag/v0.7.2">Download v0.7.2</a>
           <a class="button donate" href="#donate">♥ Donate</a>
         </div>
       </div>
       <div class="hero-card">
+        <img class="hero-coin" src="/icon.png" alt="SaveCoins">
         <p class="hero-card-title">Live public network</p>
         <div id="live" class="live-grid">
           <div><b id="height">—</b><span>height</span></div>
@@ -69,9 +71,10 @@
         </article>
         <article>
           <h3>Transport privacy by default</h3>
-          <p>Nodes can publish Arti v3 onion endpoints with no external Tor process.
-          A signed clearnet record is optional and can be disabled with
-          <code>--no-clearnet</code>.</p>
+          <p>Wallet nodes publish Arti v3 onion endpoints with no external Tor
+          process. Every outbound peer connection — including the first contact
+          with this node — is tunneled over Tor, so the bootstrap sees an exit
+          relay rather than your IP.</p>
         </article>
         <article>
           <h3>Simple, explicit money</h3>

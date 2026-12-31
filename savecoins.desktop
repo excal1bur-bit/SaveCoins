@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=SaveCoins
+GenericName=SaveCoins Wallet
+Comment=SaveCoins wallet with embedded Tor P2P node
+Exec=svc-gui
+Icon=savecoins
+Terminal=false
+Categories=Finance;Network;
+StartupWMClass=SaveCoins

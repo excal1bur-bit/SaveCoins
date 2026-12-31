@@ -1,6 +1,6 @@
 package eu.savecoin.wallet;
 
-import android.app.Activity;
+import androidx.fragment.app.FragmentActivity;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -58,7 +58,7 @@ import java.util.function.Consumer;
  * Single-screen mobile wallet: node/chain information, local P-521 key,
  * balance, locally signed transfers and recent activity.
  */
-public final class MainActivity extends Activity {
+public final class MainActivity extends FragmentActivity {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicBoolean busy = new AtomicBoolean(false);
@@ -142,17 +142,46 @@ public final class MainActivity extends Activity {
         watchAddress = store.getWatchAddress();
         watchPublicKey = store.getWatchPublicKey();
         contacts = store.getContacts();
-        try {
-            wallet = store.load();
-        } catch (Exception error) {
-            log("wallet could not be opened: " + error.getMessage());
-            toast("Wallet key unavailable — import your backup");
-        }
+        store.migrateLegacyNodeUrlToEmbedded();
+        bootstrapWalletAccess();
 
         updateWalletUi();
         renderContacts();
         refreshAll();
         main.postDelayed(autoRefresh, AUTO_REFRESH_MS);
+    }
+
+    /**
+     * Decide the launch gate: migrate a pre-0.7.2 wallet, unlock an encrypted
+     * wallet (biometric or password), or create the first password-protected
+     * wallet with a custom name.
+     */
+    private void bootstrapWalletAccess() {
+        try {
+            if (store.needsLegacyMigration()) {
+                promptLegacyMigration();
+            } else if (store.isV2Encrypted()) {
+                promptUnlock();
+            } else if (!store.hasWallet()) {
+                showCreateWalletDialog();
+            } else {
+                // Defensive: a wallet in an unknown format.
+                promptLegacyMigration();
+            }
+        } catch (Exception error) {
+            log("wallet bootstrap: " + error.getMessage());
+        }
+    }
+
+    private void onWalletUnlocked(SvcWallet unlocked) {
+        wallet = unlocked;
+        watchAddress = "";
+        watchPublicKey = "";
+        balanceLoaded = false;
+        balanceUnits = 0;
+        nextNonce = 0;
+        updateWalletUi();
+        refreshAll();
     }
 
     @Override
@@ -288,7 +317,7 @@ public final class MainActivity extends Activity {
         final String currentWatch = watchAddress;
         final String account = activeAddress();
 
-        statusText.setText("Connecting to " + url + " …");
+        statusText.setText("Sync in progress…");
         refreshButton.setEnabled(false);
 
         executor.execute(() -> {
@@ -351,14 +380,15 @@ public final class MainActivity extends Activity {
                         walletNonce.setText("nonce: —");
                     }
                     renderActivity(activity, account);
-                    statusText.setText("Connected to " + status.optString("network", "node")
-                            + " at height " + status.optLong("height") + " · " + spvSummary);
+                    statusText.setText(spvSummary.startsWith("SPV verified")
+                            ? "Synced with the network"
+                            : "Sync in progress…");
                     finishBusy();
                 });
             } catch (Exception error) {
                 main.post(() -> {
-                    statusText.setText("Connection failed: " + error.getMessage());
-                    chainText.setText("No chain data. Check the node URL and that the local node service or HTTPS node is reachable.");
+                    statusText.setText("Sync in progress…");
+                    chainText.setText("Sync in progress…");
                     log("refresh: " + error.getMessage());
                     finishBusy();
                 });
@@ -458,31 +488,249 @@ public final class MainActivity extends Activity {
     }
 
     private void createWallet() {
-        statusText.setText("Creating a P-521 key on this device …");
-        executor.execute(() -> {
-            try {
-                SvcWallet generated = SvcWallet.generate("android");
-                store.save(generated);
-                main.post(() -> {
-                    wallet = generated;
-                    watchAddress = "";
-                    watchPublicKey = "";
-                    balanceLoaded = false;
-                    balanceUnits = 0;
-                    nextNonce = 0;
-                    updateWalletUi();
-                    statusText.setText("Wallet created.");
-                    log("new wallet " + generated.getAddress());
-                    showBackupWarning();
-                    refreshAll();
-                });
-            } catch (Exception error) {
-                main.post(() -> {
-                    statusText.setText("Wallet creation failed.");
-                    log("create: " + error.getMessage());
-                });
+        showCreateWalletDialog();
+    }
+
+    /** First-run / New-wallet dialog: custom name + password (with confirm). */
+    private void showCreateWalletDialog() {
+        LinearLayout box = verticalForm();
+        EditText name = formInput(box, "Wallet name", "My SaveCoins", false);
+        EditText password = formInput(box, "Password (min 6 characters)", "", true);
+        EditText confirm = formInput(box, "Confirm password", "", true);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Create encrypted wallet")
+                .setMessage("Choose a name and a password. The key is sealed with this password and can also be unlocked with fingerprint / device credential.")
+                .setView(box)
+                .setPositiveButton("Create", (dialog, which) -> {
+                    String walletName = name.getText().toString().trim();
+                    if (walletName.isEmpty()) {
+                        walletName = "My SaveCoins";
+                    }
+                    String pw = password.getText().toString();
+                    if (pw.length() < 6) {
+                        toast("Password must be at least 6 characters");
+                        showCreateWalletDialog();
+                        return;
+                    }
+                    if (!pw.equals(confirm.getText().toString())) {
+                        toast("Passwords do not match");
+                        showCreateWalletDialog();
+                        return;
+                    }
+                    final String finalName = walletName;
+                    toast("Creating a P-521 key on this device …");
+                    executor.execute(() -> {
+                        try {
+                            SvcWallet generated = SvcWallet.generate(finalName);
+                            store.createEncrypted(generated, pw);
+                            main.post(() -> {
+                                onWalletUnlocked(generated);
+                                toast("Encrypted wallet created.");
+                                log("new wallet " + generated.getAddress());
+                                showBackupWarning();
+                            });
+                        } catch (Exception error) {
+                            main.post(() -> {
+                                toast("Wallet creation failed.");
+                                log("create: " + error.getMessage());
+                            });
+                        }
+                    });
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /** Launch gate for a password/biometric encrypted wallet. */
+    private void promptUnlock() {
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Unlock wallet")
+                .setMessage("Authenticate with fingerprint / device credential, or enter your password.")
+                .setCancelable(false)
+                .setPositiveButton("Password", (d, w) -> showPasswordUnlockDialog())
+                .setNegativeButton("Biometrics", (d, w) -> startBiometricUnlock())
+                .create();
+        dialog.show();
+    }
+
+    private void showPasswordUnlockDialog() {
+        final EditText password = new EditText(this);
+        password.setHint("Wallet password");
+        password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        new AlertDialog.Builder(this)
+                .setTitle("Unlock with password")
+                .setView(password)
+                .setPositiveButton("Unlock", (d, w) -> {
+                    final String pw = password.getText().toString();
+                    executor.execute(() -> {
+                        try {
+                            SvcWallet unlocked = store.unlockWithPassword(pw);
+                            main.post(() -> {
+                                onWalletUnlocked(unlocked);
+                                toast("Wallet unlocked.");
+                            });
+                        } catch (Exception error) {
+                            main.post(() -> {
+                                toast("Wrong password or corrupted wallet");
+                                log("unlock password: " + error.getMessage());
+                                showPasswordUnlockDialog();
+                            });
+                        }
+                    });
+                })
+                .setNegativeButton("Use biometrics", (d, w) -> startBiometricUnlock())
+                .show();
+    }
+
+    private void startBiometricUnlock() {
+        try {
+            int authenticators = androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG;
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                authenticators |= androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL;
             }
-        });
+            androidx.biometric.BiometricManager manager =
+                    androidx.biometric.BiometricManager.from(this);
+            if (manager.canAuthenticate(authenticators)
+                    != androidx.biometric.BiometricManager.BIOMETRIC_SUCCESS) {
+                showPasswordUnlockDialog();
+                return;
+            }
+            androidx.biometric.BiometricPrompt prompt = new androidx.biometric.BiometricPrompt(
+                    this,
+                    androidx.core.content.ContextCompat.getMainExecutor(this),
+                    new androidx.biometric.BiometricPrompt.AuthenticationCallback() {
+                        @Override
+                        public void onAuthenticationSucceeded(
+                                androidx.biometric.BiometricPrompt.AuthenticationResult result) {
+                            try {
+                                androidx.biometric.BiometricPrompt.CryptoObject crypto =
+                                        result.getCryptoObject();
+                                if (crypto == null || crypto.getCipher() == null) {
+                                    throw new IllegalStateException("missing crypto object");
+                                }
+                                SvcWallet unlocked =
+                                        store.unlockWithBiometricCipher(crypto.getCipher());
+                                onWalletUnlocked(unlocked);
+                                toast("Wallet unlocked.");
+                            } catch (Exception error) {
+                                toast("Could not unlock with biometrics");
+                                log("biometric unlock: " + error.getMessage());
+                                showPasswordUnlockDialog();
+                            }
+                        }
+
+                        @Override
+                        public void onAuthenticationError(int errorCode, CharSequence errString) {
+                            if (errorCode != androidx.biometric.BiometricPrompt.ERROR_USER_CANCELED
+                                    && errorCode != androidx.biometric.BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                                    && errorCode != androidx.biometric.BiometricPrompt.ERROR_CANCELED) {
+                                toast(String.valueOf(errString));
+                            }
+                        }
+                    });
+            androidx.biometric.BiometricPrompt.PromptInfo.Builder info =
+                    new androidx.biometric.BiometricPrompt.PromptInfo.Builder()
+                            .setTitle("Unlock SaveCoins")
+                            .setSubtitle("Confirm with fingerprint or device credential")
+                            .setAllowedAuthenticators(authenticators);
+            prompt.authenticate(info.build(),
+                    new androidx.biometric.BiometricPrompt.CryptoObject(
+                            store.biometricDecryptCipher()));
+        } catch (Exception error) {
+            log("biometric setup: " + error.getMessage());
+            showPasswordUnlockDialog();
+        }
+    }
+
+    /** Migrate a pre-0.7.2 wallet into the password+biometric v2 format. */
+    private void promptLegacyMigration() {
+        LinearLayout box = verticalForm();
+        EditText name = formInput(box, "Wallet name", storeNameOr("My SaveCoins"), false);
+        EditText existingKey = formInput(box,
+                "Existing private key (132 hex) — leave blank if this device still has it",
+                "", true);
+        EditText password = formInput(box, "New password (min 6 characters)", "", true);
+        EditText confirm = formInput(box, "Confirm new password", "", true);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Upgrade wallet encryption")
+                .setMessage("An older wallet was found. Set a password to re-encrypt it; fingerprint / device credential unlock is enabled automatically.")
+                .setView(box)
+                .setCancelable(false)
+                .setPositiveButton("Upgrade", (dialog, which) -> {
+                    String pw = password.getText().toString();
+                    if (pw.length() < 6 || !pw.equals(confirm.getText().toString())) {
+                        toast("Passwords must match and be at least 6 characters");
+                        promptLegacyMigration();
+                        return;
+                    }
+                    final String walletName = name.getText().toString().trim();
+                    final String key = existingKey.getText().toString().trim();
+                    executor.execute(() -> {
+                        try {
+                            SvcWallet migrated = store.migrateLegacy(
+                                    key.isEmpty() ? null : key,
+                                    walletName.isEmpty() ? "My SaveCoins" : walletName,
+                                    pw);
+                            main.post(() -> {
+                                onWalletUnlocked(migrated);
+                                toast("Wallet upgraded and encrypted.");
+                                log("migrated legacy wallet " + migrated.getAddress());
+                            });
+                        } catch (Exception error) {
+                            main.post(() -> {
+                                toast("Upgrade failed: " + error.getMessage());
+                                log("migration: " + error.getMessage());
+                                promptLegacyMigration();
+                            });
+                        }
+                    });
+                })
+                .setNegativeButton("Start fresh", (d, w) -> {
+                    store.clear();
+                    showCreateWalletDialog();
+                })
+                .show();
+    }
+
+    private String storeNameOr(String fallback) {
+        try {
+            String name = store.getStoredName();
+            return name == null || name.isEmpty() ? fallback : name;
+        } catch (Exception ignored) {
+            return fallback;
+        }
+    }
+
+    private LinearLayout verticalForm() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        box.setPadding(pad, pad / 2, pad, 0);
+        return box;
+    }
+
+    private EditText formInput(LinearLayout box, String hint, String initial, boolean password) {
+        EditText input = new EditText(this);
+        input.setHint(hint);
+        if (initial != null && !initial.isEmpty()) {
+            input.setText(initial);
+        }
+        if (password) {
+            input.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        } else {
+            input.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        }
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        params.topMargin = (int) (10 * getResources().getDisplayMetrics().density);
+        input.setLayoutParams(params);
+        box.addView(input);
+        return input;
     }
 
     private void showImportDialog() {
@@ -512,26 +760,53 @@ public final class MainActivity extends Activity {
         }
         executor.execute(() -> {
             try {
-                SvcWallet imported = trimmed.startsWith("{")
+                final SvcWallet imported = trimmed.startsWith("{")
                         ? SvcWallet.fromJson(trimmed, "android")
                         : SvcWallet.fromSecret(trimmed, "android");
-                store.save(imported);
-                main.post(() -> {
-                    wallet = imported;
-                    watchAddress = "";
-                    watchPublicKey = "";
-                    balanceLoaded = false;
-                    balanceUnits = 0;
-                    nextNonce = 0;
-                    updateWalletUi();
-                    statusText.setText("Wallet imported.");
-                    log("imported wallet " + imported.getAddress());
-                    refreshAll();
-                });
+                main.post(() -> showPasswordSetupForImport(imported));
             } catch (Exception error) {
-                main.post(() -> log("import: " + error.getMessage()));
+                main.post(() -> {
+                    toast("Invalid key or wallet backup");
+                    log("import parse: " + error.getMessage());
+                });
             }
         });
+    }
+
+    /** Ask for a password, then seal an imported key with the v2 format. */
+    private void showPasswordSetupForImport(final SvcWallet imported) {
+        LinearLayout box = verticalForm();
+        EditText password = formInput(box, "Password (min 6 characters)", "", true);
+        EditText confirm = formInput(box, "Confirm password", "", true);
+        new AlertDialog.Builder(this)
+                .setTitle("Encrypt imported wallet")
+                .setMessage("Choose a password; fingerprint / device credential unlock is enabled automatically.")
+                .setView(box)
+                .setPositiveButton("Encrypt & save", (d, w) -> {
+                    String pw = password.getText().toString();
+                    if (pw.length() < 6 || !pw.equals(confirm.getText().toString())) {
+                        toast("Passwords must match and be at least 6 characters");
+                        return;
+                    }
+                    executor.execute(() -> {
+                        try {
+                            store.createEncrypted(imported, pw);
+                            main.post(() -> {
+                                onWalletUnlocked(imported);
+                                toast("Wallet imported and encrypted.");
+                                log("imported wallet " + imported.getAddress());
+                                showBackupWarning();
+                            });
+                        } catch (Exception error) {
+                            main.post(() -> {
+                                toast("Could not encrypt imported wallet");
+                                log("import save: " + error.getMessage());
+                            });
+                        }
+                    });
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void confirmForgetKey() {
@@ -554,7 +829,7 @@ public final class MainActivity extends Activity {
                     balanceUnits = 0;
                     nextNonce = 0;
                     updateWalletUi();
-                    statusText.setText("Watch-only mode; import a key to sign.");
+                    toast("Watch-only mode; import a key to sign.");
                     log("switched to watch-only " + shortAddress(watchAddress));
                     refreshAll();
                 })
@@ -1288,7 +1563,7 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        statusText.setText("Calculating the automatic fee …");
+        toast("Calculating the automatic fee …");
         executor.execute(() -> {
             try {
                 NodeClient client = new NodeClient(url, token);
@@ -1297,7 +1572,7 @@ public final class MainActivity extends Activity {
                 main.post(() -> showSendConfirmation(recipient, amount, fee, nonce, timestamp));
             } catch (Exception error) {
                 main.post(() -> {
-                    statusText.setText("Fee calculation failed: " + error.getMessage());
+                    toast("Fee calculation failed: " + error.getMessage());
                     log("fee: " + error.getMessage());
                 });
             }
@@ -1335,7 +1610,7 @@ public final class MainActivity extends Activity {
         final String url = nodeUrl;
         final String token = nodeToken;
         final SvcWallet signer = wallet;
-        statusText.setText("Signing transaction …");
+        toast("Signing transaction …");
 
         executor.execute(() -> {
             try {
@@ -1344,14 +1619,14 @@ public final class MainActivity extends Activity {
                 JSONObject result = client.submit(tx);
                 main.post(() -> {
                     String id = result.optString("id", "accepted");
-                    statusText.setText("Transaction submitted.");
+                    toast("Transaction submitted.");
                     log("broadcast " + id + " · " + SvcWallet.formatUnits(amount) + " SVC");
                     toast("Transaction submitted");
                     refreshAll();
                 });
             } catch (Exception error) {
                 main.post(() -> {
-                    statusText.setText("Transaction failed: " + error.getMessage());
+                    toast("Transaction failed: " + error.getMessage());
                     log("send: " + error.getMessage());
                     refreshAll();
                 });
@@ -1411,14 +1686,14 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        statusText.setText("Calculating the automatic fee …");
+        toast("Calculating the automatic fee …");
         executor.execute(() -> {
             try {
                 JSONObject quote = new NodeClient(url, token).fee(template);
                 JSONObject unsigned = SvcOfflineTx.unsigned(sender, publicKey, to,
                         amount, quote.getLong("fee"), nonce, timestamp);
                 main.post(() -> {
-                    statusText.setText("Unsigned transfer ready to move to an offline device.");
+                    toast("Unsigned transfer ready to move to an offline device.");
                     showQrDialog("Unsigned transfer",
                             "Send " + SvcWallet.formatUnits(amount) + " SVC to "
                                     + shortAddress(to) + "\nNonce " + nonce
@@ -1428,7 +1703,7 @@ public final class MainActivity extends Activity {
                 });
             } catch (Exception error) {
                 main.post(() -> {
-                    statusText.setText("Could not prepare unsigned transfer: " + error.getMessage());
+                    toast("Could not prepare unsigned transfer: " + error.getMessage());
                     log("unsigned: " + error.getMessage());
                     toast(error.getMessage());
                 });
@@ -1484,12 +1759,12 @@ public final class MainActivity extends Activity {
                     applySettings(false);
                     final String url = nodeUrl;
                     final String token = nodeToken;
-                    statusText.setText("Broadcasting signed transaction …");
+                    toast("Broadcasting signed transaction …");
                     executor.execute(() -> {
                         try {
                             JSONObject result = new NodeClient(url, token).submit(signed);
                             main.post(() -> {
-                                statusText.setText("Transaction submitted.");
+                                toast("Transaction submitted.");
                                 log("broadcast offline " + result.optString("id", "accepted")
                                         + " · " + SvcWallet.formatUnits(amount) + " SVC");
                                 toast("Transaction submitted");
@@ -1497,7 +1772,7 @@ public final class MainActivity extends Activity {
                             });
                         } catch (Exception error) {
                             main.post(() -> {
-                                statusText.setText("Broadcast failed: " + error.getMessage());
+                                toast("Broadcast failed: " + error.getMessage());
                                 log("offline broadcast: " + error.getMessage());
                                 toast(error.getMessage());
                                 refreshAll();
