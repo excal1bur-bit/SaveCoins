@@ -2198,9 +2198,6 @@ impl App {
             if ui.button("Resume P2P").clicked() {
                 self.resume_peers();
             }
-            if ui.button("Wipe peers").clicked() {
-                self.wipe_peers();
-            }
             if paused {
                 ui.colored_label(
                     egui::Color32::from_rgb(255, 200, 100),
@@ -2216,7 +2213,7 @@ impl App {
             }
         });
         ui.small(
-            "Pause keeps the peer roster and seeds so Resume reconnects immediately; Wipe clears them permanently. Both require the node's admin token.",
+            "Pause keeps the peer roster and seeds so Resume reconnects immediately. Peer lists can no longer be wiped over RPC; a destructive reset needs filesystem access to the data directory. Pause/Resume require the node's admin token.",
         );
         let seeds = array(&snapshot.seeds);
         if !seeds.is_empty() {

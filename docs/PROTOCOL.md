@@ -16,6 +16,14 @@ A node listens for clearnet peers on `0.0.0.0:9411` by default and signs a recor
 for the detected default-route IPv4 address; `--no-clearnet` disables it. The
 JSON RPC remains bound to `127.0.0.1` and is not part of the peer transport.
 
+When Arti/Tor is enabled (the default for the desktop GUI child and Android
+node), **every outbound dial is tunneled through Tor** — both `.onion` peers and
+clearnet seeds/peers such as `node.savecoin.eu:9411` (the latter via a Tor exit).
+The bootstrap operator therefore sees a Tor-exit source address, not the
+joining node's real IP. Direct clearnet TCP is used only by an explicit
+`--no-tor` fallback. Wallet nodes default to `--no-clearnet` and publish only
+their signed onion record.
+
 Wire protocol version is **5** (Bitcoin-style gossip/consensus). It uses
 SHA-512 consensus hashes, P-521 ECDSA over full SHA-512 digests, a fresh
 `svc-v2` genesis, signed onion/clearnet endpoints, cumulative-proof-of-work
@@ -168,7 +176,7 @@ endpoints (`/api/health`, `/api/status`, `/api/tip`, `/api/blocks`, `/api/chain`
 `/api/block`, `/api/balance`, `/api/activity`, `/api/help`, `/api/template`,
 `POST /api/fee`, `POST /api/tx`, `POST /api/block`. It never unlocks
 `/api/identity`, `/api/seeds`, `/api/peers/status`, `POST /api/peers`,
-`POST /api/peers/clear`, `POST /api/peers/wipe` or `POST /api/peers/resume`. Public reads and submissions
+`POST /api/peers/clear` or `POST /api/peers/resume`. Public reads and submissions
 are rate-limited per source IP (reverse proxy plus a node backstop): 30
 unauthenticated `POST /api/tx` or `POST /api/block` per IP/minute, and 1800
 public GETs per IP/minute before 429.
@@ -200,8 +208,10 @@ public GETs per IP/minute before 429.
 | POST | `/api/peers` | token | token |
 | GET | `/api/peers/status` | token | token |
 | POST | `/api/peers/clear` | token | token (non-destructive P2P pause) |
-| POST | `/api/peers/wipe` | token | token (destructive peer/seed removal) |
 | POST | `/api/peers/resume` | token | token (re-enables P2P and redials seeds) |
+
+> The destructive `POST /api/peers/wipe` endpoint was removed in 0.7.1; resetting
+> the peer roster now requires shell/filesystem access to the data directory.
 | GET | `/api/help` | token | public |
 
 Errors are HTTP 400/401/429/500. Body limit: 16 MiB.

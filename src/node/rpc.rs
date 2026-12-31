@@ -1442,8 +1442,7 @@ mod tests {
         peers.lock().unwrap().upsert(peer);
         assert_eq!(peers.lock().unwrap().len(), 1);
 
-        let result = pause_peers(&context, false).unwrap();
-        assert_eq!(result["removed"], 0);
+        let result = pause_peers(&context).unwrap();
         assert_eq!(result["paused"], true);
         assert!(paused.load(Ordering::Relaxed));
         assert_eq!(peers.lock().unwrap().len(), 1);
@@ -1462,11 +1461,16 @@ mod tests {
         assert!(!dir.path().join("p2p-paused").exists());
         assert_eq!(peers.lock().unwrap().len(), 1);
 
-        let result = pause_peers(&context, true).unwrap();
-        assert_eq!(result["removed"], 1);
-        assert_eq!(peers.lock().unwrap().len(), 0);
-        assert!(seeds::load(&seeds_path).unwrap().is_empty());
-        assert!(seeds::load(&default_seeds_path).unwrap().is_empty());
+        // The destructive wipe route was removed in 0.7.1.
+        let (status, _, body) = route(&context, "POST", "/api/peers/wipe", "", &[]);
+        assert_eq!(status, 400);
+        assert!(body.contains("not found"));
+        // Pausing again still preserves the roster and seed files.
+        let result = pause_peers(&context).unwrap();
+        assert_eq!(result["paused"], true);
+        assert_eq!(peers.lock().unwrap().len(), 1);
+        assert_eq!(seeds::load(&seeds_path).unwrap().len(), 1);
+        assert_eq!(seeds::load(&default_seeds_path).unwrap().len(), 1);
         resume_peers(&context).unwrap();
     }
 

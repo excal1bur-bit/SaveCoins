@@ -277,7 +277,7 @@ server {
     # Never pass $proxy_add_x_forwarded_for here: a client-supplied header
     # would let it bypass the node's own per-IP rate limit. Set $remote_addr.
     # Token-protected admin endpoints are throttled at the edge too.
-    location ~ ^/api/(peers/(clear|wipe|resume|status)|identity|seeds)$ {
+    location ~ ^/api/(peers/(clear|resume|status)|identity|seeds)$ {
         limit_req zone=svc_admin burst=10 nodelay;
         limit_except GET POST OPTIONS {
             deny all;
@@ -370,8 +370,9 @@ port = 80,443
 To temporarily pause P2P sync without interrupting payment RPC clients, call
 the token-protected `POST /api/peers/clear` (or use **Pause P2P** in the GUI
 Network tab). The peer roster and seeds are preserved, so `POST /api/peers/resume`
-(redial) restores P2P immediately. `POST /api/peers/wipe` is the separate
-destructive endpoint that clears peers and seed files as well.
+(redial) restores P2P immediately. There is no RPC to wipe the peer list: a
+destructive reset requires shell/filesystem access to the data directory
+(stop the node, remove `peers.json` / `seeds*.txt`, start it again).
 
 ### Active-node directory
 

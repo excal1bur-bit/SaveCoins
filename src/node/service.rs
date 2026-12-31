@@ -1700,15 +1700,21 @@ async fn connect_outbound(state: &Arc<NodeState>, endpoint: &str) -> Result<()> 
         }
     }
     let result = async {
-        if parsed.is_onion() {
-            let Some(network) = state.network.as_ref() else {
-                bail!("Tor is disabled for onion peers");
-            };
-            let stream = timeout(Duration::from_secs(30), network.connect(&key))
+        if let Some(network) = state.network.as_ref() {
+            // Privacy default: tunnel EVERY outbound dial through Arti. This
+            // covers onion peers and clearnet seeds/peers alike, so even the
+            // first contact with node.savecoin.eu:9411 is made from a Tor
+            // circuit/exit and the bootstrap operator never sees this node's
+            // real IP. Onion targets use the hidden-service circuit; clearnet
+            // targets are reached by the exit relay.
+            let stream = timeout(Duration::from_secs(45), network.connect(&key))
                 .await
-                .context("onion connect timed out")??;
+                .context("Tor connect timed out")??;
             handle_connection(state.clone(), stream.compat(), Some(key.clone())).await
+        } else if parsed.is_onion() {
+            bail!("Tor is disabled for onion peers");
         } else {
+            // Explicit --no-tor fallback only: direct clearnet TCP.
             let stream = timeout(
                 Duration::from_secs(10),
                 TcpStream::connect((parsed.host(), parsed.port())),

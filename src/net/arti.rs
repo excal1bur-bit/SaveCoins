@@ -45,6 +45,10 @@ impl ArtiNetwork {
         // Arti constructs its rustls runtime with the process-wide provider and
         // panics if none is installed. ring is already in the tree and cross
         // compiles to Android; an existing provider (e.g. from ureq) wins.
+        // Newer rustls deprecates the ring provider over missing post-quantum
+        // algorithms; we keep it deliberately for portable NDK builds (Tor's
+        // own relay cryptography is independent of this TLS provider).
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         let state_dir = data_dir.join("arti-state");

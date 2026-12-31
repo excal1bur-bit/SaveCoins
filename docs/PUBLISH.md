@@ -141,7 +141,8 @@ been an independent audit. There is nothing to speculate on yet.
   compares configured node tips, and keeps last known balances on transient
   errors; a token-protected `POST /api/peers/clear` pauses P2P sync while
   preserving the peer list and seeds so `POST /api/peers/resume` reconnects
-  immediately, and `POST /api/peers/wipe` is the separate destructive control.
+  immediately. The destructive `/api/peers/wipe` control was removed in 0.7.1;
+  a full reset now requires filesystem access.
 - [x] Desktop GUI and Android start a local embedded `svc-node` by default,
   bootstrap from `node.savecoin.eu:9411`, publish their signed onion endpoint,
   and continuously sync peer lists and the chain over Tor.

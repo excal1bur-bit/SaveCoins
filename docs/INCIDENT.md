@@ -35,8 +35,9 @@ a fix and upgrade path exist; target at least 30 days for coordinated disclosure
 3. **Isolate the node** if a P2P/RPC attack is in progress. To pause P2P sync
    while keeping the payment API online, call the token-protected
    `POST /api/peers/clear` (persists `p2p-paused` and preserves the peer roster
-   and seeds; `POST /api/peers/resume` immediately redials them). To destroy the
-   peer/seed state as well, use `POST /api/peers/wipe`. For a full halt, stop
+   and seeds; `POST /api/peers/resume` immediately redials them). There is no
+   RPC wipe; to destroy peer/seed state, stop the node and remove
+   `peers.json` / `seeds*.txt` in the data directory. For a full halt, stop
    `savecoins-node`, or temporarily disable `--public-api` / firewall port 9411
    while investigating.
 4. **Revoke and rotate** the RPC bearer token (`/var/lib/savecoins/rpc-token`)
