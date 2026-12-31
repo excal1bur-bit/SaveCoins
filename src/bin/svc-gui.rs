@@ -22,7 +22,8 @@ use eframe::egui;
 use savecoins::core::chain::Chain;
 use savecoins::core::spv::{Header, LightClient, TxProof};
 use savecoins::core::tx::{
-    Transaction, address_from_public_key, auto_fee, check_transfer, is_valid_address, minimum_fee,
+    Transaction, address_from_public_key, auto_fee, check_transfer, genesis_address,
+    is_valid_address, minimum_fee,
 };
 use savecoins::miner;
 use savecoins::net::protocol::now;
@@ -35,7 +36,9 @@ use serde_json::{Value, json};
 
 // 0.8.0 redesign: the giant Wallets tab is replaced by focused Send/Receive
 // tabs; wallet picking and encryption live in the startup modal and Settings.
-const TABS: [&str; 6] = ["Overview", "Send", "Receive", "Miner", "Network", "Chain"];
+const TABS: [&str; 7] = [
+    "Overview", "Send", "Receive", "Explore", "Miner", "Network", "Chain",
+];
 const BLOCK_WINDOW: u64 = 50;
 
 // Shared gold/black palette (mirrors `apply_theme`).
@@ -1455,6 +1458,24 @@ impl App {
         }
     }
 
+    /// Whether the recipient text (`self.to`) is a valid svc1 address:
+    /// `svc1` followed by exactly 128 lowercase hex characters.
+    fn recipient_is_valid(&self) -> bool {
+        is_valid_address(self.to.trim())
+    }
+
+    /// Send attempt from the Send forms. A non-empty recipient that is not a
+    /// valid svc1 address is refused here (the inline hint already shows the
+    /// problem); otherwise the existing `send()` validation still runs.
+    fn try_send(&mut self) {
+        let to = self.to.trim();
+        if !to.is_empty() && !is_valid_address(to) {
+            self.notify("Recipient must be an svc1 address (copy it from the receiver's wallet)");
+            return;
+        }
+        self.send();
+    }
+
     fn send(&mut self) {
         let Some(wallet) = self.wallet_for_signing() else {
             return;
@@ -2194,6 +2215,24 @@ fn short(value: &str, length: usize) -> String {
     }
 }
 
+/// One-line summary of an activity transaction for the Explore tab:
+/// block/index, short tx id, amount, fee and timestamp.
+fn activity_tx_line(tx: &Value) -> String {
+    let block = tx.get("block").and_then(Value::as_u64);
+    let block_text = match block {
+        Some(index) => format!("#{}", index),
+        None => "pending".to_string(),
+    };
+    let id = tx.get("id").and_then(Value::as_str).unwrap_or("—");
+    let amount = tx.get("amount").and_then(Value::as_u64).unwrap_or(0);
+    let fee = tx.get("fee").and_then(Value::as_u64).unwrap_or(0);
+    let timestamp = tx.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
+    format!(
+        "{block_text} · {} · {amount} SVC (fee {fee} SVC) · ts {timestamp}",
+        short(id, 8)
+    )
+}
+
 /// Find the polled account JSON for a wallet name in a snapshot.
 fn account_for<'a>(snapshot: &'a Snapshot, name: &str) -> Option<&'a Value> {
     array(&snapshot.accounts)
@@ -2372,8 +2411,9 @@ impl eframe::App for App {
                     0 => self.overview(ui, &snapshot),
                     1 => self.send_tab(ui, &snapshot),
                     2 => self.receive_tab(ui, &snapshot),
-                    3 => self.miner_tab(ui, &snapshot),
-                    4 => self.network(ui, &snapshot),
+                    3 => self.explore(ui, &snapshot),
+                    4 => self.miner_tab(ui, &snapshot),
+                    5 => self.network(ui, &snapshot),
                     _ => self.chain(ui, &snapshot),
                 });
             });
@@ -2806,11 +2846,22 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.label("To");
-            ui.add_sized(
+            let response = ui.add_sized(
                 [440.0, 20.0],
                 egui::TextEdit::singleline(&mut self.to).hint_text("svc1… recipient address"),
             );
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if enter {
+                self.try_send();
+            }
         });
+        if !self.to.trim().is_empty() && !self.recipient_is_valid() {
+            ui.colored_label(
+                egui::Color32::RED,
+                "Recipient must be a valid svc1 address (svc1 + 128 lowercase hex chars)",
+            );
+        }
         ui.horizontal(|ui| {
             ui.label("Contact name");
             ui.add_sized(
@@ -2872,7 +2923,7 @@ impl App {
                     .fill(GOLD)
                     .min_size(egui::vec2(170.0, 34.0));
             if ui.add(send_button).clicked() {
-                self.send();
+                self.try_send();
             }
             if ui.button("Mine 1 block").clicked() {
                 self.mine_blocks(1);
@@ -3328,8 +3379,19 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.label("to");
-            ui.add_sized([360.0, 20.0], egui::TextEdit::singleline(&mut self.to));
+            let response = ui.add_sized([360.0, 20.0], egui::TextEdit::singleline(&mut self.to));
+            let enter =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if enter {
+                self.try_send();
+            }
         });
+        if !self.to.trim().is_empty() && !self.recipient_is_valid() {
+            ui.colored_label(
+                egui::Color32::RED,
+                "Recipient must be a valid svc1 address (svc1 + 128 lowercase hex chars)",
+            );
+        }
         ui.horizontal(|ui| {
             ui.label("contact name");
             ui.add_sized(
@@ -3401,7 +3463,7 @@ impl App {
         ));
         ui.horizontal(|ui| {
             if ui.button("Sign and broadcast").clicked() {
-                self.send();
+                self.try_send();
             }
             if ui.button("Mine 1 block").clicked() {
                 self.mine_blocks(1);
@@ -4090,6 +4152,154 @@ impl App {
                 ui.label(format!("{} units", number(tx, "amount")));
                 ui.small(format!("nonce {}", number(tx, "nonce")));
             });
+        }
+    }
+
+    /// Explore tab: addresses known to the GUI (local wallets plus the
+    /// genesis address), the node activity for them, and a per-address
+    /// payment history (sent/received with amount, fee and timestamp).
+    fn explore(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        ui.heading("Explore");
+        if snapshot.status.is_none() {
+            ui.label("Node unreachable");
+            ui.label(format!("Trying to reach {}", self.rpc));
+            if let Some(error) = &snapshot.error {
+                ui.colored_label(egui::Color32::YELLOW, format!("Last error: {error}"));
+            }
+            return;
+        }
+        // Address set: local wallets first (wallet order), then the genesis
+        // address. Addresses discovered through the activity feed are
+        // appended after the initial ones.
+        let mut addresses: Vec<String> = Vec::new();
+        for (_, address, _) in wallet_addresses(&self.wallet_dir) {
+            if !address.is_empty() && !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+        let genesis = genesis_address();
+        if !addresses.contains(&genesis) {
+            addresses.push(genesis);
+        }
+        if addresses.is_empty() {
+            ui.label("No wallets found on the chain");
+            return;
+        }
+        // Fetch activity for the current set, then refetch once with any
+        // counterparties the first pass discovered (at most two rounds).
+        let mut txs: Vec<Value> = Vec::new();
+        let mut current = addresses.clone();
+        for _ in 0..2 {
+            if current.is_empty() {
+                break;
+            }
+            let path = format!("/api/activity?address={}", current.join(","));
+            let value = match call(&self.rpc, &self.rpc_token, "GET", &path, None) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.notify(format!("Explore: could not reach the node: {error}"));
+                    return;
+                }
+            };
+            let items = match value.as_array() {
+                Some(items) => items,
+                None => {
+                    self.notify("Explore: unexpected activity response".to_string());
+                    return;
+                }
+            };
+            let mut changed = false;
+            for tx in items {
+                for key in ["from", "to"] {
+                    if let Some(address) = tx.get(key).and_then(Value::as_str)
+                        && !current.iter().any(|known| known == address)
+                    {
+                        current.push(address.to_string());
+                        changed = true;
+                    }
+                }
+            }
+            // Deduplicate: a refetch with a wider address set returns the
+            // same transactions again.
+            for tx in items {
+                let id = tx.get("id").and_then(Value::as_str).unwrap_or("");
+                if !txs.iter().any(|known| field(known, "id") == id) {
+                    txs.push(tx.clone());
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Wallet names for the address list (local wallets first).
+        let wallet_entries = wallet_addresses(&self.wallet_dir);
+        for address in &current {
+            let wallet_name = wallet_entries
+                .iter()
+                .find(|(_, candidate, _)| *candidate == *address)
+                .map(|(name, _, _)| name.clone());
+            let balance = match self.balance(address) {
+                Ok((balance, _, _)) => format_amount(balance),
+                Err(_) => "unavailable".to_string(),
+            };
+            // Payments involving this address: `from` (skip coinbase) is
+            // "sent", `to` is "received"; coinbase rewards count as
+            // received subsidy.
+            let mut sent: Vec<&Value> = Vec::new();
+            let mut received: Vec<&Value> = Vec::new();
+            for tx in &txs {
+                let from = tx.get("from").and_then(Value::as_str);
+                let to = tx.get("to").and_then(Value::as_str);
+                let coinbase = tx.get("coinbase").and_then(Value::as_bool).unwrap_or(false);
+                if from == Some(address.as_str()) && !coinbase {
+                    sent.push(tx);
+                }
+                if to == Some(address.as_str()) {
+                    received.push(tx);
+                }
+            }
+            let total = sent.len() + received.len();
+            egui::Frame::group(ui.style())
+                .fill(PANEL_GOLD)
+                .stroke(egui::Stroke::new(1.0, GOLD_STROKE))
+                .show(ui, |ui| {
+                    ui.heading(format!(
+                        "{} — {}",
+                        short(address, 12),
+                        wallet_name.unwrap_or_else(|| "other".to_string())
+                    ));
+                    ui.horizontal(|ui| {
+                        ui.label("address:");
+                        ui.monospace(short(address, 18));
+                    });
+                    ui.label(format!("balance: {balance} SVC"));
+                    if total == 0 {
+                        ui.small("No payments for this address.");
+                        return;
+                    }
+                    let mut lines: Vec<String> = Vec::new();
+                    lines.push("Sent:".to_string());
+                    for tx in &sent {
+                        lines.push(activity_tx_line(tx));
+                    }
+                    lines.push("Received:".to_string());
+                    for tx in &received {
+                        lines.push(activity_tx_line(tx));
+                    }
+                    if total > 8 {
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for line in lines {
+                                    ui.monospace(line);
+                                }
+                            });
+                    } else {
+                        for line in lines {
+                            ui.monospace(line);
+                        }
+                    }
+                });
         }
     }
 }
