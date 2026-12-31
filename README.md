@@ -3,11 +3,9 @@
 > **Beta, not a production launch.** Consensus and cryptography are
 > unaudited. Coins have no value. Do not store real value.
 
-This is a complete Rust rewrite. The legacy C# sources, binaries and chain data
-were removed from this directory. The current `svc-v2` network starts from a
-clean deterministic genesis and **never reads or migrates** an `svc-tor-v1` or
-`svc-v1` chain or wallet. Old data directories and wallet files are intentionally
-incompatible.
+The current `svc-v2` network starts from a clean deterministic genesis and
+**never reads or migrates** an `svc-tor-v1` or `svc-v1` chain or wallet. Old
+data directories and wallet files are intentionally incompatible.
 
 Project site: <https://www.savecoin.eu>; current whitepaper:
 <https://www.savecoin.eu/whitepaper/>.

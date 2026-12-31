@@ -8,6 +8,7 @@
 // Launch as a GUI application on Windows: no conhost console window behind it.
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use eframe::egui;
 use savecoins::core::chain::Chain;
 use savecoins::core::spv::{Header, LightClient, TxProof};
 use savecoins::core::tx::{
-    Transaction, address_from_public_key, auto_fee, check_transfer, genesis_address,
+    COIN, Transaction, address_from_public_key, auto_fee, check_transfer, genesis_address,
     is_valid_address, minimum_fee,
 };
 use savecoins::miner;
@@ -40,6 +41,12 @@ const TABS: [&str; 7] = [
     "Overview", "Send", "Receive", "Explore", "Miner", "Network", "Chain",
 ];
 const BLOCK_WINDOW: u64 = 50;
+/// Bounds for the background Explore fetch so a busy chain can never turn the
+/// tab into an unbounded sequence of RPC calls on the UI thread.
+const EXPLORE_MAX_ADDRESSES: usize = 24;
+const EXPLORE_MAX_ROUNDS: usize = 2;
+const EXPLORE_MAX_TXS: usize = 400;
+const EXPLORE_MAX_BALANCE_LOOKUPS: usize = 12;
 
 // Shared gold/black palette (mirrors `apply_theme`).
 const GOLD: egui::Color32 = egui::Color32::from_rgb(245, 197, 66);
@@ -120,6 +127,8 @@ struct Snapshot {
     mempool: Option<Value>,
     accounts: Option<Value>,
     activity: Option<Value>,
+    /// Precomputed Explore tab rows (built off the UI thread).
+    explore: Option<Vec<ExploreEntry>>,
     /// Locally verified header chain and payment inclusion proofs.
     spv: Option<Value>,
     /// Bounded plain-text tail of the node log written by an auto-started node.
@@ -127,6 +136,17 @@ struct Snapshot {
     #[allow(dead_code)]
     log: Option<String>,
     error: Option<String>,
+}
+
+/// One address card rendered by the Explore tab. All strings are prepared in
+/// the background poller so the render pass performs zero network I/O.
+#[derive(Clone, Debug, Default)]
+struct ExploreEntry {
+    address: String,
+    name: Option<String>,
+    balance: String,
+    sent: Vec<String>,
+    received: Vec<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -1070,6 +1090,7 @@ impl App {
             .is_some()
             .then(|| self.data_dir.join("gui-node.log"));
         let wallets = wallet_addresses(&self.wallet_dir);
+        let explore_active = self.tab == 3;
         thread::spawn(move || {
             let previous = snapshot.lock().unwrap().clone();
             // Keep the last known wallet balances on transient RPC errors so a
@@ -1077,6 +1098,7 @@ impl App {
             let mut next = Snapshot {
                 accounts: previous.accounts.clone(),
                 activity: previous.activity.clone(),
+                explore: previous.explore.clone(),
                 ..Snapshot::default()
             };
             let verified_height = light.lock().unwrap().height();
@@ -1135,8 +1157,10 @@ impl App {
             // poll, so balances, nonces and headers cannot mix different tips.
             let mut accounts = Vec::new();
             let mut addresses = Vec::new();
+            let mut wallet_info: Vec<(String, String)> = Vec::new();
             let previous_accounts = previous.accounts.as_ref().and_then(Value::as_array);
             for (name, address, plain) in wallets {
+                wallet_info.push((name.clone(), address.clone()));
                 let path = format!("/api/balance?address={address}");
                 let mut account = match get_retry(&agent, base, &token, &path) {
                     Ok(value) => {
@@ -1181,6 +1205,14 @@ impl App {
                 }
             }
             next.spv = Some(sync_spv(&agent, base, &token, &light, &choice, &mut next));
+            if explore_active {
+                match fetch_explore(&agent, base, &token, &wallet_info, &accounts) {
+                    Ok(entries) => next.explore = Some(entries),
+                    Err(error) => {
+                        next.error = Some(format!("explore sync failed: {error}"));
+                    }
+                }
+            }
 
             *snapshot.lock().unwrap() = next;
             fetching.store(false, Ordering::Relaxed);
@@ -2215,6 +2247,36 @@ fn short(value: &str, length: usize) -> String {
     }
 }
 
+/// Format a raw base-unit value with an explicit decimal scale, using integer
+/// arithmetic only (no float rounding on amounts).
+fn format_scaled(units: u64, divisor: u64) -> String {
+    let decimals = divisor.to_string().len() - 1;
+    let whole = units / divisor;
+    let fraction = units % divisor;
+    if fraction == 0 {
+        whole.to_string()
+    } else {
+        format!("{whole}.{fraction:0width$}", width = decimals)
+            .trim_end_matches('0')
+            .to_string()
+    }
+}
+
+/// Human-readable base-unit amount for the Explore tab. `COIN` is 1e8 base
+/// units, so smaller amounts use mSVC (1e-3), µSVC (1e-6) and nSVC (10 base
+/// units = 1e-8 SVC) instead of printing raw units as SVC.
+fn format_units(units: u64) -> String {
+    if units >= COIN {
+        format!("{} SVC", format_amount(units))
+    } else if units >= COIN / 1_000 {
+        format!("{} mSVC", format_scaled(units, COIN / 1_000))
+    } else if units >= COIN / 1_000_000 {
+        format!("{} µSVC", format_scaled(units, COIN / 1_000_000))
+    } else {
+        format!("{} nSVC", units.saturating_mul(10))
+    }
+}
+
 /// One-line summary of an activity transaction for the Explore tab:
 /// block/index, short tx id, amount, fee and timestamp.
 fn activity_tx_line(tx: &Value) -> String {
@@ -2228,9 +2290,133 @@ fn activity_tx_line(tx: &Value) -> String {
     let fee = tx.get("fee").and_then(Value::as_u64).unwrap_or(0);
     let timestamp = tx.get("timestamp").and_then(Value::as_u64).unwrap_or(0);
     format!(
-        "{block_text} · {} · {amount} SVC (fee {fee} SVC) · ts {timestamp}",
-        short(id, 8)
+        "{block_text} · {} · {} (fee {}) · ts {timestamp}",
+        short(id, 8),
+        format_units(amount),
+        format_units(fee)
     )
+}
+
+/// Build the Explore tab rows entirely in the background poller. Bounded
+/// address set, transaction count and balance lookups keep the tab fast even
+/// when a wallet has history across hundreds of counterparties.
+fn fetch_explore(
+    agent: &ureq::Agent,
+    base: &str,
+    token: &str,
+    wallets: &[(String, String)],
+    accounts: &[Value],
+) -> Result<Vec<ExploreEntry>> {
+    let mut current: Vec<String> = Vec::new();
+    for (_, address) in wallets {
+        if !address.is_empty()
+            && current.len() < EXPLORE_MAX_ADDRESSES
+            && !current.contains(address)
+        {
+            current.push(address.clone());
+        }
+    }
+    let genesis = genesis_address();
+    if current.len() < EXPLORE_MAX_ADDRESSES && !current.contains(&genesis) {
+        current.push(genesis);
+    }
+    if current.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut txs: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for _ in 0..EXPLORE_MAX_ROUNDS {
+        let path = format!("/api/activity?address={}", current.join(","));
+        let value = get_retry(agent, base, token, &path)?;
+        let items = value
+            .as_array()
+            .ok_or_else(|| anyhow!("unexpected activity response"))?;
+        let mut extra: Vec<String> = Vec::new();
+        for tx in items {
+            if let Some(id) = tx.get("id").and_then(Value::as_str)
+                && seen.insert(id.to_string())
+                && txs.len() < EXPLORE_MAX_TXS
+            {
+                txs.push(tx.clone());
+            }
+            for key in ["from", "to"] {
+                if let Some(address) = tx.get(key).and_then(Value::as_str)
+                    && !address.is_empty()
+                    && address != "COINBASE"
+                    && !current.iter().any(|known| known == address)
+                    && !extra.iter().any(|known| known == address)
+                    && current.len() + extra.len() < EXPLORE_MAX_ADDRESSES
+                {
+                    extra.push(address.to_string());
+                }
+            }
+        }
+        if extra.is_empty() {
+            break;
+        }
+        current.extend(extra);
+    }
+
+    let mut balances: Vec<(String, Option<u64>)> = accounts
+        .iter()
+        .filter_map(|account| {
+            let address = field(account, "address").to_string();
+            let balance = account.get("balance").and_then(Value::as_u64);
+            (!address.is_empty()).then_some((address, balance))
+        })
+        .collect();
+    let known: Vec<String> = balances
+        .iter()
+        .map(|(address, _)| address.clone())
+        .collect();
+    let mut lookups = 0;
+    for address in &current {
+        if known.contains(address) || lookups >= EXPLORE_MAX_BALANCE_LOOKUPS {
+            continue;
+        }
+        lookups += 1;
+        let path = format!("/api/balance?address={address}");
+        let balance = call_agent(agent, base, token, "GET", &path, None)
+            .ok()
+            .and_then(|value| value.get("balance").and_then(Value::as_u64));
+        balances.push((address.clone(), balance));
+    }
+
+    let mut entries = Vec::with_capacity(current.len());
+    for address in &current {
+        let name = wallets
+            .iter()
+            .find(|(_, candidate)| candidate == address)
+            .map(|(name, _)| name.clone());
+        let balance = balances
+            .iter()
+            .find(|(candidate, _)| candidate == address)
+            .and_then(|(_, balance)| *balance)
+            .map(format_units)
+            .unwrap_or_else(|| "unavailable".to_string());
+        let mut sent = Vec::new();
+        let mut received = Vec::new();
+        for tx in &txs {
+            let from = tx.get("from").and_then(Value::as_str);
+            let to = tx.get("to").and_then(Value::as_str);
+            let coinbase = tx.get("coinbase").and_then(Value::as_bool).unwrap_or(false);
+            if from == Some(address.as_str()) && !coinbase {
+                sent.push(activity_tx_line(tx));
+            }
+            if to == Some(address.as_str()) {
+                received.push(activity_tx_line(tx));
+            }
+        }
+        entries.push(ExploreEntry {
+            address: address.clone(),
+            name,
+            balance,
+            sent,
+            received,
+        });
+    }
+    Ok(entries)
 }
 
 /// Find the polled account JSON for a wallet name in a snapshot.
@@ -2576,6 +2762,9 @@ impl App {
                     .stroke(egui::Stroke::new(0.0, egui::Color32::TRANSPARENT));
                 if ui.add(tab_button).clicked() {
                     self.tab = index;
+                    if index == 3 {
+                        self.next_poll = Instant::now();
+                    }
                 }
             }
         });
@@ -4155,9 +4344,8 @@ impl App {
         }
     }
 
-    /// Explore tab: addresses known to the GUI (local wallets plus the
-    /// genesis address), the node activity for them, and a per-address
-    /// payment history (sent/received with amount, fee and timestamp).
+    /// Explore tab: render rows prepared by the background poller. No RPC
+    /// calls happen here, so opening or scrolling the tab never blocks the UI.
     fn explore(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         ui.heading("Explore");
         if snapshot.status.is_none() {
@@ -4168,124 +4356,45 @@ impl App {
             }
             return;
         }
-        // Address set: local wallets first (wallet order), then the genesis
-        // address. Addresses discovered through the activity feed are
-        // appended after the initial ones.
-        let mut addresses: Vec<String> = Vec::new();
-        for (_, address, _) in wallet_addresses(&self.wallet_dir) {
-            if !address.is_empty() && !addresses.contains(&address) {
-                addresses.push(address);
+        if ui.button("Refresh").clicked() {
+            self.next_poll = Instant::now();
+        }
+        let entries = match &snapshot.explore {
+            Some(entries) => entries,
+            None => {
+                ui.label("Loading on-chain activity…");
+                return;
             }
-        }
-        let genesis = genesis_address();
-        if !addresses.contains(&genesis) {
-            addresses.push(genesis);
-        }
-        if addresses.is_empty() {
+        };
+        if entries.is_empty() {
             ui.label("No wallets found on the chain");
             return;
         }
-        // Fetch activity for the current set, then refetch once with any
-        // counterparties the first pass discovered (at most two rounds).
-        let mut txs: Vec<Value> = Vec::new();
-        let mut current = addresses.clone();
-        for _ in 0..2 {
-            if current.is_empty() {
-                break;
-            }
-            let path = format!("/api/activity?address={}", current.join(","));
-            let value = match call(&self.rpc, &self.rpc_token, "GET", &path, None) {
-                Ok(value) => value,
-                Err(error) => {
-                    self.notify(format!("Explore: could not reach the node: {error}"));
-                    return;
-                }
-            };
-            let items = match value.as_array() {
-                Some(items) => items,
-                None => {
-                    self.notify("Explore: unexpected activity response".to_string());
-                    return;
-                }
-            };
-            let mut changed = false;
-            for tx in items {
-                for key in ["from", "to"] {
-                    if let Some(address) = tx.get(key).and_then(Value::as_str)
-                        && !current.iter().any(|known| known == address)
-                    {
-                        current.push(address.to_string());
-                        changed = true;
-                    }
-                }
-            }
-            // Deduplicate: a refetch with a wider address set returns the
-            // same transactions again.
-            for tx in items {
-                let id = tx.get("id").and_then(Value::as_str).unwrap_or("");
-                if !txs.iter().any(|known| field(known, "id") == id) {
-                    txs.push(tx.clone());
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        // Wallet names for the address list (local wallets first).
-        let wallet_entries = wallet_addresses(&self.wallet_dir);
-        for address in &current {
-            let wallet_name = wallet_entries
-                .iter()
-                .find(|(_, candidate, _)| *candidate == *address)
-                .map(|(name, _, _)| name.clone());
-            let balance = match self.balance(address) {
-                Ok((balance, _, _)) => format_amount(balance),
-                Err(_) => "unavailable".to_string(),
-            };
-            // Payments involving this address: `from` (skip coinbase) is
-            // "sent", `to` is "received"; coinbase rewards count as
-            // received subsidy.
-            let mut sent: Vec<&Value> = Vec::new();
-            let mut received: Vec<&Value> = Vec::new();
-            for tx in &txs {
-                let from = tx.get("from").and_then(Value::as_str);
-                let to = tx.get("to").and_then(Value::as_str);
-                let coinbase = tx.get("coinbase").and_then(Value::as_bool).unwrap_or(false);
-                if from == Some(address.as_str()) && !coinbase {
-                    sent.push(tx);
-                }
-                if to == Some(address.as_str()) {
-                    received.push(tx);
-                }
-            }
-            let total = sent.len() + received.len();
+        for entry in entries {
+            let total = entry.sent.len() + entry.received.len();
             egui::Frame::group(ui.style())
                 .fill(PANEL_GOLD)
                 .stroke(egui::Stroke::new(1.0, GOLD_STROKE))
                 .show(ui, |ui| {
                     ui.heading(format!(
                         "{} — {}",
-                        short(address, 12),
-                        wallet_name.unwrap_or_else(|| "other".to_string())
+                        short(&entry.address, 12),
+                        entry.name.as_deref().unwrap_or("other")
                     ));
                     ui.horizontal(|ui| {
                         ui.label("address:");
-                        ui.monospace(short(address, 18));
+                        ui.monospace(short(&entry.address, 18));
                     });
-                    ui.label(format!("balance: {balance} SVC"));
+                    ui.label(format!("balance: {}", entry.balance));
                     if total == 0 {
                         ui.small("No payments for this address.");
                         return;
                     }
-                    let mut lines: Vec<String> = Vec::new();
+                    let mut lines: Vec<String> = Vec::with_capacity(total + 2);
                     lines.push("Sent:".to_string());
-                    for tx in &sent {
-                        lines.push(activity_tx_line(tx));
-                    }
+                    lines.extend(entry.sent.iter().cloned());
                     lines.push("Received:".to_string());
-                    for tx in &received {
-                        lines.push(activity_tx_line(tx));
-                    }
+                    lines.extend(entry.received.iter().cloned());
                     if total > 8 {
                         egui::ScrollArea::vertical()
                             .max_height(220.0)
@@ -4594,6 +4703,103 @@ mod tests {
         ];
         save_contacts(wallet_dir, &contacts).unwrap();
         assert_eq!(load_contacts(wallet_dir), contacts);
+    }
+
+    #[test]
+    fn explore_amounts_use_readable_subunits() {
+        assert_eq!(format_units(0), "0 nSVC");
+        assert_eq!(format_units(1), "10 nSVC");
+        assert_eq!(format_units(567), "5.67 µSVC");
+        assert_eq!(format_units(COIN / 1_000_000), "1 µSVC");
+        assert_eq!(format_units(567_000), "5.67 mSVC");
+        assert_eq!(format_units(4_500_000_000), "45 SVC");
+        assert_eq!(format_units(COIN + 12_340_000), "1.1234 SVC");
+        let line = activity_tx_line(&json!({
+            "block": 42,
+            "id": "abcdef1234567890",
+            "amount": 4_500_000_000_u64,
+            "fee": 567_u64,
+            "timestamp": 1000_u64
+        }));
+        assert!(line.contains("45 SVC (fee 5.67 µSVC)"), "{line}");
+        assert!(!line.contains("4500000000 SVC"), "{line}");
+    }
+
+    #[test]
+    fn explore_fetch_bounds_addresses_and_uses_background_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let requests_server = requests.clone();
+        let server = thread::spawn(move || {
+            for stream in listener.incoming().take(1) {
+                let mut stream = stream.unwrap();
+                let mut buf = [0_u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                requests_server.lock().unwrap().push(path.clone());
+                // Return a coinbase payment plus one counterparty.
+                let body = json!([{
+                    "block": 1,
+                    "id": "tx1",
+                    "from": "COINBASE",
+                    "to": "svc1wallet",
+                    "amount": 4_500_000_000_u64,
+                    "fee": 0_u64,
+                    "timestamp": 1000_u64,
+                    "coinbase": true
+                }])
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let agent = http_agent();
+        let entries = fetch_explore(
+            &agent,
+            &base,
+            "",
+            &[("savings".to_string(), "svc1wallet".to_string())],
+            &[json!({ "name": "savings", "address": "svc1wallet", "balance": 4_500_000_000_u64 })],
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name.as_deref(), Some("savings"));
+        assert_eq!(entries[0].balance, "45 SVC");
+        assert_eq!(entries[0].received.len(), 1);
+        assert!(entries[0].received[0].contains("45 SVC"));
+        assert!(entries[0].sent.is_empty());
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn explore_renders_cached_entries_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_gui_app(dir.path());
+        let snapshot = Snapshot {
+            status: Some(json!({ "height": 1 })),
+            explore: Some(vec![ExploreEntry {
+                address: "svc1wallet".into(),
+                name: Some("savings".into()),
+                balance: "45 SVC".into(),
+                sent: vec!["#1 · abcdef12 · 1.5 SVC (fee 5.67 µSVC) · ts 1".into()],
+                received: vec!["#2 · 12345678 · 45 SVC (fee 0 nSVC) · ts 2".into()],
+            }]),
+            ..Snapshot::default()
+        };
+        let ctx = egui::Context::default();
+        let mut full = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            egui::Window::new("explore-test").show(ctx, |ui| {
+                app.explore(ui, &snapshot);
+            });
+        });
+        full.textures_delta.clear();
     }
 
     #[test]
