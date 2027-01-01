@@ -182,15 +182,14 @@ server walkthrough.
 ```
 
 By default the GUI connects to the public payment node at
-`https://node.savecoin.eu`, loads wallets from `~/home`, creates a `savings` wallet
-when the wallet directory is empty, and continuously auto-mines to that default
-local wallet. Auto-mining retries across temporary node errors and can be turned
-off from the Miner tab or with `--no-auto-mine`. It only auto-starts a local
-`svc-node` when `--rpc` points at a loopback address; a local node uses
-`data/node-gui` for its data and token, and waits for RPC before showing the
-window. The auto-started node's console output is mirrored to the GUI's terminal
-and to `data/node-gui/gui-node.log`; the Overview tab also shows the last 30
-lines. Useful flags:
+`https://node.savecoin.eu` and loads wallets from `~/home`. On first startup it
+does not create a wallet automatically; create or select one in the startup
+picker. Auto-mining is optional (off by default) and can be enabled from the
+Miner tab or CLI flags. The GUI only auto-starts a local `svc-node` when `--rpc`
+points at a loopback address; a local node uses `data/node-gui` for its data and
+token, and waits for RPC before showing the window. The auto-started node's
+console output is mirrored to the GUI's terminal and to `data/node-gui/gui-node.log`;
+the Overview tab also shows the last 30 lines. Useful flags:
 
 ```bash
 svc-gui --rpc 127.0.0.1:9401 --data-dir data/other \
