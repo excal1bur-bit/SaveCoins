@@ -47,6 +47,14 @@ const EXPLORE_MAX_ADDRESSES: usize = 24;
 const EXPLORE_MAX_ROUNDS: usize = 2;
 const EXPLORE_MAX_TXS: usize = 400;
 const EXPLORE_MAX_BALANCE_LOOKUPS: usize = 12;
+/// Public reference node used to estimate how far the local node is behind the
+/// public network (best-effort; never blocks wallet operations).
+const PUBLIC_STATUS_URL: &str = "https://node.savecoin.eu/api/status";
+/// Consider the local node "caught up" when within this many blocks of the
+/// public tip (or ahead of it).
+const SYNC_LAG_BLOCKS: u64 = 16;
+/// How often to ask the public reference node for its current height.
+const PUBLIC_HEIGHT_INTERVAL: Duration = Duration::from_secs(5);
 
 // Shared gold/black palette (mirrors `apply_theme`).
 const GOLD: egui::Color32 = egui::Color32::from_rgb(245, 197, 66);
@@ -136,6 +144,10 @@ struct Snapshot {
     #[allow(dead_code)]
     log: Option<String>,
     error: Option<String>,
+    /// Latest height seen from the public reference node (best-effort).
+    public_height: Option<u64>,
+    /// When `public_height` was last refreshed.
+    public_height_at: Option<Instant>,
 }
 
 /// One address card rendered by the Explore tab. All strings are prepared in
@@ -1205,6 +1217,16 @@ impl App {
                 }
             }
             next.spv = Some(sync_spv(&agent, base, &token, &light, &choice, &mut next));
+            if previous
+                .public_height_at
+                .is_none_or(|at| at.elapsed() >= PUBLIC_HEIGHT_INTERVAL)
+            {
+                next.public_height = fetch_public_height().or(previous.public_height);
+                next.public_height_at = Some(Instant::now());
+            } else {
+                next.public_height = previous.public_height;
+                next.public_height_at = previous.public_height_at;
+            }
             if explore_active {
                 match fetch_explore(&agent, base, &token, &wallet_info, &accounts) {
                     Ok(entries) => next.explore = Some(entries),
@@ -2070,6 +2092,72 @@ fn fetch_agent<F>(
     }
 }
 
+/// Best-effort height of the public network from the reference node. Uses a
+/// short-lived agent with tight timeouts so an unreachable public node never
+/// stalls the local wallet poll.
+fn fetch_public_height() -> Option<u64> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
+        .build();
+    let value = agent
+        .get(PUBLIC_STATUS_URL)
+        .call()
+        .ok()?
+        .into_string()
+        .ok()?;
+    let status: Value = serde_json::from_str(&value).ok()?;
+    status.get("height").and_then(Value::as_u64)
+}
+
+fn local_node_height(snapshot: &Snapshot) -> Option<u64> {
+    snapshot
+        .status
+        .as_ref()
+        .and_then(|status| status.get("height"))
+        .and_then(Value::as_u64)
+}
+
+/// How many blocks the local node is behind the public network, or `None` when
+/// the public reference height is not known yet.
+fn node_sync_lag(snapshot: &Snapshot) -> Option<u64> {
+    let public = snapshot.public_height?;
+    Some(public.saturating_sub(local_node_height(snapshot).unwrap_or(0)))
+}
+
+/// True while the local node is still catching up with the public network,
+/// i.e. further than `SYNC_LAG_BLOCKS` behind the public tip.
+fn is_node_syncing(snapshot: &Snapshot) -> bool {
+    node_sync_lag(snapshot).is_some_and(|lag| lag > SYNC_LAG_BLOCKS)
+}
+
+/// Indeterminate circular loading animation shown while the local node is
+/// syncing with the public network.
+fn sync_progress_circle(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let center = rect.center();
+    let radius = size * 0.38;
+    let width = (size * 0.12).max(2.0);
+    let painter = ui.painter();
+    painter.add(egui::Shape::circle_stroke(
+        center,
+        radius,
+        egui::Stroke::new(width, DIM),
+    ));
+    let angle = ui.ctx().input(|input| input.time) as f32 * 2.4;
+    let span = std::f32::consts::TAU * 0.3;
+    let points: Vec<egui::Pos2> = (0..=16)
+        .map(|step| {
+            let a = angle + span * (step as f32 / 16.0);
+            center + egui::vec2(a.cos(), a.sin()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        points,
+        egui::Stroke::new(width, GOLD_BRIGHT),
+    ));
+}
+
 /// Independently verify the header chain and payment proofs reported by the
 /// node. A node's balance/history answer is never treated as proof of payment:
 /// every confirmed wallet transaction must have a valid Merkle proof against a
@@ -2543,6 +2631,11 @@ impl eframe::App for App {
             self.next_auto_mine = Instant::now() + Duration::from_secs(5);
             self.start_auto_mine();
         }
+        // Keep the sync progress circle animating while the local node is
+        // catching up with the public network.
+        if is_node_syncing(&self.snapshot.lock().unwrap()) {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 
@@ -2622,6 +2715,25 @@ impl App {
         // The balance card stays visible even while the node is briefly
         // unreachable: balances are retained from the last successful poll.
         self.balance_card(ui, snapshot);
+        if is_node_syncing(snapshot) {
+            let local = local_node_height(snapshot).unwrap_or(0);
+            let public = snapshot.public_height.unwrap_or(local);
+            let lag = node_sync_lag(snapshot).unwrap_or(0);
+            egui::Frame::group(ui.style())
+                .fill(PANEL_GOLD)
+                .stroke(egui::Stroke::new(1.0, GOLD_STROKE))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        sync_progress_circle(ui, 28.0);
+                        ui.vertical(|ui| {
+                            ui.colored_label(GOLD_BRIGHT, "Syncing local node with public network");
+                            ui.small(format!(
+                                "Height {local} of {public} · {lag} blocks behind. Wallet balances and sending stay available."
+                            ));
+                        });
+                    });
+                });
+        }
         self.node_status_line(ui, snapshot);
 
         let Some(status) = &snapshot.status else {
@@ -2931,6 +3043,7 @@ impl App {
             .as_ref()
             .map(|spv| field(spv, "status") == "syncing")
             .unwrap_or(false);
+        let syncing = is_node_syncing(snapshot);
         let (text, color) = match &snapshot.status {
             Some(status) => {
                 let height = number(status, "height");
@@ -2945,10 +3058,23 @@ impl App {
                 } else {
                     ""
                 };
-                let state = if spv_syncing { "syncing" } else { "online" };
+                let state = if syncing || spv_syncing {
+                    "syncing"
+                } else {
+                    "online"
+                };
+                let height_part = if syncing {
+                    let public = snapshot
+                        .public_height
+                        .unwrap_or_else(|| local_node_height(snapshot).unwrap_or(0));
+                    let lag = node_sync_lag(snapshot).unwrap_or(0);
+                    format!("height {height}/{public} ({lag} blocks behind)")
+                } else {
+                    format!("height {height}")
+                };
                 (
                     format!(
-                        "Node: {state}{local} · height {height} · peers {peers} · mempool {mempool}"
+                        "Node: {state}{local} · {height_part} · peers {peers} · mempool {mempool}"
                     ),
                     GOLD_BRIGHT,
                 )
@@ -2959,6 +3085,10 @@ impl App {
             ),
         };
         ui.horizontal(|ui| {
+            if syncing {
+                sync_progress_circle(ui, 16.0);
+                ui.add_space(4.0);
+            }
             ui.colored_label(color, text);
         });
     }
@@ -5210,5 +5340,26 @@ mod tests {
         app.password = "settings-pass-456".to_string();
         app.unlock_wallet();
         assert!(app.unlocked.is_some() && !app.migrate_open);
+    }
+
+    #[test]
+    fn sync_indicator_waits_until_within_lag_of_public_height() {
+        let mut snapshot = Snapshot {
+            status: Some(json!({ "height": 100 })),
+            public_height: Some(100 + SYNC_LAG_BLOCKS + 1),
+            ..Snapshot::default()
+        };
+        assert!(is_node_syncing(&snapshot));
+        assert_eq!(node_sync_lag(&snapshot), Some(SYNC_LAG_BLOCKS + 1));
+
+        // Within the allowed lag (including caught up or ahead): stop showing it.
+        snapshot.public_height = Some(100 + SYNC_LAG_BLOCKS);
+        assert!(!is_node_syncing(&snapshot));
+        snapshot.public_height = Some(50);
+        assert!(!is_node_syncing(&snapshot));
+
+        // Without a public reference height, do not show a permanent spinner.
+        snapshot.public_height = None;
+        assert!(!is_node_syncing(&snapshot));
     }
 }
