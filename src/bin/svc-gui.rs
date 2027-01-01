@@ -69,8 +69,6 @@ const GOLD_STROKE: egui::Color32 = egui::Color32::from_rgb(110, 82, 21);
 const DEFAULT_LOCAL_NODE: &str = "http://127.0.0.1:9400";
 /// Initial first contact for a fresh local node.
 const DEFAULT_BOOTSTRAP: &str = "node.savecoin.eu:9411";
-/// Preferred wallet name for automatic mining rewards when present.
-const DEFAULT_WALLET_NAME: &str = "savings";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -476,23 +474,12 @@ fn wallet_addresses(wallet_dir: &Path) -> Vec<(String, String, bool)> {
     entries
 }
 
-/// Plain wallets ordered for automatic mining and initial distribution.
-/// `savings` is the main wallet; `bitcoin`/`newcoin` are allocation wallets
-/// and older `miner`/`bob` wallets are fallbacks. Encrypted wallets are
-/// skipped because they cannot be unlocked silently at startup.
+/// Plain wallets eligible for automatic mining (encrypted wallets are
+/// skipped because they cannot be unlocked silently at startup).
 fn initial_wallets(wallet_dir: &Path) -> Vec<(String, String)> {
-    fn rank(name: &str) -> u8 {
-        match name {
-            DEFAULT_WALLET_NAME => 0,
-            "bitcoin" => 1,
-            "newcoin" => 2,
-            "miner" => 3,
-            "bob" => 4,
-            _ => 5,
-        }
-    }
     let mut entries = wallet_addresses(wallet_dir);
-    entries.sort_by_key(|(name, _, usable)| (!usable, rank(name), name.clone()));
+    // Stable, name-sorted order; no preferred wallet name.
+    entries.sort_by(|a, b| (!a.2).cmp(&(!b.2)).then(a.0.cmp(&b.0)));
     entries
         .into_iter()
         .filter(|(_, _, usable)| *usable)
@@ -500,8 +487,7 @@ fn initial_wallets(wallet_dir: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Address that automatic mining pays to: the first usable wallet in the
-/// default order (prefers `savings` when present).
+/// Address that automatic mining pays to: the first usable wallet.
 fn default_wallet_address(wallet_dir: &Path) -> Option<String> {
     initial_wallets(wallet_dir)
         .into_iter()
@@ -4133,7 +4119,7 @@ impl App {
                         ui.add_sized(
                             [280.0, 20.0],
                             egui::TextEdit::singleline(&mut self.new_name)
-                                .hint_text("e.g. savings"),
+                                .hint_text("e.g. my-wallet"),
                         );
                     });
                     ui.horizontal(|ui| {
@@ -4866,13 +4852,13 @@ mod tests {
             &agent,
             &base,
             "",
-            &[("savings".to_string(), "svc1wallet".to_string())],
-            &[json!({ "name": "savings", "address": "svc1wallet", "balance": 4_500_000_000_u64 })],
+            &[("my-wallet".to_string(), "svc1wallet".to_string())],
+            &[json!({ "name": "my-wallet", "address": "svc1wallet", "balance": 4_500_000_000_u64 })],
         )
         .unwrap();
         server.join().unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].name.as_deref(), Some("savings"));
+        assert_eq!(entries[0].name.as_deref(), Some("my-wallet"));
         assert_eq!(entries[0].balance, "45 SVC");
         assert_eq!(entries[0].received.len(), 1);
         assert!(entries[0].received[0].contains("45 SVC"));
@@ -4888,7 +4874,7 @@ mod tests {
             status: Some(json!({ "height": 1 })),
             explore: Some(vec![ExploreEntry {
                 address: "svc1wallet".into(),
-                name: Some("savings".into()),
+                name: Some("my-wallet".into()),
                 balance: "45 SVC".into(),
                 sent: vec!["#1 · abcdef12 · 1.5 SVC (fee 5.67 µSVC) · ts 1".into()],
                 received: vec!["#2 · 12345678 · 45 SVC (fee 0 nSVC) · ts 2".into()],
