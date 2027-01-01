@@ -35,7 +35,7 @@
     </p>
     <article class="markdown">
 <h1 id="savecoins-a-tor-native-and-clearnet-experimental-cash-system">SaveCoins: A Tor-Native and Clearnet Experimental Cash System</h1>
-<p><strong>Version 0.5 — 23 December 2026</strong><br>
+<p><strong>Version 1.0.0 — 1 January 2027</strong><br>
 <strong>Network:</strong> <code>svc-v2</code> · <strong>Protocol:</strong> 5.0.0 (frozen, <a href="SPEC-v5.md"><code>SPEC-v5.md</code></a>) · <strong>Status:</strong> experimental public beta network</p>
 <h2 id="abstract">Abstract</h2>
 <p>We propose SaveCoins, an account-based electronic cash whose peer-to-peer
@@ -50,7 +50,7 @@ piece is fully validated before it is appended.</p>
 by signed transfers. Accounts carry a balance and a strictly increasing send
 nonce. The automatic fee follows Bitcoin's size-based model: the serialized
 transaction size in bytes multiplied by 1 base unit (the equivalent of
-1 sat/vB), independent of the amount, and it is credited to the miner of the
+0.1 sat/vB floor), estimated dynamically from mempool congestion (Bitcoin-style), and it is credited to the miner of the
 block that confirms the transfer. Coins are produced only by proof-of-work
 mining, so fee income follows work rather than a privileged collector.</p>
 <p>The <code>svc-v2</code> chain begins with a deterministic genesis block and has no
@@ -321,18 +321,13 @@ pub fn auto_fee(tx: &amp;Transaction) -&gt; u64 {
     }
 }
 </code></pre>
-<p>A typical transfer pays around 550 base units (<code>~0.0000055 SVC</code>). A 1 SVC and
-a 1,000 SVC transfer pay essentially the same fee; only the decimal width of the
-amount changes the size slightly.</p>
+<p>A typical transfer pays around 57 base units at the 0.1 sat/vB floor (<code>~0.00000057 SVC</code>);
+under mempool congestion the quoted rate rises so the transaction competes for the next block.</p>
 <p>Wallets never ask the user for a fee. They send the transaction fields to
-<code>POST /api/fee</code>; the node returns the size-based quote and the wallet signs
-that exact fee. Higher fees remain valid at consensus level. Fees are credited
-to the miner of the block that includes
-the transaction. This is intended to make fee income follow work. Equal
-distribution across all connected peers would be vulnerable to Sybil attacks:
-one operator could join with many identities and claim many shares. Sybil-
-resistant identity or staking would be required before per-peer splitting could
-be safe.</p>
+<code>POST /api/fee</code>; the node returns a congestion-based quote (mempool-aware, 1-block target,
+0.1 sat/vB floor) and the wallet signs that fee. Higher fees remain valid. Fees are credited
+to the miner of the block that includes the transaction. This preserves the existing blockchain
+and transaction format; nodes below v1.0.0 may reject new lower-fee transactions until upgraded.</p>
 <p>The GUI runs one throttled miner by default. Pending transactions trigger a
 block immediately; otherwise it mines at most once per <code>--mine-interval</code>
 (default 30 seconds). <code>--no-auto-mine</code> disables it.</p>

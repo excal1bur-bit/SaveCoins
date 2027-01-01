@@ -213,11 +213,9 @@ jobs:
           tag_name: ${{ steps.ver.outputs.version }}
           name: SaveCoins ${{ steps.ver.outputs.version }}
           draft: false
-          prerelease: true
+          prerelease: false
           generate_release_notes: true
-          # GitHub rejects make_latest: true on prereleases; keep the last stable
-          # release as "Latest" until the real-value launch gates are cleared.
-          make_latest: false
+          make_latest: true
           overwrite_files: true
           fail_on_unmatched_files: false
           files: |

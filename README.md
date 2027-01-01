@@ -245,10 +245,12 @@ svc-wallet --wallet-dir data/wallet1 --rpc-data-dir data/node1 transfer \
   --from alice --to <svc1...> --amount 1.5
 ```
 
-Amounts are decimal SVC (`1 SVC = 10^8` base units). The node calculates the
-fee automatically from the signed transaction size at 1 base unit per byte
-(the Bitcoin `sat/vB` model); wallets do not expose a fee override. The fee is
-paid to the miner that confirms the transfer. Encrypted wallets use
+Amounts are decimal SVC (`1 SVC = 10^8` base units). The node calculates a
+Bitcoin-style fee automatically: a congestion-based estimate from mempool
+state (like Bitcoin fee estimation) with a minimum relay/consensus floor of
+0.1 base unit per byte (0.1 sat/vB equivalent). Wallets do not expose a fee
+override. The fee is paid to the miner that confirms the transfer. Encrypted
+wallets use
 PBKDF2-HMAC-SHA512 (200k rounds) plus AES-256-GCM; the format is unaudited.
 
 ## Miner CLI
@@ -283,7 +285,7 @@ with `--address`.
   over the full 64-byte SHA-512 digest, with no truncation.
 - Account state: `balance`, `nonce`; strict sequential nonces, no double spends.
 - Coinbase: exactly one per block; subsidy starts at 50 SVC, halves every 420,000 blocks, and is bound to the miner address and height.
-- Fees: Bitcoin-style size-based minimum (1 base unit per serialized byte); the node quotes it automatically and every included fee is credited to the block miner in addition to the subsidy.
+- Fees: Bitcoin-style dynamic fee estimation. The node quotes a congestion-based fee (mempool-aware, 1-block target) with a minimum relay/consensus floor of 0.1 base unit per byte (0.1 sat/vB equivalent); every included fee is credited to the block miner in addition to the subsidy.
 - Supply: hard cap of 42,000,000 SVC total, reached by the halving schedule; transaction fees only redistribute existing coins.
 - Fork choice: the heaviest fully validated chain wins, measured by cumulative work with a deterministic tip-hash tie-break.
 - Full replay validation on startup; no trust in stored account state.

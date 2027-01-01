@@ -3233,9 +3233,8 @@ impl App {
         });
         let fee = self.estimated_send_fee();
         ui.small(format!(
-            "Automatic network fee ≈ {} SVC ({} base units/byte). The fee is quoted by the node when available.",
+            "Automatic network fee ≈ {} SVC (Bitcoin-style congestion estimate, min 0.1 sat/vB). The node quotes the exact fee when available.",
             format_amount(fee),
-            savecoins::core::tx::FEE_RATE_PER_BYTE
         ));
 
         ui.add_space(4.0);
@@ -3779,9 +3778,8 @@ impl App {
             _ => 0,
         };
         ui.small(format!(
-            "Automatic Bitcoin-style fee: ≈ {} SVC (size × {} base units/byte) → miner that confirms the transfer",
+            "Automatic Bitcoin-style fee: ≈ {} SVC (congestion estimate, min 0.1 sat/vB) → miner that confirms the transfer",
             format_amount(estimated_fee),
-            savecoins::core::tx::FEE_RATE_PER_BYTE
         ));
         ui.horizontal(|ui| {
             if ui.button("Sign and broadcast").clicked() {

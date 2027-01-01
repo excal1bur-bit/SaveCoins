@@ -578,7 +578,7 @@ fn route(
         ("GET", "/api/checkpoints") => checkpoints_json(),
         ("GET", "/api/balance") => balance_json(context, query),
         ("GET", "/api/activity") => activity_json(context, query),
-        ("POST", "/api/fee") => fee_json(body),
+        ("POST", "/api/fee") => fee_json(context, body),
         ("POST", "/api/tx") => submit_tx(context, body),
         ("POST", "/api/block") => submit_block(context, body),
         ("POST", "/api/peers") => add_peer(context, body),
@@ -648,8 +648,10 @@ fn status_json(context: &RpcContext) -> Result<Value> {
             .map(|keys| keys.lock().unwrap().len())
             .unwrap_or(0),
         "p2p_paused": context.peers_paused.load(Ordering::Relaxed),
-        "fee_policy": "size_to_block_miner",
-        "fee_rate_per_byte": tx::FEE_RATE_PER_BYTE,
+        "fee_policy": "congestion_to_block_miner",
+        "min_relay_feerate_per_kvb": tx::MIN_RELAY_FEE_RATE_PER_KVB,
+        "min_relay_feerate_sat_per_vb": (tx::MIN_RELAY_FEE_RATE_PER_KVB as f64) / 1000.0,
+        "fee_rate_per_byte": tx::MIN_RELAY_FEE_RATE_PER_KVB, // compat alias (units/kvB)
         "max_supply": tx::MAX_SUPPLY,
         "max_supply_svc": tx::MAX_SUPPLY / tx::COIN,
         "mempool": context.mempool.lock().unwrap().len(),
@@ -851,8 +853,10 @@ fn balance_json(context: &RpcContext, query: &str) -> Result<Value> {
         "balance": account.balance,
         "nonce": account.nonce,
         "pending_nonce": pending_nonce,
-        "fee_policy": "size_to_block_miner",
-        "fee_rate_per_byte": tx::FEE_RATE_PER_BYTE,
+        "fee_policy": "congestion_to_block_miner",
+        "min_relay_feerate_per_kvb": tx::MIN_RELAY_FEE_RATE_PER_KVB,
+        "min_relay_feerate_sat_per_vb": (tx::MIN_RELAY_FEE_RATE_PER_KVB as f64) / 1000.0,
+        "fee_rate_per_byte": tx::MIN_RELAY_FEE_RATE_PER_KVB, // compat alias (units/kvB)
     }))
 }
 
@@ -911,10 +915,11 @@ fn activity_json(context: &RpcContext, query: &str) -> Result<Value> {
     Ok(json!(activity))
 }
 
-/// Bitcoin-style fee quote: the caller sends the transaction fields (fee and
-/// signature may be empty), and the node computes the minimum fee from the
-/// serialized transaction size at the network's base-units-per-byte rate.
-fn fee_json(body: &[u8]) -> Result<Value> {
+/// Bitcoin-style fee quote: the caller sends transaction fields (fee/signature
+/// may be empty). The node estimates a congestion-based fee rate from mempool
+/// state (like Bitcoin's fee estimation), with a 0.1-sat/vbyte minimum floor.
+/// `target_blocks` (default 1) selects the confirmation horizon.
+fn fee_json(context: &RpcContext, body: &[u8]) -> Result<Value> {
     let mut tx: Transaction = serde_json::from_slice(body)?;
     if !tx::is_valid_address(&tx.from) || !tx::is_valid_address(&tx.to) {
         bail!("invalid sender or recipient address");
@@ -924,13 +929,23 @@ fn fee_json(body: &[u8]) -> Result<Value> {
     }
     tx.fee = 0;
     tx.signature.clear();
-    let fee = tx::auto_fee(&tx);
+    let mempool = context.mempool.lock().unwrap().clone();
+    let target_blocks: u64 = 1;
+    let rate = tx::estimate_feerate_per_kvb(&mempool, target_blocks);
+    let fee = tx::fee_for_rate(&tx, rate);
+    let min_fee = tx::min_fee_for_tx(&tx);
     tx.fee = fee;
     Ok(json!({
         "fee": fee,
+        "min_fee": min_fee,
         "size": tx::serialized_size(&tx),
-        "fee_rate_per_byte": tx::FEE_RATE_PER_BYTE,
-        "fee_policy": "size_to_block_miner",
+        "feerate_per_kvb": rate,
+        "feerate_sat_per_vb": (rate as f64) / 1000.0,
+        "min_feerate_per_kvb": tx::MIN_RELAY_FEE_RATE_PER_KVB,
+        "target_blocks": target_blocks,
+        "mempool_txs": mempool.len(),
+        "fee_policy": "congestion_to_block_miner",
+        "fee_rate_per_byte": tx::MIN_RELAY_FEE_RATE_PER_KVB
     }))
 }
 
@@ -1093,7 +1108,7 @@ fn help_json() -> Value {
             "GET /api/proof?txid=<128 hex chars>", "GET /api/checkpoints",
             "GET /api/chain?from=0 (full chain as JSONL; drop the response into <data-dir>/chain.jsonl)",
             "GET /api/peers", "GET /api/peers/status", "GET /api/identity", "GET /api/seeds",
-            "GET /api/mempool", "GET /api/balance?address=svc1… (balance, nonce, pending_nonce, fee_policy, fee_rate_per_byte)",
+            "GET /api/mempool", "GET /api/balance?address=svc1… (balance, nonce, pending_nonce, fee_policy, min_relay_feerate_per_kvb)",
             "GET /api/activity?address=svc1…,svc1…",
             "POST /api/fee (transaction fields; returns the automatic size-based fee)",
             "POST /api/tx", "POST /api/block", "POST /api/peers {\"endpoint\":\"onion:80 | host:port\"}",
@@ -1487,13 +1502,24 @@ mod tests {
             "public_key": "a".repeat(134),
             "signature": "",
         });
-        let value = fee_json(template.to_string().as_bytes()).unwrap();
+        let mut tx: Transaction = serde_json::from_value(template.clone()).unwrap();
+        tx.fee = 0;
+        tx.signature.clear();
+        let expected = tx::min_fee_for_tx(&tx);
+        let context = RpcContext::new(
+            Arc::new(Mutex::new(Chain::new())),
+            Arc::new(Mutex::new(PeerStore::new(None))),
+            Arc::new(Mutex::new(Vec::new())),
+            format!("{}.onion", "a".repeat(56)),
+            80,
+            "key".into(),
+        );
+        let value = fee_json(&context, template.to_string().as_bytes()).unwrap();
         let fee = value["fee"].as_u64().unwrap();
-        let tx: Transaction = serde_json::from_value(template).unwrap();
-        assert_eq!(fee, tx::auto_fee(&tx));
-        assert!(fee > 100 && fee < 10_000);
-        assert_eq!(value["fee_rate_per_byte"], tx::FEE_RATE_PER_BYTE);
-        assert!(fee_json(br#"{"from":"bad","to":"bad","amount":1}"#).is_err());
+        assert_eq!(fee, expected);
+        assert!(fee >= 1 && fee < 2_000);
+        assert_eq!(value["min_feerate_per_kvb"], tx::MIN_RELAY_FEE_RATE_PER_KVB);
+        assert!(fee_json(&context, br#"{"from":"bad","to":"bad","amount":1}"#).is_err());
     }
 
     #[test]

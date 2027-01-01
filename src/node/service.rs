@@ -1562,8 +1562,27 @@ fn accept_tx(state: &NodeState, tx: &Transaction) -> bool {
     }
     drop(chain);
     let mut mempool = state.mempool.lock().unwrap();
-    if mempool.len() >= MAX_MEMPOOL || mempool.iter().any(|existing| existing.id() == tx.id()) {
+    if mempool.iter().any(|existing| existing.id() == tx.id()) {
         return false;
+    }
+    // Keep mempool bounded; when full, evict the lowest-fee-rate tx if the new
+    // one pays more (Bitcoin-style mempool policy).
+    if mempool.len() >= MAX_MEMPOOL {
+        if let Some((idx, _)) = mempool
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, t)| (crate::core::tx::feerate_per_kvb(t), t.fee))
+        {
+            let victim_rate = crate::core::tx::feerate_per_kvb(&mempool[idx]);
+            let new_rate = crate::core::tx::feerate_per_kvb(tx);
+            if new_rate > victim_rate {
+                mempool.swap_remove(idx);
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
     }
     mempool.push(tx.clone());
     true

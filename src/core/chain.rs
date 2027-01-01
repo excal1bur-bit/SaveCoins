@@ -558,13 +558,15 @@ impl Chain {
         let mut txs = vec![Transaction::coinbase(miner, self.height() + 1, timestamp)];
         let mut accounts = self.accounts.clone();
         let mut seen = HashSet::new();
-        // Nonces are sequential per sender, so a higher-fee later nonce must
-        // never jump ahead of an earlier one from the same account.
+        // Nonces are sequential per sender, so a higher-fee-rate later nonce
+        // must never jump ahead of an earlier one from the same account.
+        // Within the same sender/nonce, prefer higher fee rate (Bitcoin-style).
         let mut sorted: Vec<&Transaction> = mempool.iter().collect();
         sorted.sort_by(|a, b| {
             a.from
                 .cmp(&b.from)
                 .then(a.nonce.cmp(&b.nonce))
+                .then(crate::core::tx::feerate_per_kvb(b).cmp(&crate::core::tx::feerate_per_kvb(a)))
                 .then(b.fee.cmp(&a.fee))
                 .then(a.id_hex().cmp(&b.id_hex()))
         });

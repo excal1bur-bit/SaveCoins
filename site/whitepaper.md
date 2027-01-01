@@ -1,7 +1,7 @@
 # SaveCoins: A Tor-Native and Clearnet Experimental Cash System
 
-**Version 0.5 — 23 December 2026**<br>
-**Network:** `svc-v2` · **Protocol:** 5.0.0 (frozen, [`SPEC-v5.md`](SPEC-v5.md)) · **Status:** experimental public beta network
+**Version 1.0.0 — 1 January 2027**<br>
+**Network:** `svc-v2` · **Protocol:** 5.0.0 (frozen, [`SPEC-v5.md`](SPEC-v5.md)) · **Status:** public v1.0.0 (dynamic fees, 0.1 sat/vB floor)
 
 ## Abstract
 
@@ -16,11 +16,13 @@ piece is fully validated before it is appended.
 
 The ledger is a sequence of blocks containing one coinbase transaction followed
 by signed transfers. Accounts carry a balance and a strictly increasing send
-nonce. The automatic fee follows Bitcoin's size-based model: the serialized
-transaction size in bytes multiplied by 1 base unit (the equivalent of
-1 sat/vB), independent of the amount, and it is credited to the miner of the
-block that confirms the transfer. Coins are produced only by proof-of-work
-mining, so fee income follows work rather than a privileged collector.
+nonce. Fees use a Bitcoin-style dynamic model: the node estimates a congestion-
+based fee rate from mempool state (1-block confirmation target) and quotes a
+fee of `size_bytes * feerate / 1000`, with a minimum relay/consensus floor of
+0.1 base unit per byte (0.1 sat/vB equivalent). The fee is credited to the
+miner of the block that confirms the transfer. Coins are produced only by
+proof-of-work mining, so fee income follows work rather than a privileged
+collector.
 
 The `svc-v2` chain begins with a deterministic genesis block and has no
 premine or preset allocation. The subsidy is Bitcoin-style in its halving shape:
@@ -318,44 +320,40 @@ converge after exchanging manifests.
 ## 5. Fees and miner incentives
 
 The automatic fee uses Bitcoin's algorithm: fee = serialized transaction size
-in bytes × fee rate. SaveCoins uses a fixed consensus rate of 1 base unit per
-byte, the analogue of Bitcoin's 1 sat/vB relay floor:
+in bytes × fee rate (base units per 1000 bytes, giving sub-byte precision).
+SaveCoins uses a congestion-based mempool estimate (Bitcoin-style, 1-block
+target) with a minimum relay/consensus floor of 100 base units/kvB = 0.1 base
+unit/byte (0.1 sat/vB equivalent):
 
 ```rust
 // src/core/tx.rs
-pub const FEE_RATE_PER_BYTE: u64 = 1;
-pub const SIGNATURE_BYTES: u64 = 132;
+pub const MIN_RELAY_FEE_RATE_PER_KVB: u64 = 100; // 0.1 sat/vB
 
-pub fn serialized_size(tx: &Transaction) -> u64 {
-    tx.canonical().len() as u64 + SIGNATURE_BYTES
-}
-
-pub fn auto_fee(tx: &Transaction) -> u64 {
-    if tx.amount == 0 { return 0; }
-    // The fee is part of the canonical payload, so iterate until the quote
-    // covers its own decimal representation.
-    let mut fee = 1;
+pub fn fee_for_rate(tx: &Transaction, rate_per_kvb: u64) -> u64 {
+    let rate = rate_per_kvb.max(MIN_RELAY_FEE_RATE_PER_KVB);
+    let mut fee = fee_for_size(serialized_size(tx), rate).max(1);
     loop {
-        let mut probe = tx.clone();
-        probe.fee = fee;
-        let next = (serialized_size(&probe) * FEE_RATE_PER_BYTE).max(1);
+        let mut probe = tx.clone(); probe.fee = fee;
+        let next = fee_for_size(serialized_size(&probe), rate).max(1);
         if next == fee { return fee; }
         fee = next;
     }
 }
+
+pub fn estimate_fee_for_tx(tx: &Transaction, mempool: &[Transaction], target_blocks: u64) -> u64 {
+    fee_for_rate(tx, estimate_feerate_per_kvb(mempool, target_blocks))
+}
 ```
 
-A typical transfer pays around 550 base units (`~0.0000055 SVC`). A 1 SVC and
-a 1,000 SVC transfer pay essentially the same fee; only the decimal width of the
-amount changes the size slightly.
+A typical transfer pays around 57 base units at the 0.1 sat/vB floor (`~0.00000057 SVC`); under
+mempool congestion the quoted rate rises so the transaction competes for the next block.
 
 Wallets never ask the user for a fee. They send the transaction fields to
-`POST /api/fee`; the node returns the size-based quote and the wallet signs
-that exact fee. Higher fees remain valid at consensus level. Fees are credited
-to the miner of the block that includes
-the transaction. This is intended to make fee income follow work. Equal
-distribution across all connected peers would be vulnerable to Sybil attacks:
-one operator could join with many identities and claim many shares. Sybil-
+`POST /api/fee`; the node returns a congestion-based quote and the wallet signs
+that fee. Higher fees remain valid. Fees are credited to the miner of the block
+that includes the transaction. This preserves the existing blockchain and
+transaction format (no chain reset); nodes below v1.0.0 may reject the new
+lower-fee transactions until upgraded, which is an expected rollout detail.
 resistant identity or staking would be required before per-peer splitting could
 be safe.
 
@@ -411,6 +409,7 @@ win at the same nonce.
 sorted.sort_by(|a, b| {
     a.from.cmp(&b.from)
         .then(a.nonce.cmp(&b.nonce))
+        .then(feerate_per_kvb(b).cmp(&feerate_per_kvb(a)))
         .then(b.fee.cmp(&a.fee))
         .then(a.id_hex().cmp(&b.id_hex()))
 });
@@ -506,7 +505,7 @@ The local JSON RPC is the boundary between the node and user-facing tools:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/status` | height, tip, peers, fee policy, 42M supply cap |
+| GET | `/api/status` | height, tip, peers, dynamic fee policy, 42M supply cap |
 | GET | `/api/balance?address=…` | balance, nonce, `pending_nonce` |
 | GET | `/api/activity?address=…` | confirmed and pending history |
 | GET | `/api/template?miner=…` | unsigned mining template |

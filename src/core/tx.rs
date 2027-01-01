@@ -64,10 +64,14 @@ pub fn block_subsidy(height: u64) -> u64 {
     }
     nominal
 }
-/// Bitcoin-style minimum fee rate in base units per serialized byte. This is
-/// the equivalent of Bitcoin's 1 sat/vB relay floor: fees depend on transaction
-/// size, not on the transferred amount.
-pub const FEE_RATE_PER_BYTE: u64 = 1;
+/// Minimum relay fee rate, in base units per 1000 bytes (Bitcoin "sat/kvB"
+/// style). 100 = 0.1 base unit/byte, matching Bitcoin Core's low default relay
+/// floor. Rates are integer base-units-per-kvB so sub-1-per-byte floors are
+/// exact without floating point.
+pub const MIN_RELAY_FEE_RATE_PER_KVB: u64 = 100;
+/// Backward-compatible name: interpreted as base units per kilobyte (not per
+/// byte). Kept for RPC/status field stability.
+pub const FEE_RATE_PER_BYTE: u64 = MIN_RELAY_FEE_RATE_PER_KVB;
 
 /// Compact P-521 ECDSA signature size. The signature is excluded from the
 /// canonical signing payload, but it still occupies space in the transaction,
@@ -192,25 +196,36 @@ pub fn genesis_address() -> String {
 
 /// Serialized transaction size used for Bitcoin-style fee estimation: the
 /// canonical payload plus the compact signature. `fee` is part of the canonical
-/// payload, so callers that do not know the final fee should use [`auto_fee`].
+/// payload, so callers that do not know the final fee should use [`fee_for_tx`].
 pub fn serialized_size(tx: &Transaction) -> u64 {
     (tx.canonical().len() as u64).saturating_add(SIGNATURE_BYTES)
 }
 
-/// Automatically calculated fee: `serialized_size * FEE_RATE_PER_BYTE` for any
-/// non-zero transfer. Because the fee itself is part of the canonical payload,
-/// iterate until the quoted fee covers its own decimal representation.
-pub fn auto_fee(tx: &Transaction) -> u64 {
+/// Fee for a serialized size at a given rate (base units per 1000 bytes),
+/// rounding up so the paid rate is never below the requested rate.
+pub fn fee_for_size(size_bytes: u64, rate_per_kvb: u64) -> u64 {
+    size_bytes.saturating_mul(rate_per_kvb).saturating_add(999) / 1000
+}
+
+/// Minimum relay/consensus fee for a transaction at the base relay floor
+/// (0.1 base unit/byte = 100 base units/kvB, Bitcoin-style). Because the fee
+/// field is part of the serialized transaction, iterate until the fee covers
+/// its own encoding.
+pub fn min_fee_for_tx(tx: &Transaction) -> u64 {
+    fee_for_rate(tx, MIN_RELAY_FEE_RATE_PER_KVB)
+}
+
+/// Fee for a transaction at `rate_per_kvb` (base units per 1000 bytes).
+pub fn fee_for_rate(tx: &Transaction, rate_per_kvb: u64) -> u64 {
     if tx.amount == 0 {
         return 0;
     }
-    let mut fee = FEE_RATE_PER_BYTE.max(1);
+    let rate = rate_per_kvb.max(MIN_RELAY_FEE_RATE_PER_KVB);
+    let mut fee = fee_for_size(serialized_size(tx), rate).max(1);
     for _ in 0..8 {
         let mut probe = tx.clone();
         probe.fee = fee;
-        let required = serialized_size(&probe)
-            .saturating_mul(FEE_RATE_PER_BYTE)
-            .max(1);
+        let required = fee_for_size(serialized_size(&probe), rate).max(1);
         if required == fee {
             break;
         }
@@ -219,10 +234,71 @@ pub fn auto_fee(tx: &Transaction) -> u64 {
     fee
 }
 
-/// Consensus minimum. Kept as an alias because wallets and validation both
-/// use the same calculation.
+/// Recommended fee at the minimum relay rate. Kept for backward-compatible
+/// callers; prefer `fee_for_rate` / node fee estimation for congestion-aware
+/// quotes.
+pub fn auto_fee(tx: &Transaction) -> u64 {
+    min_fee_for_tx(tx)
+}
+
+/// Consensus minimum. Lowered to the 0.1-sat/vbyte-equivalent relay floor so
+/// low-fee transactions remain valid while keeping spam resistance.
 pub fn minimum_fee(tx: &Transaction) -> u64 {
-    auto_fee(tx)
+    min_fee_for_tx(tx)
+}
+
+/// Effective fee rate in base units per 1000 bytes (sat/kvB style).
+pub fn feerate_per_kvb(tx: &Transaction) -> u64 {
+    let size = serialized_size(tx).max(1);
+    tx.fee.saturating_mul(1000) / size
+}
+
+/// Policy target block size used for congestion fee estimation (bytes).
+/// This is a node policy constant, not consensus.
+pub const TARGET_BLOCK_BYTES: u64 = 1_000_000;
+
+/// Estimate a congestion-based fee rate (base units per 1000 bytes), Bitcoin-style:
+/// pick the lowest fee rate that would still make it into one of the next
+/// `target_blocks` blocks given current mempool congestion, but never below the
+/// 0.1-sat/vbyte relay floor.
+pub fn estimate_feerate_per_kvb(mempool: &[Transaction], target_blocks: u64) -> u64 {
+    let target_blocks = target_blocks.max(1);
+    let mut rates: Vec<(u64, u64)> = mempool
+        .iter()
+        .map(|tx| (feerate_per_kvb(tx), serialized_size(tx)))
+        .collect();
+    // Highest fee rate first, like block template selection.
+    rates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let capacity = TARGET_BLOCK_BYTES.saturating_mul(target_blocks);
+    let mut used: u64 = 0;
+    let mut needed = MIN_RELAY_FEE_RATE_PER_KVB;
+    for (rate, size) in rates {
+        if used.saturating_add(size) > capacity {
+            // This tx would not fit in the target window at current congestion;
+            // a tx must beat this rate tier to be preferred.
+            needed = rate.saturating_add(1).max(needed);
+            break;
+        }
+        used = used.saturating_add(size);
+        needed = MIN_RELAY_FEE_RATE_PER_KVB;
+    }
+    // If mempool already fills/exceeds the target window, bump above the
+    // lowest included rate.
+    if used >= capacity
+        && let Some((rate, _)) = mempool
+            .iter()
+            .map(|tx| (feerate_per_kvb(tx), serialized_size(tx)))
+            .min_by_key(|(rate, _)| *rate)
+    {
+        needed = needed.max(rate.saturating_add(1));
+    }
+    needed.max(MIN_RELAY_FEE_RATE_PER_KVB)
+}
+
+/// Recommended fee for `tx` given mempool congestion and confirmation target.
+pub fn estimate_fee_for_tx(tx: &Transaction, mempool: &[Transaction], target_blocks: u64) -> u64 {
+    let rate = estimate_feerate_per_kvb(mempool, target_blocks);
+    fee_for_rate(tx, rate)
 }
 
 pub fn check_transfer(tx: &Transaction) -> Result<()> {
@@ -233,7 +309,7 @@ pub fn check_transfer(tx: &Transaction) -> Result<()> {
         bail!("transfer amount must be positive");
     }
     if tx.fee < minimum_fee(tx) {
-        bail!("fee below consensus minimum");
+        bail!("fee below minimum relay fee");
     }
     if address_from_public_key(&tx.public_key)? != tx.from {
         bail!("public key does not match sender address");
@@ -269,9 +345,13 @@ mod tests {
         let fee = auto_fee(&tx);
         let mut probe = tx.clone();
         probe.fee = fee;
-        assert_eq!(fee, serialized_size(&probe));
-        assert!(fee > 100);
-        assert!(fee < 10_000);
+        // 0.1 sat/vbyte floor => 100 base units per 1000 bytes (rounded up).
+        assert_eq!(
+            fee,
+            fee_for_size(serialized_size(&probe), MIN_RELAY_FEE_RATE_PER_KVB)
+        );
+        assert!(fee >= 1);
+        assert!(fee < 2_000);
 
         // Larger amounts only add a few decimal digits, so the fee stays tiny
         // instead of scaling with the transferred value.
@@ -279,8 +359,28 @@ mod tests {
         assert!(auto_fee(&big) >= fee);
         assert!(auto_fee(&big) < fee + 20);
 
-        assert_eq!(FEE_RATE_PER_BYTE, 1);
+        assert_eq!(MIN_RELAY_FEE_RATE_PER_KVB, 100);
         assert!(is_valid_address(&genesis_address()));
+    }
+
+    #[test]
+    fn congestion_estimator_raises_fee_when_mempool_is_full() {
+        let tx = fee_test_tx(1);
+        let base = estimate_fee_for_tx(&tx, &[], 1);
+        let min = min_fee_for_tx(&tx);
+        assert_eq!(base, min);
+
+        // Fill target block capacity with high-fee txs to force a bump.
+        let mut congested = Vec::new();
+        let mut high = fee_test_tx(1);
+        high.fee = 5_000; // high feerate
+        // enough txs to exceed TARGET_BLOCK_BYTES
+        let count = (TARGET_BLOCK_BYTES / serialized_size(&high)) + 2;
+        for _ in 0..count {
+            congested.push(high.clone());
+        }
+        let bumped = estimate_fee_for_tx(&tx, &congested, 1);
+        assert!(bumped > min);
     }
 
     #[test]
