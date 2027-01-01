@@ -69,8 +69,7 @@ const GOLD_STROKE: egui::Color32 = egui::Color32::from_rgb(110, 82, 21);
 const DEFAULT_LOCAL_NODE: &str = "http://127.0.0.1:9400";
 /// Initial first contact for a fresh local node.
 const DEFAULT_BOOTSTRAP: &str = "node.savecoin.eu:9411";
-/// Wallet that receives automatic mining rewards. It is created on first run
-/// when the wallet directory is empty.
+/// Preferred wallet name for automatic mining rewards when present.
 const DEFAULT_WALLET_NAME: &str = "savings";
 
 #[derive(Parser, Debug)]
@@ -502,7 +501,7 @@ fn initial_wallets(wallet_dir: &Path) -> Vec<(String, String)> {
 }
 
 /// Address that automatic mining pays to: the first usable wallet in the
-/// default order, with `savings` preferred.
+/// default order (prefers `savings` when present).
 fn default_wallet_address(wallet_dir: &Path) -> Option<String> {
     initial_wallets(wallet_dir)
         .into_iter()
@@ -516,20 +515,8 @@ fn miner_address(wallet_dir: &Path) -> Option<String> {
     default_wallet_address(wallet_dir)
 }
 
-/// Create the default `savings` wallet when the wallet directory has no wallets
-/// at all. Existing wallets, including encrypted ones, are never replaced.
-fn ensure_default_wallet(wallet_dir: &Path) -> Result<Option<Wallet>> {
-    fs::create_dir_all(wallet_dir)
-        .with_context(|| format!("creating wallet directory {}", wallet_dir.display()))?;
-    let existing = Wallet::list(wallet_dir)
-        .with_context(|| format!("listing wallets in {}", wallet_dir.display()))?;
-    if !existing.is_empty() {
-        return Ok(None);
-    }
-    let wallet = Wallet::create(wallet_dir, DEFAULT_WALLET_NAME, None)
-        .with_context(|| format!("creating default wallet in {}", wallet_dir.display()))?;
-    Ok(Some(wallet))
-}
+/// No default wallet is created automatically on first GUI startup; the user
+/// chooses or creates a wallet explicitly in the startup picker.
 
 #[derive(Clone, Copy)]
 struct ClearnetLaunch<'a> {
@@ -761,41 +748,21 @@ impl App {
         let no_clearnet =
             gui_clearnet_disabled(args.no_clearnet, &args.clearnet, &args.clearnet_bind);
         let wallet_dir = args.wallet_dir.unwrap_or_else(default_wallet_dir);
-        let created_wallet = match ensure_default_wallet(&wallet_dir) {
-            Ok(wallet) => wallet,
-            Err(error) => {
-                eprintln!("GUI could not create the default wallet: {error:#}");
-                None
-            }
-        };
         let wallets = Wallet::list(&wallet_dir).unwrap_or_default();
         let selected = settings
             .default_wallet
             .as_ref()
             .filter(|name| wallets.contains(name))
             .cloned()
-            .or_else(|| {
-                wallets
-                    .iter()
-                    .any(|name| name == DEFAULT_WALLET_NAME)
-                    .then(|| DEFAULT_WALLET_NAME.to_string())
-            })
             .or_else(|| wallets.first().cloned());
         let picker_create = wallets.is_empty();
-        let mut notice = if node_child.is_some() {
+        let notice = if node_child.is_some() {
             format!("Started in-process local node; connecting to {rpc}")
         } else if local_node {
             format!("Connecting to running node at {rpc}")
         } else {
             format!("Connecting to remote node at {rpc} (local node not started)")
         };
-        if let Some(wallet) = &created_wallet {
-            notice = format!(
-                "Created default wallet {}: {}",
-                DEFAULT_WALLET_NAME,
-                wallet.address()
-            );
-        }
         let contacts = load_contacts(&wallet_dir);
         Self {
             rpc: rpc.clone(),
@@ -4805,23 +4772,18 @@ mod tests {
     }
 
     #[test]
-    fn ensure_default_wallet_creates_once_and_keeps_existing_keys() {
+    fn first_startup_has_no_default_wallet() {
         let dir = tempfile::tempdir().unwrap();
         let wallet_dir = dir.path().join("wallets");
-
-        let created = ensure_default_wallet(&wallet_dir).unwrap().unwrap();
-        assert_eq!(created.name(), DEFAULT_WALLET_NAME);
-        let address = created.address().to_string();
+        fs::create_dir_all(&wallet_dir).unwrap();
+        // No wallet is created automatically; user must pick/create one.
+        assert!(Wallet::list(&wallet_dir).unwrap().is_empty());
+        assert!(default_wallet_address(&wallet_dir).is_none());
+        // Creating one explicitly works and becomes the default mining target.
+        let created = Wallet::create(&wallet_dir, "my-wallet", None).unwrap();
         assert_eq!(
             default_wallet_address(&wallet_dir).as_deref(),
-            Some(&*address)
-        );
-
-        // A second launch must not replace the existing wallet.
-        assert!(ensure_default_wallet(&wallet_dir).unwrap().is_none());
-        assert_eq!(
-            default_wallet_address(&wallet_dir).as_deref(),
-            Some(&*address)
+            Some(created.address())
         );
     }
 
